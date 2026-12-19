@@ -1,0 +1,11 @@
+Key verified facts 2026-12-19
+- STRAIGHT MICRO51 2018 Irie et al incl Fujitsu authors + Sakai, pp121-133 DOI 10.1109/MICRO.2018.00019. 18.8% = CoreMark RE+ 4way only; Dhrystone 15.7%; RAW CoreMark -4%; 2way Dhrystone -7.4% CoreMark +5.5%. M encoding 1023 (10b), eval M=31, PRF = M+ROB, front 6 vs 8 cyc, benchmarks only Dhrystone/CoreMark, RV32IM FP disabled.
+- Clockhands MICRO56 2023 Koizumi et al 8 authors DOI 10.1145/3613424.3614272. H=4 D=16, hands s15 t16 u16 v16 +zero =64 logical, operand fields 14b vs RISC 15b, perf 97.9/97.3/98.9/100/101.6% of RISC-V at 4/6/8/12/16 fetch, energy -7.4% @8f -17.5% @12f -24.4% @16f (McPAT/Onikiri2 sim, not silicon), benchmarks only CoreMark,bzip2,mcf_s,lbm_s,xz_s C-only >50M instr regions, compiler first-step LLVM12. STRAIGHT unavoidable +~35% (14 loop const +14 long-life +6 join, trace lower bound SPEC06/17 3e13 instr). RP recovery Clockhands ~36b vs RISC ~570b vs STRAIGHT ~70b incl SP. SMT static partition.
+- TURBULENCE: CAL DOI 10.1109/LCA.2023.3289317 vol23(2)175-178 journal issue 2024, DATE2023 extended abstract. +17.6% geomean @ sched width 8, -6.1% energy, GPGPU-Sim 4.0.1 RTX2060 baseline, NOT +20.4%. IEICE extended version Matsuo et al E108-D No6 pp558-569 June 2025 (not 2024).
+- Register Bridging ICCD2025 Yang et al pp682-689 DOI 10.1109/ICCD65941.2025.00103: 41.9% relay bypassed avg, up to +5.7% perf (abstract via DBLP/index, full text not open-access verified).
+- ICCD2021 Koizumi et al pp400-408: -15% executed instr, +17% perf avg, SPEC bzip2/mcf/lbm/xz + CoreMark, musl port, atomics removed (single-thread only), LLVM7 base.
+- CC2023 Sugita et al pp73-84 sound/complete codegen.
+- FPT2018 Kadomoto et al: front-end 147-829 fewer LUTs, 0.120W est. FPL2020 Mitsuno et al pp73-78: -17% LUT -10% FF +15% CoreMark vs state-of-art OoO soft proc.
+- ISCAS2023 Amano et al pp1-5 DOI 10.1109/ISCAS46773.2023.10181614 28nm first STRAIGHT chip, runs real programs - numeric area/power/freq NOT verified from open primary text.
+- CoDA Euro-Par2026 Sugita et al pp136-150 - future-dated in index relative to mission date Dec2026? Proceedings listed 2026, treat as 2026 follow-on, abstract not verified.
+- No commercial adoption, no open-source STRAIGHT/Clockhands compiler release found in primary sources searched.
