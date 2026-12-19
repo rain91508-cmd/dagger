@@ -10,9 +10,9 @@ Verdict levels: cloned / configured / built / sample-run-passed.
 |---|---|---|---|---|
 | Onikiri2 (upstream) | https://github.com/onikiri/onikiri2 | `onikiri2-upstream/` | `83eb8ddb4f9eaec1fdabce7a2d1b687995cc8f01` (2024-09-01) | **built + sample-run-passed** |
 | Onikiri2 (STRAIGHT fork) | https://github.com/straight-dev/onikiri2 | `onikiri2-straight-dev/` | `85ababb752d868e9197dd145a672c2128bdbe393` (2022-02-21) | **built + sample-run-passed** (see note) |
-| LLVM (STRAIGHT backend) | https://github.com/straight-dev/llvm | `llvm/` | `e82883b36f6fc6a9d437da74a18b4e2b8079df51` (2022-02-24) | cloned + **configure-probed OK**; full build not started |
-| Toolchain (asm/linker/tests) | https://github.com/straight-dev/toolchain | `toolchain/` | `90fc8fc77e48c517a421850893aa2f7a59ff6725` (2022-02-24) | cloned; tests blocked on llc (below) |
-| musl (STRAIGHT port) | https://github.com/straight-dev/musl | `musl/` | `9ae76e8781f0bd34777f436ba4cbffc29bafae14` (2021-08-01) | cloned; built only as part of the toolchain flow |
+| LLVM (STRAIGHT backend) | https://github.com/straight-dev/llvm | `llvm/` | `e82883b36f6fc6a9d437da74a18b4e2b8079df51` (2022-02-24) | **built** — `llc` 12.0.0 with the `straight` target (see below) |
+| Toolchain (asm/linker/tests) | https://github.com/straight-dev/toolchain | `toolchain/` | `90fc8fc77e48c517a421850893aa2f7a59ff6725` (2022-02-24) | **end-to-end tests pass**: dhrystone, coremark, hello_musl (see below) |
+| musl (STRAIGHT port) | https://github.com/straight-dev/musl | `musl/` | `9ae76e8781f0bd34777f436ba4cbffc29bafae14` (2021-08-01) | **built** as part of the toolchain flow (`build-musl/linked_musl.ll`); hello_musl runs against it |
 | sasm2 (STRAIGHT assembler) | https://github.com/straight-dev/sasm2 | `sasm2/` | `cf0f94e3a02cda0c8f9d73b71f0270147e5e9297` (2020-07-22) | **built**; unit tests 2 pass / 2 fail at HEAD |
 | env (meta-repo + Dockerfile) | https://github.com/straight-dev/env | `env/` | `805b29594b645ddc1c4889463cf2c39eebb3ba60` (2022-02-24) | cloned; Docker path blocked (no usable Docker daemon on whss5) |
 
@@ -46,31 +46,63 @@ Verdict levels: cloned / configured / built / sample-run-passed.
 - Build: `GO111MODULE=off go build` → binary
   `/Local/chenpeng/tools/sasm2bin` (2,105,152 B); running it with
   no args reports the expected missing `-file` input.
+  For the toolchain tests it was also built in place, producing
+  `sasm2/sasm2` where `make.inc` expects it.
 - `go test`: TestFromStringToInstTypeMAC and
   TestFromStringToInstTypeNoReg PASS;
   TestFromStringToInstTypeOneReg and TestFromStringToInstTypeSB
   FAIL at HEAD (pre-existing in the dormant upstream; not
   investigated).
 
-### LLVM (`straight-dev/llvm`) — the known long step, not started
-- Per `straight-dev/env`'s Dockerfile, the intended flow is:
-  base `ubuntu:focal` + a prebuilt clang+llvm 12.0.1 tarball for
-  the front end, then build only `llc` from this fork
-  (`-march=straight`), build onikiri2, and run
-  `toolchain/Test/{dhrystone,coremark,hello_musl}` via `make test`.
-- Configure probe on whss5 (host toolchain, no Docker):
-  `cmake -G Ninja -DCMAKE_CXX_STANDARD=17 ../llvm` in
-  `llvm-build/` → exit 0, build files generated.
-- The full build was NOT started (LLVM-scale). Exact command that
-  would start it, from the Dockerfile, run in
-  `/Local/chenpeng/dagger-upstream/llvm-build/`:
-  `ninja llc`
-- Toolchain end-to-end tests (compile C → llc -march=straight →
-  sasm2 → STRAIGHT onikiri2 → diff vs reference stdout) are
-  blocked on that `llc` build. They also need the prebuilt
-  clang 12.0.1 binaries (`clang12`/`llvm-link12`/`opt12` in
-  `toolchain/Test/stuff/make.inc`), which the Dockerfile downloads
-  from the LLVM 12.0.1 release page; not yet fetched.
+### LLVM (`straight-dev/llvm`) — llc built 2026-12-19
+- Build: `ninja -j12 llc` in `llvm-build/` (16 cores / 62 GB on
+  whss5; the configured build is a Debug build, all targets).
+  First attempt failed in `lib/Support/Signals.cpp`:
+  `uintptr_t was not declared in this scope` — LLVM-12-era headers
+  vs GCC 13 libstdc++, which no longer transitively includes
+  `<cstdint>`. Fixed without touching upstream sources by
+  reconfiguring with `-DCMAKE_CXX_FLAGS="-include cstdint"`.
+  The rerun completed 1130/1130 targets with no further errors
+  (~12 min for the rerun; ~14 min wall including the failed attempt).
+- Binary: `llvm-build/bin/llc` (724,780,704 B, Debug + assertions).
+  `./bin/llc --version` reports LLVM 12.0.0 and lists the
+  registered target `straight - Straight (host endian)`
+  (the build also produced `libLLVMStraightCodeGen.a`).
+  Build log: `llvm-build.log` in the upstream directory.
+
+### Toolchain end-to-end tests — all three pass 2026-12-19
+Layout arranged to match `toolchain/Test/stuff/make.inc`'s
+relative paths, all under `/Local/chenpeng/dagger-upstream/`:
+`ninja` -> symlink to `llvm-build/` (provides `ninja/bin/llc`),
+`onikiri2` -> symlink to `onikiri2-straight-dev/`, `sasm2/sasm2`
+built in place with the user-local Go, `toolchain/linker/linker`
+built with `make` (g++), and the prebuilt front end below.
+- Prebuilt clang+llvm 12.0.1: fetched from the exact URL in
+  `env`'s Dockerfile
+  (github.com/llvm/llvm-project release `llvmorg-12.0.1`,
+  ubuntu-16.04 tarball, 452,975,464 B). Note: the tarball extracts
+  to a truncated directory name
+  `clang+llvm-12.0.1-x86_64-linux-gnu-ubuntu-`, which the
+  Dockerfile renames to `...-ubuntu-16.04`; the same rename was
+  done here. `clang`/`opt`/`llvm-link` 12.0.1 all run on whss5.
+  (Download note: GitHub CDN throttled long transfers to this
+  host; a resume-loop with `curl -C -` and a speed floor
+  completed it.)
+- `Test/hello_musl`: `make test` -> SUCCESS banner. Chain:
+  clang12 (riscv64 IR) + musl (`build-musl/linked_musl.ll`) ->
+  llvm-link/opt -> `llc -march=straight` -> asm + linker ->
+  sasm2 -> `hello_musl.stbin` -> STRAIGHT onikiri2. Simulator
+  stdout is `Hello, musl STRAIGHT!`, matching
+  `stuff/ref.stdout` exactly. First attempt failed only because
+  `toolchain/linker/linker` had not been built (the test
+  Makefile does not declare it as a prerequisite); after building
+  it and `make clean`, the rerun passed.
+- `Test/dhrystone`: `make test` -> SUCCESS banner; simulator
+  result file diffs clean against `stuff/ref.stbin.result`.
+- `Test/coremark`: `make test` -> SUCCESS banner; simulator
+  result file diffs clean against `stuff/ref.stbin.result`.
+- Test logs: `hello-musl-test2.log`, `dhrystone-test.log`,
+  `coremark-test.log` in the upstream directory.
 
 ### env / Docker
 - `env` is a meta-repo: its submodules are exactly the five
@@ -82,5 +114,5 @@ Verdict levels: cloned / configured / built / sample-run-passed.
   done natively on the host instead.
 
 ### musl / toolchain
-- No standalone build attempted: both are exercised only through
-  the toolchain test flow, which is blocked on `llc` (above).
+- No standalone build: both are exercised through the toolchain
+  test flow above, which now passes end to end.
