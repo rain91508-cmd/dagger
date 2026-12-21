@@ -1,6 +1,10 @@
 # Architecture Idea: Prefetch Streams — Compiler-Configured Patterns, Hardware-Controlled Timing
 
-Status: **idea, recorded 2026-12-20. Not yet ruled as the DAGGER design; unevaluated.**
+Status: **idea, recorded 2026-12-20; descriptor-stack
+mechanism user-proposed, evaluated, and accepted
+2026-12-21** (see "Descriptor stack" below; encoding in
+isa-encoding.md §5.5, §7.10). The core stream mechanism
+remains unevaluated.
 Origin: proposed by Chen Peng, 2026-12-20; feasibility analysis in the DAGGER study chat of the same date.
 
 Reconciliation (2026-12-21, O9 ruled — isa-encoding.md §7.7,
@@ -16,7 +20,8 @@ across stream descriptors (7 exist); PFCONF's reserved bits
 were not spent on wider dimensions or a granularity field,
 and stream configuration was not moved into the CSR space.
 PFCONF (isa-encoding.md §5.2) is the configuration
-instruction; stream ids are 1–7.
+instruction; stream ids are 1–7 and index the current
+descriptor window (below).
 
 ## Motivation
 
@@ -39,11 +44,14 @@ boundary:
 
 ## Mechanism
 
-1. **Pattern auxiliary registers.** A small file of stream
-   descriptors (target: 8–16 streams). A configuration instruction
-   writes one descriptor: pattern form and parameters, element
-   granularity, and an intent bit (demand-read vs read-for-ownership,
-   for store streams).
+1. **Pattern auxiliary registers.** A window of 7 stream
+   descriptors (ids 1–7; id 0 = none) over a memory-backed
+   descriptor stack (below). A configuration instruction
+   (PFCONF, or LDESC for bulk setup) writes one descriptor:
+   pattern form and parameters and an intent bit
+   (demand-read vs read-for-ownership). Element granularity
+   comes from the triggering load, per the reconciliation
+   note above.
    - v1 pattern forms: **affine 1D** (base + i·stride) and **2D
      tiled** (row length, row stride, rows) — covering the dominant
      regular loop nests.
@@ -79,12 +87,65 @@ distinction is the area/power argument: the expensive part of a
 modern prefetcher is the pattern machinery, and that is what this
 deletes.
 
+## Descriptor stack — streams that survive distance (accepted 2026-12-21)
+
+User-proposed, evaluated, and accepted 2026-12-21. The flat
+descriptor file has a lifetime problem: a stream configured
+in an outer loop or caller does not survive large code
+distance. Ids contend globally across regions, a callee that
+reconfigures an id destroys the caller's stream and its
+watermark, and context switch invalidates everything — so
+in practice streams would be confined to leaf-ish regions,
+exactly where long patterns are rarest.
+
+The fix is a **memory-backed descriptor stack** with a
+sliding window, in the register-window pattern (encoding:
+isa-encoding.md §7.10):
+
+- Descriptors live in stack memory (16 bytes each, full
+  state including the watermark). The 3-bit stream id
+  indexes the top visible window: ids 1–7 at
+  pfsp + (id−1)×16, where `pfsp` and the stack bound
+  `pflimit` are user-mode CSRs (0x7C0/0x7C1) set by the
+  runtime at thread start, TLS-like.
+- **PUSH n / POP n** (16-bit SYS forms, n = 1–8) shift the
+  window. The entering region pushes the n descriptors it
+  will configure and allocates ids locally from 1 — no
+  global id contention. Overlap is deterministic: caller
+  streams at low ids stay visible, renumbered by +n;
+  streams pushed out of the window are preserved in stack
+  memory and resume on POP with their watermarks intact, so
+  a stream that survives a call resumes prefetching where
+  it left off instead of restarting from base. The compiler
+  pushes selectively, only where streams are live across
+  the boundary — callee-saved discipline. Push beyond
+  pflimit traps to the runtime to grow the stack.
+- **LDESC n** is bulk setup: one 64-bit header plus n
+  64-bit literal templates in the instruction stream. It
+  pushes n and loads the templates into window ids 1–n,
+  each base = one runtime source operand + a per-template
+  signed offset — multi-field streaming over one allocation
+  in one dispatch slot instead of n PFCONFs. The matching
+  POP n at region exit restores the caller.
+- Context switch save/restore is the two CSRs; writing
+  pfsp refills the window from stack memory. Streams are
+  persistent hints now, not volatile ones — still never
+  correctness state: stale or corrupted descriptor contents
+  can only cause useless prefetches, since fills are
+  non-binding and drop on fault.
+
+This supersedes invalidate-on-context-switch and
+caller-saved-by-re-emission: the compiler no longer
+re-emits PFCONF after calls to recover a stream, and
+descriptor allocation is a local, per-region decision.
+
 ## State and context rules
 
-- Stream descriptors are **hint state**: invalidated on context
-  switch; the compiler reconfigures lazily at region entry. (Saving
-  and restoring them like FP state is possible but not required for
-  correctness, and v1 does not.)
+- Stream descriptors are **hint state** on a memory-backed
+  stack (above): they survive calls and context switches
+  (save/restore is pfsp + pflimit), but correctness never
+  depends on them — losing or corrupting descriptor state
+  costs prefetch coverage only.
 - ASID/privilege follow the triggering load's context: the engine
   translates with the current address-space identity and permission
   checks of a speculative read. A stream may only be configured for
@@ -98,10 +159,12 @@ deletes.
 - Pattern identification: affine/2D analysis of loop nests (the same
   dependence/affine machinery — LoopAccessAnalysis / polly-style —
   that already proves these patterns for vectorisation).
-- Descriptor allocation: assigning concurrently live streams to the
-  finite descriptor file, configuring at region entry, choosing
-  which loads trigger (normally the demand load at the pattern's
-  current position).
+- Descriptor allocation: local to a region — PUSH n at entry
+  for the n streams the region configures (LDESC for bulk
+  setup over one base), ids assigned from 1, POP n at exit;
+  choosing which loads trigger (normally the demand load at
+  the pattern's current position). Caller streams meant to
+  stay visible across the push are allocated at low ids.
 - Restraint: configure only where the pattern is proven and the
   range is safe to touch speculatively; short-trip loops where the
   configuration cost cannot amortise are left unconfigured — the
@@ -134,10 +197,10 @@ only changes who states the pattern and who times the fills.
 
 ## Open parameters (to size first)
 
-- Number of stream descriptors (and stream-id bits on the load —
-  note the load encoding already carries dependence mode and
-  distance; the stream id competes for those bits, and spending
-  3–4 bits on it is the recommended resolution).
+- Window size is pinned at 7 usable descriptors (3-bit
+  stream id, 0 = none) with unbounded nesting depth via the
+  descriptor stack; whether 7 visible streams suffice in
+  stream-rich nests is the remaining sizing question.
 - Per-stream hardware state budget: watermark pointer + degree +
   usefulness counter.
 - Pattern-form set beyond v1 affine/2D (e.g. affine with a
@@ -150,9 +213,12 @@ only changes who states the pattern and who times the fills.
   by every load for a benefit only some loads use.
 - **Configuration overhead on short loops**, mitigated by compiler
   restraint and hardware degree throttling, never fully zero.
-- **Descriptor-file pressure** in stream-rich nests (many concurrent
-  arrays): spilling a stream means reconfiguring it, like a register
-  spill — acceptable, but the compiler needs a cost model.
+- **Window pressure** in stream-rich nests (many concurrent
+  arrays): streams beyond the 7-descriptor window spill to
+  stack memory via PUSH and resume with watermarks, like a
+  register spill with state — but the compiler still needs
+  a cost model for push/pop traffic (16 bytes per spilled
+  descriptor each way).
 
 ## Relation to prior art
 

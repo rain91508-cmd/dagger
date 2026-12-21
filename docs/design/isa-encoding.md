@@ -18,6 +18,10 @@ left open, the pin is marked **[pin]**.
   instructions are little-endian in memory.
 - Length code = bits [1:0] of parcel 0: 00 = 16, 01 = 32,
   10 = 48, 11 = 64. All instructions are 2-byte aligned.
+  One form is variable-length: LDESC (§5.5) is a 64-bit
+  header followed by n 64-bit literal descriptor templates;
+  its total length is 8 + 8n bytes and sequential fetch skips
+  the literal block.
 - PC-relative offsets (branches, calls) are signed and in units
   of parcels (2 bytes): target = PC + offset × 2, where PC is the
   byte address of the instruction itself.
@@ -249,11 +253,25 @@ RDPC is a special-read move, not a PC operand (§11, O3).
 
 | Bits | Field | Notes |
 |---|---|---|
-| [15:7] | sysop 9 | 0 = ECALL, 1 = EBREAK, rest reserved |
+| [15:7] | sysop 9 | table below |
 | [6:2] | op5 = 0x1F | |
 | [1:0] | 00 | |
 
 Sum: 9 + 5 + 2 = 16 ✓. Fiber-less.
+
+| sysop | Name | Semantics |
+|---|---|---|
+| 0 | ECALL | Trap to the runtime. |
+| 1 | EBREAK | Breakpoint trap. |
+| 6–13 | PUSH n | n = sysop − 5 (1–8): shift the stream-descriptor window (§7.10). |
+| 14–21 | POP n | n = sysop − 13 (1–8): shift the window back (§7.10). |
+| rest | — | Reserved (2–5 are SYS64-only sysops, §5.4; illegal here). |
+
+PUSH/POP live in the 16-bit SYS form because they sit at
+region boundaries and call sites, where density matters, and
+the 9-bit sysop field encodes the count in the sysop value
+itself — no separate count field is needed. **[Descriptor
+stack, 2026-12-21.]**
 
 ## 3. Format tables — 32-bit class (length code 01)
 
@@ -352,7 +370,8 @@ reserved; semantics deferred to the memory model (O5,
 ruled — §11).
 
 SYS32: op5 = 0x1D at [6:2]; sysop 9 at [15:7] (same space as
-SYS16: 0 = ECALL, 1 = EBREAK); bits [31:16] MBZ. Fiber-less.
+SYS16, §2.8: 0 = ECALL, 1 = EBREAK, 6–13 = PUSH n,
+14–21 = POP n); bits [31:16] MBZ. Fiber-less.
 **[corrected: sysop 0/1 were swapped between the 16/32-bit
 forms and SYS64; unified to the SYS64 assignment (0 = ECALL,
 1 = EBREAK) in all three.]**
@@ -511,7 +530,7 @@ Sum: 42 + 6 + 8 + 6 + 2 = 64 ✓.
 | [46:45] | form 2 | §7.7 stream-form table |
 | [44:29] | stride 16 | signed byte stride |
 | [28:19] | base src 10 | full operand; its value at execution is the stream base |
-| [18:16] | stream 3 | 1–7 selects the descriptor; 0 is illegal |
+| [18:16] | stream 3 | 1–7 selects a descriptor in the current window (§7.10); 0 is illegal |
 | [15:8] | abs fiber 8 | |
 | [7:2] | op6 = 0x01 | |
 | [1:0] | 11 | |
@@ -580,9 +599,38 @@ rare or can pay 8 bytes. **[O8 ruled (d), 2026-12-21.]**
 | 6–255 | — | Reserved. |
 
 Sysop values 4 and 5 exist only in SYS64; in SYS16/SYS32 they
-are reserved and illegal (§10, item 13). Trap cause codes for
+are reserved and illegal (§10, item 13). Conversely the
+PUSH/POP sysops (6–21, §2.8) exist only in SYS16/SYS32 and
+are illegal in SYS64. Trap cause codes for
 ECALL/EBREAK are a runtime convention, not pinned by this
 specification.
+
+### 5.5 LDESC — inline literal descriptor load
+
+| Bits | Field | Notes |
+|---|---|---|
+| [63:29] | rsv 35 | MBZ |
+| [28:19] | src1 10 | full operand; its value is the group base |
+| [18:16] | cnt−1 3 | n = cnt + 1 templates follow (1–7; cnt = 7 illegal) |
+| [15:8] | abs fiber 8 | |
+| [7:2] | op6 = 0x04 | |
+| [1:0] | 11 | |
+
+Sum: 35 + 10 + 3 + 8 + 6 + 2 = 64 ✓ (header). Field
+positions mirror PFCONF (§5.2): cnt sits where PFCONF's
+stream field sits, src1 where its base source sits.
+Fiber-bearing (absolute form, re-bases the cursor).
+
+Immediately following the header in the instruction stream
+are n 64-bit literal descriptor templates (§7.10), so the
+instruction's total length is 8 + 8n bytes; the next
+instruction is at PC + 8 + 8n and sequential fetch skips the
+literal block. Semantics: PUSH n (§7.10), then load the n
+templates into window descriptors 1–n, each template's base
+= src1 value + its signed offset. One dispatch slot thus
+replaces n PFCONF instructions at a region entry. Branching
+into a literal block is a compiler contract violation
+(§10). **[Descriptor stack, 2026-12-21.]**
 
 ## 6. Opcode map
 
@@ -703,7 +751,8 @@ Other 32-bit formats:
 | 0x01 | PFCONF |
 | 0x02 | CALL.X |
 | 0x03 | SYS64 |
-| 0x04–0x0F | reserved |
+| 0x04 | LDESC (header; + n literal templates, §5.5) |
+| 0x05–0x0F | reserved |
 | 0x10–0x17 | reserved **[atomics]** |
 | 0x18–0x3F | reserved **[sys]** |
 
@@ -996,8 +1045,11 @@ compiler contract violation with unspecified hardware
 behaviour, not a trap — the compiler must not share one
 stream between loads of different element sizes.
 
-Stream ids are 1–7 in both PFCONF and load descriptors;
-descriptor stream 0 = none. PFCONF with stream = 0 is illegal.
+Stream ids are 1–7 in both PFCONF and load descriptors and
+index the current descriptor window (§7.10); descriptor
+stream 0 = none. PFCONF with stream = 0 is illegal. PFCONF
+configures the named window descriptor, resets its watermark,
+and clears its latched granularity.
 The intent bit (PFCONF bit [59]): 0 = demand fills, 1 =
 read-for-ownership intent (v1 streams are load-triggered
 only; the intent bit applies to load-triggered streams
@@ -1006,7 +1058,8 @@ deferred, O10 ruled, §11).
 Prefetch-streams.md owns the timing/degree policy; this note
 pins only the configured state: {form, base value, stride,
 count, intent, latched element size (from the first
-triggering load; cleared by PFCONF)} per stream.
+triggering load; cleared by PFCONF)} per descriptor. How
+descriptors are stacked, saved, and bulk-loaded is §7.10.
 
 ### 7.8 Calls and jumps
 
@@ -1040,7 +1093,14 @@ LLVM porting:
 | 0xC00 | cycle | RO | 64-bit core cycle counter. |
 | 0xC01 | time | RO | 64-bit wall-clock counter; frequency implementation-defined (a simulator may tie it to cycle). |
 | 0xC02 | instret | RO | 64-bit count of retired instructions. |
+| 0x7C0 | pfsp | RW | Stream-descriptor stack pointer: byte address of window descriptor 1 in descriptor-stack memory (§7.10). 16-byte aligned. |
+| 0x7C1 | pflimit | RW | Descriptor-stack lower bound: PUSH/LDESC may not move pfsp below it (§7.10). 16-byte aligned. |
 | all else | — | — | Reserved. |
+
+pfsp/pflimit sit in the RISC-V custom read/write CSR range
+(0x7C0–0x7FF) because they have no RISC-V counterpart; the
+rest of the map keeps RISC-V addresses. **[Descriptor stack,
+2026-12-21.]**
 
 Rules:
 
@@ -1052,7 +1112,10 @@ Rules:
   Writing a read-only CSR (cycle/time/instret) traps. Writing
   frm, or the frm field of fcsr, with a value of 5–7 traps
   (§10, item 16).
-- Reset state: frm = RNE (0), fflags = 0. Counters are
+- Reset state: frm = RNE (0), fflags = 0, pfsp = pflimit = 0
+  (descriptor stack unconfigured: any PUSH/LDESC traps as
+  overflow until the runtime sets pfsp/pflimit at thread
+  start, TLS-like). Counters are
   monotonic and are not restored on flush or context switch
   (the runtime may snapshot them for accounting; it cannot
   write them).
@@ -1080,7 +1143,132 @@ Rules:
   §9.2): FP operations in any lane use the one frm and
   accumulate into the one fflags. Save/restore across a
   context switch is the runtime's job, via RDCSR/WRCSR
-  (§8.3).
+  (§8.3) — for the descriptor stack that is pfsp + pflimit,
+  and writing pfsp refills the window from stack memory
+  (§7.10).
+
+### 7.10 Stream-descriptor stack, PUSH/POP, and LDESC **[2026-12-21]**
+
+Design record: user-proposed and accepted 2026-12-21
+(prefetch-streams.md owns the rationale). Problem: with a
+flat 7-descriptor file, a stream cannot survive large code
+distance — id contention across regions, watermark loss
+across calls, invalidation on context switch. The fix is a
+memory-backed descriptor stack with a sliding window, in
+the register-window pattern.
+
+**Window and stack memory.** Descriptor-stack memory is an
+array of 16-byte descriptor slots in the thread's memory.
+`pfsp` (CSR 0x7C0) is the byte address of window descriptor
+1; window descriptor i (1–7) lives at pfsp + (i−1)×16.
+Stream ids in PFCONF and load descriptors index this window
+(id 0 = none, as before). Hardware caches the window; the
+memory image is the architectural backing store and is
+coherent at PUSH/POP/LDESC and WRCSR-pfsp boundaries —
+between boundaries hardware may cache descriptor state
+(including the watermark) without writing through, and a
+program reading descriptor-stack memory directly sees
+unspecified (possibly stale) contents. Descriptor state is
+hint state throughout: stale or corrupted contents can
+cause useless prefetches, never wrong execution, because
+prefetches are non-binding fills that drop on fault (§7.7,
+prefetch-streams.md).
+
+**PUSH n / POP n** (SYS16/SYS32 sysops, §2.8; n = 1–8)
+shift the window over the stack:
+
+- PUSH n: pfsp := pfsp − n×16. The n descriptors entering
+  the window at ids 1–n are fresh slots and are invalidated;
+  descriptors formerly at ids 1–(7−n) remain visible at ids
+  n+1–7 (deterministic overlap — a caller that allocates its
+  most-live streams at low ids keeps them visible, renumbered
+  by +n); descriptors formerly at ids (8−n)–7 leave the
+  window and are preserved in stack memory above it, full
+  state including watermark. If pfsp − n×16 < pflimit, PUSH
+  traps (descriptor-stack overflow, to the runtime, which
+  may grow the stack) with no state change.
+- POP n: pfsp := pfsp + n×16, discarding window ids 1–n and
+  refilling the window from stack memory; descriptors that
+  left the window at the matching PUSH resume with their
+  saved state and watermark — a stream that survives a call
+  resumes prefetching where it left off. Popping more than
+  was pushed is a compiler contract violation (unbalanced
+  POP; behaviour unspecified).
+
+The entering region pushes the n descriptors it will
+configure and allocates stream ids locally from 1; id
+allocation is per-region, with no global contention. The
+compiler pushes selectively — only where streams are live
+across the boundary or the region needs its own — like
+callee-saved registers. PUSH/POP/PFCONF/LDESC take effect
+in program order at dispatch; a triggering load binds to
+the descriptor its stream id named **at the load's
+allocation**, so a later PUSH/POP does not retarget an
+already-allocated load. PUSH/POP are fiber-less and do not
+move the cursor. A PUSH/POP/LDESC on a flushed path has no
+effect (pfsp is branch-checkpointed, §9.3).
+
+**LDESC n** (§5.5; n = 1–7) is PUSH n plus bulk setup: it
+loads n literal templates from the instruction stream into
+window descriptors 1–n. Each template is 64 bits:
+
+| Bits | Field | Notes |
+|---|---|---|
+| [63:32] | offset 32 | signed byte offset; base = src1 value + offset |
+| [31:20] | count 12 | as PFCONF (§7.7, value−1 encodings) |
+| [19:4] | stride 16 | signed byte stride, as PFCONF |
+| [3:2] | form 2 | as PFCONF; 2–3 illegal |
+| [1] | intent 1 | as PFCONF |
+| [0] | valid 1 | 0 = leave the slot invalid (sparse setup) |
+
+Sum: 32 + 12 + 16 + 2 + 1 + 1 = 64 ✓. One runtime base
+(src1) serves the whole group, with per-template offsets —
+the multi-field streaming case over one allocation;
+unrelated bases use PFCONF or several LDESCs. Loading a
+template resets the descriptor's watermark and clears its
+latched granularity (granularity still comes from the first
+triggering load, O9 ruled — the template does not carry
+it). If the PUSH part would overflow, LDESC traps whole:
+no window shift, no template loaded. LDESC issues as a
+member of its placement fiber and waits for src1 like
+PFCONF waits for its base source. The matching POP n at
+region exit restores the caller's descriptors.
+
+**Descriptor memory format** (stack spill image, 16 bytes,
+little-endian):
+
+| Bits | Field | Notes |
+|---|---|---|
+| [127:112] | rsv 16 | written zero; ignored on refill |
+| [111:99] | watermark 13 | linearised element position prefetched up to (1D: element index; 2D: r×rowlen + j), 0–4096 |
+| [98] | gran-valid 1 | latched granularity present |
+| [97:96] | granularity 2 | latched element size (B/H/W/D), §7.7 |
+| [95] | valid 1 | descriptor configured |
+| [94] | intent 1 | as PFCONF |
+| [93:92] | form 2 | as PFCONF |
+| [91:80] | count 12 | as PFCONF |
+| [79:64] | stride 16 | signed byte stride |
+| [63:0] | base 64 | stream base address |
+
+Sum: 16 + 13 + 1 + 2 + 1 + 1 + 2 + 12 + 16 + 64 = 128 ✓.
+The watermark is saved and restored — that is the point of
+the stack. The usefulness counter and degree state are
+microarchitectural, are not saved, and reset on refill.
+
+**Runtime and context switch.** The runtime allocates the
+descriptor-stack region and sets pfsp/pflimit at thread
+start (TLS-like): pfsp near the top of the region (window
+descriptors occupy pfsp..pfsp+112), pflimit at its bottom.
+Context-switch save/restore is the two CSRs: saving pfsp/
+pflimit and later writing them back refills the window from
+stack memory (WRCSR pfsp refills window descriptors 1–7
+from pfsp..pfsp+112; WRCSR pflimit sets the bound). Streams
+therefore survive context switches as persistent hints,
+superseding invalidate-on-context-switch. Writing pfsp or
+pflimit with a non-16-byte-aligned value traps (§10).
+Stream use before the runtime configures the stack is a
+contract violation, except that PUSH/LDESC overflow traps
+as specified above.
 
 ## 8. LLVM MC-layer notes
 
@@ -1111,6 +1299,8 @@ Rules:
 | `PFStride` | 16 | §7.7 | signed bytes |
 | `PFCount` | 12 | §7.7 | per form; value−1 encodings (1D: 1–4096 elements; 2D: rows/rowlen each 1–64) |
 | `CsrNum` | 12 | §7.9 | defined addresses only; named or numeric |
+| `PushCnt` | 3 | §2.8 | PUSH/POP count 1–8, encoded in the sysop value |
+| `LdescCnt` | 3 | §5.5 | LDESC template count − 1 (1–7 templates) |
 
 ### 8.2 Assembler syntax conventions (assumed)
 
@@ -1136,7 +1326,14 @@ Rules:
 - CSR access: `rdcsr <csr>` (writes the placement fiber
   register) and `wrcsr <csr>, <src>`, with the fiber placement
   prefix as usual; `<csr>` is a defined name (`fflags`, `frm`,
-  `fcsr`, `cycle`, `time`, `instret`) or a numeric address.
+  `fcsr`, `cycle`, `time`, `instret`, `pfsp`, `pflimit`) or a
+  numeric address.
+- Descriptor stack: `push <n>` / `pop <n>` (n = 1–8). LDESC:
+  `ldesc <src>, <n>` followed by n template lines
+  `.pfdesc form=<f>, stride=<s>, count=<c>, off=<o>[, intent=rfo]`
+  which the assembler packs into the literal block; the
+  instruction's size is 8 + 8n bytes and no branch target may
+  fall inside the block.
 
 ### 8.3 Pseudos and expansions
 
@@ -1170,12 +1367,26 @@ it. FMA and FCVT always read frm, so they honour
 across a context switch is the runtime's job, via RDCSR/WRCSR
 alongside the TLS pointer and the fiber-select cursor.
 
+Stream-descriptor allocation is local to a region (§7.10):
+the backend assigns ids from 1 within the region, emits
+PUSH n at region entry for the n descriptors it will
+configure (LDESC when several streams share one runtime
+base — one dispatch slot and a literal block instead of n
+PFCONFs), and POP n at exit. Caller streams allocated at
+low ids stay visible across the push, renumbered by +n;
+deeper nesting spills high ids to stack memory with their
+watermarks. The MC layer must size LDESC as 8 + 8n bytes in
+branch-offset computation and must not relax or split across
+its literal block.
+
 ## 9. Simulator notes
 
 ### 9.1 Decode order
 
 1. Fetch parcel 0; length from bits [1:0]; fetch remaining
-   parcels.
+   parcels. For LDESC (§5.5), the header's cnt field gives
+   the literal-block size: total length 8 + 8n bytes, and
+   the templates are data, never decoded.
 2. Extract the opcode field at bit 2 (width per class; for
    CALL32 and RR3, decode the aligned pair in the wider field).
 3. Select the format from the opcode map (§6); extract fields
@@ -1220,15 +1431,19 @@ Global:
   bounded by the 96-deep result window.
 - Load-result window: 96 slots × {value, speculative-ready,
   confirmed-ready, fault flag}, indexed by descriptor order.
-- Stream descriptors × 7: {form, base value, stride, count,
-  intent, latched element size (from the first triggering
-  load after configuration; cleared by PFCONF — §7.7)} +
-  microarchitectural watermark/usefulness state
-  (prefetch-streams.md). Hint state: not checkpointed,
-  invalidated on context switch.
+- Stream-descriptor window × 7 (ids 1–7): {form, base value,
+  stride, count, intent, latched element size (from the
+  first triggering load after configuration; cleared by
+  PFCONF/LDESC — §7.7), watermark} + microarchitectural
+  usefulness/degree state (prefetch-streams.md). The window
+  is a cached view of descriptor-stack memory at pfsp
+  (§7.10); slots above the window live only in stack
+  memory. Hint state: contents not checkpointed (pfsp is,
+  §9.3); survives context switch via pfsp/pflimit.
 - CSR state (per thread, §7.9): frm (3 bits, reset RNE),
-  fflags (5 sticky bits, reset 0), and the 64-bit counters
-  cycle / time / instret. Not checkpointed on flush — the
+  fflags (5 sticky bits, reset 0), the 64-bit counters
+  cycle / time / instret, and pfsp/pflimit (reset 0). Not
+  checkpointed on flush except pfsp (§9.3) — the
   precise-flag and flushed-write rules are §9.3; saved and
   restored by the runtime on context switch.
 - PC, and the ROB/recovery state of fiber-issue.md (the ROB is
@@ -1280,18 +1495,32 @@ the LQ/STA/STD allocation pointers above.
   uncovered bytes.
 - **Flush / checkpoint restore.** A branch checkpoint holds:
   all W[h] (hands 0–12, all lanes), the STA/STD/LQ allocation
-  pointers and epochs, and the frontier table. On flush:
-  restore those; deallocate LSQ entries and result slots
-  allocated after the checkpoint; clear scoreboard bits for
-  slots whose writes were flushed (recompute from the restored
-  counters). The fiber-select cursor is **not** checkpointed:
-  the redirect target's block prologue re-establishes it
-  (isa-outline.md). Stream descriptors are not restored.
+  pointers and epochs, the frontier table, and pfsp. On
+  flush: restore those; deallocate LSQ entries and result
+  slots allocated after the checkpoint; clear scoreboard
+  bits for slots whose writes were flushed (recompute from
+  the restored counters); refill the descriptor window from
+  stack memory at the restored pfsp. The fiber-select cursor
+  is **not** checkpointed: the redirect target's block
+  prologue re-establishes it (isa-outline.md). Descriptor
+  contents and watermarks are hint state and are not
+  restored beyond the window refill.
 - **Traps.** On exception/interrupt: save the cursor to its
   auxiliary save slot and save PC; the handler's stream
   establishes its own cursor. On trap return: restore the
   cursor from the save slot before resuming at the saved PC —
   the one path that resumes mid-block.
+- **Descriptor-stack operations.** PUSH/POP/LDESC take
+  effect in program order at dispatch: PUSH/POP move pfsp
+  and refill/invalidate the window per §7.10; LDESC
+  additionally loads its templates once src1 is
+  confirmed-ready, bases computed as src1 + offset. A
+  triggering load captures its descriptor's stack slot
+  (pfsp + (id−1)×16 at allocation) so later window shifts
+  do not retarget it. PUSH/LDESC overflow traps precisely
+  at the instruction with no state change. On context
+  switch the runtime saves/restores pfsp+pflimit; WRCSR
+  pfsp refills the window from stack memory.
 - **CSR access.** RDCSR/WRCSR issue as members of their
   placement fiber: RDCSR produces the chain value (scoreboard
   as any fiber-register write), WRCSR consumes src1 as a
@@ -1345,12 +1574,19 @@ An implementation must trap (illegal instruction) on:
     read-only CSR (cycle/time/instret); WRCSR writing frm, or
     the frm field of fcsr, with a rounding-mode value of 5–7
     (§7.9).
+17. LDESC with cnt = 7 (8 templates); an LDESC template with
+    form ≥ 2; PUSH/POP sysops (6–21) in SYS64; WRCSR writing
+    pfsp or pflimit with a non-16-byte-aligned value (§7.10).
+    (PUSH/LDESC descriptor-stack overflow is a separate
+    precise trap to the runtime, not an illegal encoding.)
 
 Contract breaches that are **not** traps (undefined result, a
 checked simulator should flag them): reading a hand slot
 beyond its written depth; cross-block reuse; a load-result
 read beyond the 96-descriptor window; a phase write with no
-awaiting entry.
+awaiting entry; branching into an LDESC literal block;
+unbalanced POP (popping more than was pushed); stream use
+before the runtime configures pfsp/pflimit.
 
 ## 11. Open items
 

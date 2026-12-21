@@ -113,7 +113,9 @@ group) gives the thread a small set of architectural registers
 at the RISC-V addresses: `fflags` (0x001, the five sticky IEEE
 exception bits), `frm` (0x002, the dynamic rounding mode),
 `fcsr` (0x003, the combined view), and the read-only 64-bit
-counters `cycle` / `time` / `instret` (0xC00–0xC02). Everything
+counters `cycle` / `time` / `instret` (0xC00–0xC02), and the
+stream-descriptor stack pointer/bound `pfsp` / `pflimit`
+(0x7C0/0x7C1, custom range; see Prefetch streams). Everything
 else is reserved; reading an undefined CSR or writing a
 read-only one traps. These are user-mode registers, not
 privileged control state — the OS interface remains a call.
@@ -236,6 +238,7 @@ absolute fiber — that is what pays for the third source.
 |---|---|
 | LI | op 6 · abs fiber 8 · dst 6 · imm 42 |
 | PFCONF | op 6 · abs fiber 8 · stream 3 · base src 10 · stride 16 · form 2 · count 12 · rsv 5 |
+| LDESC | op 6 · abs fiber 8 · cnt 3 · base src 10 · rsv 35, + n 64-bit literal templates |
 | CALL.X / indirect | op 6 · abs fiber 8 · target src 10 · target-set id 4 · offset 32 · rsv 2 |
 
 Length buys operands: 0–1 constrained sources at 16 bits, one full
@@ -378,7 +381,20 @@ timing and degree. Count fields are value−1 encodings (1D:
 the 7 stream descriptors), and element granularity comes from
 the triggering load's size field, not from PFCONF (O9 ruled —
 isa-encoding.md §7.7). Prefetches are non-binding fills only.
-See prefetch-streams.md.
+
+Descriptors live on a memory-backed stack (accepted
+2026-12-21): the stream id indexes a window of 7 descriptors
+at `pfsp` (CSR 0x7C0, bound `pflimit` 0x7C1, set by the
+runtime at thread start). PUSH n / POP n (16-bit SYS forms)
+shift the window so each region allocates ids locally;
+descriptors pushed out of the window are preserved in stack
+memory with their watermarks and resume on POP, so streams
+survive calls and — via the two CSRs — context switches.
+LDESC bulk-loads n descriptors from literal templates in the
+instruction stream (one runtime base plus per-template
+offsets) in a single dispatch slot. Descriptor state remains
+hint state: stale contents cost coverage, never correctness.
+See prefetch-streams.md and isa-encoding.md §7.10.
 
 ## Design notes
 
