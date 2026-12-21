@@ -760,7 +760,7 @@ targets are PC + offset × 2 (parcels).
 ### 7.4 Floating-point
 
 FP arithmetic is binary64 in 64-bit slots. There are no FP
-forms at 16 or 32 bits in v1 (open item O6).
+forms at 16 or 32 bits in v1 (O6, ruled — §11).
 
 FP-ARITH (op6 = 0x02), funct = {fop 3 at [47:45], rm 3 at
 [44:42]}:
@@ -1273,15 +1273,25 @@ an item is ruled.
   encoding is what protects the future either way. FENCE
   semantics and the MMIO rules are to be settled with the
   memory model, alongside O4's atomics.
-- **O6 — No FP below 48 bits.** FP-heavy code pays 48 bits
-  for every FP operation, including chain-local ones.
-  Options: accept (current); or add a 16-bit FP chain group
-  (FADD.C/FSUB.C/FMUL.C over the chain value + a short
-  operand) mirroring CHAIN. *Recommendation: accept for v1 —
-  the FP frame's funct space is the natural home, and a
-  16-bit FP group can be added in the reserved 16-bit space
-  (0x09–0x0F) without disturbing any existing encoding if
-  density data demands it.*
+- **O6 — No FP below 48 bits — RULED 2026-12-21:
+  option (a), accepted for v1.** FP arithmetic lives in
+  the FP48 frame and RR3; FP-heavy code pays 48 bits for
+  every FP operation, including chain-local ones — a
+  standing density tax of 2 bytes per FP operation against
+  a hypothetical 32-bit form. The reason: a 32-bit FP
+  form would spend the nearly exhausted 32-bit opcode
+  space (O7: 29 of 32 op5 values already assigned) and
+  has no rounding-mode field; a 16-bit FP chain form
+  does not fit the CHAIN frame, which has no source field
+  — FP chain operations need a second operand from a
+  hand, not a 5-bit immediate. The benefit is unmeasured
+  until the compiler emits real code: it depends on what
+  fraction of FP code is simple operations that could use
+  a short form. The tax is known and bounded, and the
+  reserved space (e.g. the 16-bit 0x09–0x0F range) keeps
+  the decision reversible — a short FP group can be added
+  later without disturbing any existing encoding, if
+  compiler density data says it pays.
 - **O7 — Operations enumerated in opcode space at 32 bits
   (and in RI48).** RR32/RI32/RI48 have no funct field, so
   each operation is a major opcode: 29 of 32 op5 values are
