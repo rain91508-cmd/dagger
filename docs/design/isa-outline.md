@@ -34,7 +34,7 @@ Distance 0 names the most recent write, counting back from the RP.
   rotating window only. Remote reads of specials are illegal.
 
 A "short" source form exists in one 32-bit frame (see Layout
-frames): hand 4 + distance 4, local only.
+frames): hand 4 + distance 3, local only.
 
 ## Hands
 
@@ -172,7 +172,7 @@ in the totals in parentheses).
 
 | Form | Fields |
 |---|---|
-| RR | op 5 · delta 1 · dst 6 · src1 10 · src2-short 8 |
+| RR | op 5 · delta 2 · dst 6 · src1 10 · src2-short 7 |
 | RI | op 5 · delta 2 · dst 6 · src1 10 · imm 7 |
 | BR | op 5 · pred src 10 · offset 13 · bias prior 2 |
 | CALL | op 4 · offset 26 |

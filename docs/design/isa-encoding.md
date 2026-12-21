@@ -32,7 +32,7 @@ left open, the pin is marked **[pin]**.
   (length class, fiber kind) group the fiber and destination
   fields sit at fixed bit positions:
   - 32-bit RR/RI: dst at [12:7]; delta anchored with its LSB at
-    bit 13 (width 1 in RR, 2 in RI).
+    bit 13 (width 2 in both).
   - 48-bit RR/RI/FP and all 64-bit fiber-bearing forms: absolute
     fiber at [15:8], dst at [21:16]. **[corrected: at 64 bits
     the dst position holds only in LI64 — PFCONF and CALL.X
@@ -71,14 +71,14 @@ left open, the pin is marked **[pin]**.
   distance (0–95), counting result-allocating load descriptors
   since the target load's descriptor (isa-outline.md).
 
-### 1.2 Short source operand (8 bits, RR32 only)
+### 1.2 Short source operand (7 bits, RR32 only)
 
-    [7:4]  hand (4)
-    [3:0]  distance (4)
+    [6:3]  hand (4)
+    [2:0]  distance (3)
 
-Local only: no locality bit, no remote form, and distance ≤ 15
+Local only: no locality bit, no remote form, and distance ≤ 7
 cannot reach the hand-0 specials (28–31). The compiler places the
-operand that needs specials, remote reach, or distance > 15 in
+operand that needs specials, remote reach, or distance > 7 in
 src1 (the full operand).
 
 ### 1.3 Destination field (6 bits, where present)
@@ -259,14 +259,15 @@ Opcode field op5 at [6:2], except CALL (op4 at [5:2], §3.4).
 
 | Bits | Field | Notes |
 |---|---|---|
-| [31:24] | src2-short 8 | §1.2 |
-| [23:14] | src1 10 | full operand |
-| [13] | delta 1 | open item O1 (alternative: delta 2) |
+| [31:25] | src2-short 7 | §1.2 |
+| [24:15] | src1 10 | full operand |
+| [14:13] | delta 2 | steps 0..+3; O1 ruled (§11) |
 | [12:7] | dst 6 | §1.3 |
 | [6:2] | op5 | per-operation values, §6.2 |
 | [1:0] | 01 | |
 
-Sum: 8 + 10 + 1 + 6 + 5 + 2 = 32 ✓. There is no funct field at
+Sum: 7 + 10 + 2 + 6 + 5 + 2 = 32 ✓. Field positions match
+RI32 (§3.2) exactly. There is no funct field at
 32 bits: the operation is enumerated in the opcode space (§6.2,
 open item O7).
 
@@ -937,7 +938,7 @@ count, intent} per stream.
 | Class | Bits | Encoding | Range / notes |
 |---|---|---|---|
 | `SrcFull` | 10 | §1.1 | locality, hand|lane, distance |
-| `SrcShort` | 8 | §1.2 | RR32 src2 only; local, distance ≤ 15 |
+| `SrcShort` | 7 | §1.2 | RR32 src2 only; local, distance ≤ 7 |
 | `Dst` | 6 | §1.3 | mode + payload |
 | `FiberDelta1/2/3` | 1/2/3 | §1.4 | unsigned, forward only |
 | `FiberAbs` | 8 | §1.4 | lane 3 + fiber 5 |
@@ -1165,22 +1166,21 @@ Each item: the question, the options, and this note's
 recommendation. The current encoding stands as written until
 an item is ruled.
 
-- **O1 — RR32 fiber delta width (user-flagged, unruled).**
-  RR32 carries delta 1 (same / next fiber). Option A (current):
-  keep delta 1, short-source distance 4 (reach 16). Option B:
-  trade one bit of the short source's distance (4 → 3, reach
-  8) to make delta 2 (steps 0..+3), matching the breadth-first
-  step distribution better. *Recommendation: B, when ruled —
-  the short source's job is nearby values, and reach 8 covers
-  most of them, while +2/+3 steps are common in the stream;
-  but the current encoding is A. The choice is not
-  free-standing: option B also moves RR32's field positions
-  (§3.1), narrows the §1.2 short-source definition and its
-  §8.1 operand class, and cuts the reach of every
-  short-source consumer, SEL's second operand included.
-  **[corrected: an earlier draft claimed nothing else
-  depends on these bits; the short source's distance field
-  is load-bearing in all of the above.]***
+- **O1 — RR32 fiber delta width — RULED 2026-12-21:
+  option B.** RR32's fiber delta is 2 bits (steps 0..+3),
+  paid for by the short source: its distance field is 3
+  bits (reach 8), so the short source is 7 bits (hand 4 +
+  distance 3). As propagated: RR32's field positions moved
+  to match RI32 (§3.1 — src2-short at [31:25], src1 at
+  [24:15], delta at [14:13]); the §1.2 short-source
+  definition and its §8.1 operand class are narrowed to
+  match; and the reach of every short-source consumer,
+  SEL's second operand included, is now 8. (Option A —
+  delta 1 with short-source distance 4, reach 16 — was the
+  encoding until this ruling.) **[corrected: an earlier
+  draft claimed nothing else depends on these bits; the
+  short source's distance field is load-bearing in all of
+  the above.]**
 - **O2 — No 48-bit LI.** Constants of 17–41 bits pay the
   64-bit LI64. Options: accept (current); or add LI48 —
   with an absolute fiber (8) + dst (6) + op6 + length code,
