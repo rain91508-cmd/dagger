@@ -339,16 +339,28 @@ on-chain store below it. Link encodings:
 
 Hardware keeps a per-class frontier table: 16 entries × (7-bit
 position + valid bit) = 128 bits, updated at store allocation and
-checkpointed per branch. A chained load snapshots its class's
-frontier at allocation as its walk start — the load names no
-store by distance. The walk visits the class's stores in reverse
-order, compares real addresses per byte, stalls at an entry whose
-address has not arrived, and degrades to drain behaviour (unknown
-mode's wait set) past a walk budget. A class-k load (k ≠ 0) walks
-its own chain and class 0's chain (a dual walk, k∪0) — the price
-of the ABI boundary with unanalysed code. 16-bit chained loads
+checkpointed per branch. A chained load snapshots its walk starts
+at allocation — the load names no store by distance. A class-k
+load (k ≠ 0) snapshots **both frontier[k] and frontier[0]** at
+allocation, at the same point as its anchor (younger stores on
+either chain are never walked), and walks its own chain and
+class 0's chain as a **merge-walk** (the dual walk, k∪0 — the
+price of the ABI boundary with unanalysed code; O14, ruled
+2026-12-21 — isa-encoding.md §7.5, §9.3): the two chains
+interleave by decreasing STA position, always stepping the
+newer chain head, so the walk is a single-chain walk over the
+union and the newest covering store wins per byte — covered
+bytes are never overwritten by an older store, so a newer
+class-0 store covering bytes 0–3 is never shadowed by an older
+class-k store covering all 8. The walk compares real addresses
+per byte, stops at full byte coverage, takes still-uncovered
+bytes from memory once both chains exhaust, stalls at an entry
+on either chain whose address (or covering data) has not
+arrived, and degrades to drain behaviour (unknown mode's wait
+set) past a walk budget, unchanged for the merged walk. A
+class-0 chained load walks chain 0 only; 16-bit chained loads
 are class-0 only and start from the frontier[0] snapshot. Null
-entries (PAD pairs) are passed through. Predicated allocation is
+entries (PAD pairs) pass through on either chain. Predicated allocation is
 deferred (O12, ruled 2026-12-21): conditional memory operations
 compile by branch+PAD equalisation, so no predicated entries exist
 in v1 (isa-encoding.md §7.5, §11).
@@ -383,7 +395,7 @@ hands:
   carrying the null value in its result slot — the conditional
   load's null entry under the branch+PAD strategy (O12;
   lsq-hands.md). No stream trigger, no anchor or
-  class-frontier snapshot.
+  class-frontier snapshot pair.
 - PAD on hand 15 is illegal: STD advances only together with
   STA (PAD 14), or ordinal pairing desynchronises.
 

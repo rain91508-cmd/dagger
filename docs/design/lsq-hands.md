@@ -305,8 +305,23 @@ architectural, and corrects the chained mode:
   escaping the analysed region are class 0 by ABI rule); each
   store's link stays within its class, a per-class frontier table
   gives each chained load its walk start, and a class-k load
-  walks its own chain plus class 0's. The contract modes
-  (none / unknown / guaranteed / chained), the anchor, and the
+  walks its own chain plus class 0's. The dual walk is a
+  merge-walk (O14, ruled 2026-12-21 — isa-encoding.md §7.5,
+  §9.3, §11): the load snapshots both frontier[k] and
+  frontier[0] at allocation (same point as its anchor;
+  younger stores on either chain are never walked), the two
+  chains interleave by decreasing STA position so the newest
+  covering store wins per byte and covered bytes are never
+  overwritten by an older store — a newer class-0 store
+  covering part of the load is never shadowed by an older
+  class-k store covering all of it — stopping at full byte
+  coverage, with uncovered bytes from memory after both
+  chains exhaust. Stalls on address/data not yet arrived and
+  walk-budget degradation to drain behaviour apply to the
+  merged walk on either chain; a class-0 load walks chain 0
+  only, and null/PAD entries pass through on either chain.
+  The contract modes (none / unknown / guaranteed /
+  chained), the anchor, and the
   conditional-load null-value rule are unchanged. See
   isa-outline.md, "Alias-class chains".
 - **Predicated allocation deferred (O12, ruled 2026-12-21).** No
@@ -321,7 +336,8 @@ architectural, and corrects the chained mode:
   minting null pairs with no alias class, no chain link, and no
   per-class frontier update; walks pass through them stepping
   by 1); PAD on hand 13 mints born-ready null load entries (null
-  value, no stream, no anchor/frontier snapshot); PAD on hand
+  value, no stream, no anchor/frontier snapshot pair); PAD
+  on hand
   15 is illegal — STD never advances alone, or ordinal pairing
   desynchronises. PAD on the per-lane hands 0–12 advances the
   fiber-select cursor's lane. (O13, ruled 2026-12-21 —

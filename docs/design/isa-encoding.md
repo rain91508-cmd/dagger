@@ -978,6 +978,31 @@ below).
 | guaranteed (2) | Dependency distance 0–63: the named store is `dep` positions below the newest older store (dep 0 = the anchor store itself). LDOP16 has no dep field; its guaranteed name is hardwired to dep 0. |
 | chained (3) | dep [3:0] = alias class id (1–15; 0 selects the class-0-only walk); dep [5:4] MBZ. LDOP16 chained is class-0 only. |
 
+**Chained dual walk (O14, ruled — §11).** A chained load of
+class k ≠ 0 snapshots **both frontier[k] and frontier[0] at
+allocation**, at the same point as its anchor; younger stores
+on either chain are never walked. The walk is a **merge-walk**:
+the two chains are interleaved by decreasing STA position
+(always step the newer chain head; positions compared by age
+relative to the anchor, epoch-aware), which is a single-chain
+walk over the union k∪0. Per byte, the newest covering store
+wins by that position order — bytes already covered are never
+overwritten by an older store — and the walk stops at full
+byte coverage; bytes still uncovered when both chains exhaust
+read from memory, subject to the drain rules. Motivating case:
+class-k store S5 covers all 8 bytes of the load and a newer
+class-0 store S7 covers bytes 0–3; the value takes bytes 0–3
+from S7 and 4–7 from S5. A walk that finished chain k before
+checking chain 0 above S5 would return S5's stale bytes 0–3;
+the merge order makes that shadowing impossible. The walk
+stalls on an entry on either chain whose address has not
+arrived, or whose data has not arrived for bytes it covers
+that are still uncovered, and walk-budget degradation to
+drain behaviour (the unknown-mode wait) applies to the merged
+walk unchanged. A class-0 chained load walks chain 0 only —
+no dual walk. Null/PAD entries pass through on either chain
+(§7.6, O13). The simulator hook is §9.3, Chain walk.
+
 **Reuse and offset (LDOP.X / STOP.X).** With reuse = 1, the
 descriptor does not await a new address-phase write: it binds
 to the address of the immediately preceding descriptor of the
@@ -1046,7 +1071,8 @@ form, so per-lane pads ride the same anchor (O13, ruled —
   conditional-load null entry of the branch+PAD strategy,
   §7.5). A null load entry is mode-none-equivalent: it
   triggers no stream, awaits no address phase, cannot
-  fault, and takes no anchor or class-frontier snapshot —
+  fault, and takes no anchor or class-frontier snapshot
+  pair —
   there is no contract to resolve.
 - Hand 14: advances STA **and** STD together by n (the
   STPAD of lsq-hands.md), minting n null store pairs, born
@@ -1552,14 +1578,16 @@ Global:
   (§7.6).
 - LSQ entries (one per live descriptor): {kind load/store,
   size, mode/kind or class, anchor (loads: STA frontier at
-  allocation), class-frontier snapshot (chained loads), dep,
+  allocation), class-frontier snapshot pair (chained loads:
+  frontier[k] and frontier[0] at allocation; a class-0 load
+  holds frontier[0] only — O14, §7.5), dep,
   reuse source, address-phase {arrived, value}, data-phase
   {arrived, value} (stores), link (stores), result slot index
   (loads, kind ≠ 3), fault record, descriptor PC}. PAD-minted
   null entries are the degenerate case: a null store pair has
   no class, no link, and no phases to await; a null load
-  entry has no anchor, no class-frontier snapshot, no stream,
-  and a born-ready null result (§7.6). STA/STD
+  entry has no anchor, no class-frontier snapshot pair, no
+  stream, and a born-ready null result (§7.6). STA/STD
   positions are modulo 64 with an epoch bit; load entries are
   bounded by the 96-deep result window.
 - Load-result window: 96 slots × {value, speculative-ready,
@@ -1593,8 +1621,10 @@ the LQ/STA/STD allocation pointers above.
 
 - **Descriptor dispatch (allocation).** On LDOP/STOP dispatch,
   in program order: allocate the LSQ entry; for a load,
-  snapshot the STA frontier as its anchor and (chained) its
-  class frontier; allocate a result slot unless kind = 3;
+  snapshot the STA frontier as its anchor and (chained) both
+  frontier[k] and frontier[0] at the same allocation point
+  (class-0 chained: frontier[0] only — O14, §7.5); allocate
+  a result slot unless kind = 3;
   record the descriptor's ROB tag. Descriptors do not issue to
   a lane and do not move the cursor.
 - **PAD dispatch.** PAD takes effect in program order at
@@ -1629,19 +1659,35 @@ the LQ/STA/STD allocation pointers above.
   descriptor retires and both phases have arrived. A store
   whose phases never arrive blocks retire (contract breach by
   the compiler; a checked simulator should flag it at drain).
-- **Chain walk.** Start at the load's class-frontier snapshot
-  (dual walk k∪0 for class k ≠ 0: walk class k's chain, then
-  class 0's, merging per-byte coverage). At each entry:
-  if it is a null entry (PAD-minted; predicated allocation
-  is deferred, O12 §11), it carries no class and no link
-  (§7.6) — pass through it without a check, stepping to
-  the next older STA position (step by 1); if its address has not arrived, stall
-  the walk; else compare addresses and take covered bytes.
-  Follow the entry's link (STA positions) until all bytes are
-  covered, the chain head is reached (remaining bytes from
-  live-in memory), or the walk budget is exhausted — then fall
-  back to the unknown-mode wait (drain to the anchor) for the
-  uncovered bytes.
+- **Chain walk (merge-walk, O14 ruled — §7.5, §11).** Start
+  from the load's snapshot pair: frontier[k] and frontier[0]
+  for class k ≠ 0, frontier[0] only for a class-0 load (no
+  dual walk). Younger stores on either chain are never
+  walked. Interleave the two chains by decreasing STA
+  position — at each step, visit whichever chain head is
+  newer (positions compared by age relative to the anchor,
+  epoch-aware) — so the dual walk k∪0 is a single-chain walk
+  over the union. At each visited entry: if it is a null
+  entry (PAD-minted; predicated allocation is deferred,
+  O12 §11), it carries no class and no link (§7.6) — pass
+  through it without a check, stepping that chain to the
+  next older STA position (step by 1); if its address has
+  not arrived, stall the walk; else compare addresses, and
+  if it covers still-uncovered bytes whose data has not
+  arrived, stall the walk; otherwise take its covered bytes
+  for the still-uncovered positions only. Per byte, the
+  newest covering store wins by position order: bytes
+  covered by a newer store (e.g. class-0 S7 covering bytes
+  0–3 above an older class-k S5 covering all 8) are never
+  overwritten when the walk later reaches the older store.
+  Advance the visited chain by its entry's link (STA
+  positions). Stop when all bytes are covered; when both
+  chains are exhausted (chain heads reached), remaining
+  bytes come from live-in memory subject to the drain rules;
+  if the walk budget is exhausted first, fall back to the
+  unknown-mode wait (drain to the anchor) for the uncovered
+  bytes — budget degradation applies to the merged walk
+  unchanged, and stalls apply on either chain.
 - **Flush / checkpoint restore.** A branch checkpoint holds:
   all W[h] (hands 0–12, all lanes), the STA/STD/LQ allocation
   pointers and epochs, the frontier table, and pfsp. On
@@ -2006,7 +2052,8 @@ an item is ruled.
   advances over rotating slots only). PAD 13 mints null
   load entries — born ready, null value in an allocated
   result slot, mode-none-equivalent, no stream trigger, no
-  anchor or class-frontier snapshot taken. PAD 14 (STPAD)
+  anchor or class-frontier snapshot pair taken. PAD 14
+  (STPAD)
   mints null STA/STD pairs — born ready, **no alias class,
   no chain link, no per-class frontier update** (the
   frontier table tracks store descriptors only, §7.5/§9.2);
@@ -2022,19 +2069,35 @@ an item is ruled.
   imposes), and (c) a fiber-placed PAD carrying a delta
   (lane from the fiber, at the cost of n range and of
   PAD's fiber-less dispatch-order character).
-- **O14 — Dual k∪0 walk: snapshot and arbitration
-  missing.** A chained load's LSQ entry (§9.2) holds a
-  singular class-frontier snapshot, but a class-k load
-  (k ≠ 0) also needs a class-0 snapshot taken at the same
-  allocation. The §9.3 walk runs class k's chain, then
-  class 0's, "merging per-byte coverage" with no
-  newest-per-byte arbitration between the two chains: a
-  newer class-0 store can be shadowed by an older class-k
-  store covering the same bytes. Per-entry valid bits for
-  the merge are also absent. The dual walk is unsound as
-  specified until the snapshot pair and the arbitration
-  rule (newest store wins per byte, across both chains)
-  are pinned.
+- **O14 — Dual k∪0 walk: RULED 2026-12-21, option (a),
+  merge-walk semantics pinned; no encoding change.** §7.5
+  and §9.3 now pin: a chained load of class k ≠ 0 snapshots
+  **both frontier[k] and frontier[0] at allocation**, at the
+  same point as its anchor (the LSQ entry holds the snapshot
+  pair, §9.2), and younger stores on either chain are never
+  walked. The walk **interleaves the two chains by
+  decreasing STA position** (always step the newer chain
+  head, epoch-aware) — a single-chain walk over the union —
+  so per byte the newest covering store wins by position
+  order, covered bytes are never overwritten by an older
+  store, and the walk stops at full byte coverage; bytes
+  uncovered when both chains exhaust read from memory
+  subject to the drain rules. The shadowing case that
+  motivated the item — class-k S5 covering all 8 bytes, a
+  newer class-0 S7 covering bytes 0–3, value taking 0–3
+  from S7 and 4–7 from S5 — is recorded in §7.5. The walk
+  stalls on address/data not yet arrived on either chain,
+  walk-budget degradation to drain behaviour applies to the
+  merged walk unchanged, a class-0 chained load walks chain
+  0 only, and null/PAD entries pass through on either chain
+  (O13). Options considered and not taken: (b) sequential
+  full walks of each chain with per-byte position
+  arbitration afterwards (simpler control, but no early
+  stop — worst-case latency is the sum of both chains), and
+  (c) no class-0 walk for class-k loads (compiler proves no
+  class-0 aliasing — unsound across the ABI boundary, since
+  escaped stores are class 0 by rule and may alias
+  anything).
 - **O15 — kind = 3 (prefetch-only) is provisional.** The
   prefetch-only descriptor (§7.5, kind 3) was invented by
   the encoding pass; isa-outline.md reserves kind 3. It
