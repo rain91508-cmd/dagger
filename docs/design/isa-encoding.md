@@ -425,7 +425,8 @@ each pair is {v, v + 32} over the op5 value v.
 {0x06, 0x07}, which do not decode as RR3.]**
 
 Semantics: FMA: dst = fma(src1, src2, src3) over binary64,
-round-to-nearest-even in v1 (open item O8). SEL:
+rounded per the dynamic rounding mode in frm (§7.9 — RR3
+has no rm field, and its rsv bits stay MBZ). SEL:
 dst = (src1 ≠ 0) ? src2 : src3, bitwise, type-agnostic.
 
 ### 4.5 BR.CMP — compare and branch
@@ -538,15 +539,32 @@ src value + offset. Fiber-bearing (absolute form).
 
 | Bits | Field | Notes |
 |---|---|---|
-| [63:34] | rsv 30 | MBZ |
-| [33:24] | src1 10 | used by SETTLS only; MBZ otherwise |
+| [63:46] | rsv 18 | MBZ |
+| [45:34] | csr 12 | RDCSR/WRCSR only; MBZ otherwise |
+| [33:24] | src1 10 | WRCSR and SETTLS only; MBZ otherwise |
 | [23:16] | sysop 8 | table below |
-| [15:8] | rsv 8 | MBZ — SYS64 carries **no** fiber field despite the position |
+| [15:8] | abs fiber 8 | RDCSR/WRCSR only; MBZ otherwise |
 | [7:2] | op6 = 0x03 | |
 | [1:0] | 11 | |
 
-Sum: 30 + 10 + 8 + 8 + 6 + 2 = 64 ✓. Fiber-less; does not move
-the cursor.
+Sum: 18 + 12 + 10 + 8 + 8 + 6 + 2 = 64 ✓. SYS64 is fiber-less
+and does not move the cursor, **except** RDCSR/WRCSR, which
+are fiber-bearing long forms: absolute fiber at the canonical
+[15:8] position (§0), re-basing the cursor like LI64/PFCONF/
+CALL.X. RDCSR writes the CSR value (zero-extended) to its
+placement fiber's register — the RDSPEC destination convention
+(§2.7); it has no dst field. WRCSR writes the src1 value to
+the CSR and leaves the chain value unchanged. The CSR map and
+access rules are §7.9.
+
+The CSR instructions live here and not in SYS32 because SYS32
+has only 16 bits above its sysop field — a 12-bit CSR number
+plus a 10-bit source operand does not fit — while SYS64
+already carries src1 at [33:24] (the SETTLS precedent) and has
+the absolute-fiber position free. The cost is that a CSR
+access is a 64-bit instruction; accepted, because the users
+(fesetround, fetestexcept, context switch, cycle reads) are
+rare or can pay 8 bytes. **[O8 ruled (d), 2026-12-21.]**
 
 | sysop | Name | Semantics |
 |---|---|---|
@@ -554,10 +572,14 @@ the cursor.
 | 1 | EBREAK | Breakpoint trap. |
 | 2 | FENCE | Encoding reserved; semantics deferred to the memory model (O5, ruled — §11). |
 | 3 | SETTLS | TLS pointer := src1 value. The designated thread-setup instruction (isa-outline.md). |
-| 4–255 | — | Reserved. |
+| 4 | RDCSR | Placement fiber register := CSR[csr] (zero-extended). §7.9. |
+| 5 | WRCSR | CSR[csr] := src1 value. Chain value unchanged. §7.9. |
+| 6–255 | — | Reserved. |
 
-Trap cause codes for ECALL/EBREAK are a runtime convention,
-not pinned by this specification.
+Sysop values 4 and 5 exist only in SYS64; in SYS16/SYS32 they
+are reserved and illegal (§10, item 13). Trap cause codes for
+ECALL/EBREAK are a runtime convention, not pinned by this
+specification.
 
 ## 6. Opcode map
 
@@ -776,9 +798,13 @@ FP-ARITH (op6 = 0x02), funct = {fop 3 at [47:45], rm 3 at
 | 6 | FMAX |
 | 7 | reserved |
 
-rm: 0 = RNE, 1 = RTZ, 2 = RDN, 3 = RUP, 4 = RMM, 5–7
-reserved. FMIN/FMAX follow RISC-V semantics (a single NaN
-operand yields the other operand; −0 < +0).
+rm: 0 = RNE, 1 = RTZ, 2 = RDN, 3 = RUP, 4 = RMM, 5–6
+reserved, 7 = DYN (the dynamic rounding mode in frm, §7.9).
+FMIN/FMAX follow RISC-V semantics (a single NaN operand
+yields the other operand; −0 < +0). FP operations accumulate
+the sticky IEEE exception flags into fflags (§7.9), with
+RISC-V flag behaviour (e.g. FMIN/FMAX and FEQ raise NV on a
+signalling NaN input; FLT/FLE raise NV on any NaN input).
 
 FP-MISC (op6 = 0x03), funct = fop 6:
 
@@ -796,9 +822,12 @@ FP-MISC (op6 = 0x03), funct = fop 6:
 | 0x09 | FMV.D | bit copy src1 → dst; src2 field MBZ |
 | 0x0A–0x3F | reserved | |
 
-Conversions use RNE in v1 (open item O8).
+Conversions are always-dynamic: they round per frm (§7.9).
+The FP-MISC funct space has no rm field, so there is no
+static-mode conversion encoding.
 
-FP-CHAIN (op6 = 0x13), funct = {fop 3, rm 3} as FP-ARITH:
+FP-CHAIN (op6 = 0x13), funct = {fop 3, rm 3} as FP-ARITH
+(rm values as FP-ARITH, including 7 = DYN):
 
 | fop | Op |
 |---|---|
@@ -960,6 +989,65 @@ count, intent} per stream.
   form, fiber-bearing) — CALL32 and JMP48 are fiber-less and
   terminate the cursor's fiber.
 
+### 7.9 User-mode CSRs and rounding **[O8 ruled (d), 2026-12-21]**
+
+A minimal user-mode CSR mechanism: RDCSR/WRCSR in the SYS64
+group (§5.4) access a small set of architectural registers.
+These are user-mode state, not privileged control state — the
+core is user-mode only and the OS interface remains a call
+(ECALL). The defined addresses are the RISC-V ones, to ease
+LLVM porting:
+
+| CSR | Name | Access | Semantics |
+|---|---|---|---|
+| 0x001 | fflags | RW | 5 sticky IEEE exception bits: [4] NV, [3] DZ, [2] OF, [1] UF, [0] NX. |
+| 0x002 | frm | RW | 3-bit dynamic rounding mode; values 0–4 (as the rm field: RNE/RTZ/RDN/RUP/RMM). |
+| 0x003 | fcsr | RW | Combined view: fflags at [4:0], frm at [7:5]. |
+| 0xC00 | cycle | RO | 64-bit core cycle counter. |
+| 0xC01 | time | RO | 64-bit wall-clock counter; frequency implementation-defined (a simulator may tie it to cycle). |
+| 0xC02 | instret | RO | 64-bit count of retired instructions. |
+| all else | — | — | Reserved. |
+
+Rules:
+
+- RDCSR zero-extends the CSR value into the placement fiber's
+  register. WRCSR writes the src1 value: for fflags only bits
+  [4:0] are taken, for frm bits [2:0], for fcsr bits [7:0];
+  higher written bits are ignored.
+- Reading an undefined CSR traps (illegal instruction).
+  Writing a read-only CSR (cycle/time/instret) traps. Writing
+  frm, or the frm field of fcsr, with a value of 5–7 traps
+  (§10, item 16).
+- Reset state: frm = RNE (0), fflags = 0. Counters are
+  monotonic and are not restored on flush or context switch
+  (the runtime may snapshot them for accounting; it cannot
+  write them).
+- fflags accumulates: each FP operation ORs its IEEE
+  exception flags into fflags. The accumulation is precise
+  with respect to flush — flags from FP operations on a
+  flushed path never become visible, as if accumulation
+  happened in program order at retire.
+- Rounding model: FP-ARITH and FP-CHAIN carry a static rm
+  field, with rm = 7 (DYN) selecting frm (§7.4). RR3 FMA and
+  the FCVT conversions have no rm field and are
+  always-dynamic: they round per frm.
+- Ordering: accesses to the same CSR are program-ordered. A
+  write to frm (or fcsr) is ordered against FP issue: an FP
+  operation's rounding mode is frm as of its issue, so
+  operations issued before the write use the old mode and
+  those issued after use the new one; an implementation may
+  serialise FP issue around a frm write (fesetround is a
+  barrier in practice). A read of fflags/fcsr observes the
+  accumulated flags of all FP operations older than the
+  RDCSR in program order; a write to fflags/fcsr is likewise
+  ordered, so younger FP operations accumulate onto the
+  written value. A WRCSR on a flushed path has no effect.
+- CSR state is per thread, not per lane (like LR/SP/TLS,
+  §9.2): FP operations in any lane use the one frm and
+  accumulate into the one fflags. Save/restore across a
+  context switch is the runtime's job, via RDCSR/WRCSR
+  (§8.3).
+
 ## 8. LLVM MC-layer notes
 
 ### 8.1 Operand classes
@@ -988,6 +1076,7 @@ count, intent} per stream.
 | `DescOffset9` | 9 | §7.5 | signed bytes |
 | `PFStride` | 16 | §7.7 | signed bytes |
 | `PFCount` | 12 | §7.7 | per form |
+| `CsrNum` | 12 | §7.9 | defined addresses only; named or numeric |
 
 ### 8.2 Assembler syntax conventions (assumed)
 
@@ -1010,6 +1099,10 @@ count, intent} per stream.
   `.x` for the extended forms and bracketed fields for
   dep/class/reuse, e.g. `ldop.x.w.guaranteed [dep=3]`,
   `stop.x.d [class=2, link=5]`, `ldop.x.b.none [reuse, off=-8]`.
+- CSR access: `rdcsr <csr>` (writes the placement fiber
+  register) and `wrcsr <csr>, <src>`, with the fiber placement
+  prefix as usual; `<csr>` is a defined name (`fflags`, `frm`,
+  `fcsr`, `cycle`, `time`, `instret`) or a numeric address.
 
 ### 8.3 Pseudos and expansions
 
@@ -1029,6 +1122,19 @@ There are no load/store instructions other than the
 descriptors: a "load" in the backend is an LDOP(.X) plus its
 hand-13 phase write (emitted by the instruction scheduler where
 the address is produced) plus window reads at the use points.
+
+CSR access maps directly onto RDCSR/WRCSR (§5.4, §7.9):
+LLVM's CSR read/write intrinsics lower to them with the
+RISC-V CSR numbers unchanged. The C `fenv` surface is
+`fesetround` = WRCSR frm, `fegetround` = RDCSR frm,
+`fetestexcept` = RDCSR fflags, `feclearexcept` = WRCSR
+fflags. The compiler emits rm = 7 (DYN) for FP-ARITH/FP-CHAIN
+operations by default, so `fesetround` is honoured; a static
+rm is emitted only under rounding-math assumptions that permit
+it. FMA and FCVT always read frm, so they honour
+`fesetround` unconditionally. Saving and restoring fcsr
+across a context switch is the runtime's job, via RDCSR/WRCSR
+alongside the TLS pointer and the fiber-select cursor.
 
 ## 9. Simulator notes
 
@@ -1084,6 +1190,11 @@ Global:
   intent} + microarchitectural watermark/usefulness state
   (prefetch-streams.md). Hint state: not checkpointed,
   invalidated on context switch.
+- CSR state (per thread, §7.9): frm (3 bits, reset RNE),
+  fflags (5 sticky bits, reset 0), and the 64-bit counters
+  cycle / time / instret. Not checkpointed on flush — the
+  precise-flag and flushed-write rules are §9.3; saved and
+  restored by the runtime on context switch.
 - PC, and the ROB/recovery state of fiber-issue.md (the ROB is
   the recovery anchor; its internals are not encoding state).
 
@@ -1145,6 +1256,18 @@ the LQ/STA/STD allocation pointers above.
   establishes its own cursor. On trap return: restore the
   cursor from the save slot before resuming at the saved PC —
   the one path that resumes mid-block.
+- **CSR access.** RDCSR/WRCSR issue as members of their
+  placement fiber: RDCSR produces the chain value (scoreboard
+  as any fiber-register write), WRCSR consumes src1 as a
+  cross input and passes the chain value through unchanged.
+  Ordering is §7.9: same-CSR accesses program-ordered; an FP
+  operation's rounding mode is frm sampled at its issue; an
+  fflags/fcsr read observes the flags of all FP operations
+  older in program order, and flag accumulation is precise
+  under flush (flushed-path FP operations contribute no
+  flags; a flushed WRCSR has no effect). A simulator may
+  implement all of this by serialising around CSR accesses
+  and FP retire; the architectural rules are the contract.
 
 ## 10. Illegal encodings (consolidated)
 
@@ -1178,9 +1301,14 @@ An implementation must trap (illegal instruction) on:
     draft swept the descriptors into this rule, which would
     have made every LDOP.X/STOP.X illegal.]**
 15. A reserved funct/fop/rm value: RR48 funct 0x13–0x3F
-    (§7.1); FP-ARITH fop 7 or rm 5–7; FP-MISC fop 0x0A–0x3F;
-    FP-CHAIN fop 2–7 (§7.4). **[corrected: §7 reserved these
-    values but this list previously omitted the trap rule.]**
+    (§7.1); FP-ARITH fop 7 or rm 5–6; FP-MISC fop 0x0A–0x3F;
+    FP-CHAIN fop 2–7 or rm 5–6 (§7.4; rm 7 = DYN is legal).
+    **[corrected: §7 reserved these values but this list
+    previously omitted the trap rule.]**
+16. RDCSR/WRCSR naming an undefined CSR; WRCSR to a
+    read-only CSR (cycle/time/instret); WRCSR writing frm, or
+    the frm field of fcsr, with a rounding-mode value of 5–7
+    (§7.9).
 
 Contract breaches that are **not** traps (undefined result, a
 checked simulator should flag them): reading a hand slot
@@ -1310,19 +1438,32 @@ an item is ruled.
   inside the form); which route is taken is decided when
   a concrete need exists. The reserved values are what
   keep both routes open, so they stay reserved.
-- **O8 — Rounding modes beyond RNE in FMA and FCVT.** FP
-  RR3 FMA and all FCVT forms are RNE-only in v1 (FP-ARITH
-  carries a full rm field). Options: accept (current); or
+- **O8 — Rounding modes beyond RNE in FMA and FCVT —
+  RULED 2026-12-21: option (d), add a minimal user-mode
+  CSR mechanism.** The root cause was not the missing rm
+  fields but the missing home for this class of state:
+  there was no CSR mechanism at all, which also left
+  fflags (so C's `fenv` had nothing to read) and the
+  cycle/time/instret counters homeless. Ruled in: RDCSR/
+  WRCSR in the SYS64 group (§5.4 — SYS32 cannot fit a
+  12-bit CSR number plus a source operand) and the defined
+  CSR map at the RISC-V addresses (§7.9: fflags 0x001,
+  frm 0x002, fcsr 0x003, cycle/time/instret 0xC00–0xC02;
+  undefined reads and read-only writes trap). FP-ARITH and
+  FP-CHAIN gain rm = 7 (DYN, use frm); RR3 FMA and the
+  FCVT conversions, which have no rm field, are
+  always-dynamic and round per frm — so directed rounding
+  works everywhere and `fesetround` is honoured
+  unconditionally by the forms that cannot encode a static
+  mode. Superseded: (a) accept RNE-only FMA/FCVT; (b)
   spend RR3's rsv 2 on a partial rm select for FMA only —
-  2 bits encode at most four values, so at least one of
-  the five rounding modes (RNE/RTZ/RDN/RUP/RMM) stays
-  unencodable, and FCVT is untouched either way (its
-  FP-MISC funct space has no spare field). **[corrected:
-  an earlier draft implied the rsv bits could carry an rm
-  select; they cannot carry all five modes, and they do
-  nothing for FCVT.]** *Recommendation: accept; RNE-only
-  conversion is the common case, and the rsv bits stay
-  available.*
+  2 bits encode at most four of the five modes and do
+  nothing for FCVT **[corrected: an earlier draft implied
+  the rsv bits could carry an rm select; they cannot carry
+  all five modes]**; (c) a dynamic rounding-mode register
+  without a CSR mechanism around it — (d) is (c) with the
+  mechanism, which is what makes fflags and the counters
+  free in the same stroke. RR3's rsv bits stay MBZ.
 - **O9 — PFCONF 2D packing limits.** The 2D tiled form packs
   rows and row length into count 12 as 6 + 6 bits (≤ 63
   each). Options: accept (current); or add a PFCONF2

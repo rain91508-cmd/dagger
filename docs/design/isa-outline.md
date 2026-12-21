@@ -106,6 +106,32 @@ never freely through the destination field.
 All specials except the reserved encoding are readable by any
 operand.
 
+## User-mode CSRs and rounding
+
+A minimal user-mode CSR mechanism (RDCSR/WRCSR, in the SYS64
+group) gives the thread a small set of architectural registers
+at the RISC-V addresses: `fflags` (0x001, the five sticky IEEE
+exception bits), `frm` (0x002, the dynamic rounding mode),
+`fcsr` (0x003, the combined view), and the read-only 64-bit
+counters `cycle` / `time` / `instret` (0xC00–0xC02). Everything
+else is reserved; reading an undefined CSR or writing a
+read-only one traps. These are user-mode registers, not
+privileged control state — the OS interface remains a call.
+RDCSR writes the value to its placement fiber's register;
+WRCSR takes its value from a source operand. CSR state is per
+thread, and saving/restoring fcsr across a context switch is
+the runtime's job via these instructions.
+
+The rounding model mirrors RISC-V's two halves. FP arithmetic
+forms carry a static rounding-mode field (RNE/RTZ/RDN/RUP/RMM),
+with one value — DYN — selecting the dynamic mode in `frm`, so
+`fesetround` is honoured by default. The forms with no room
+for a mode field (RR3 FMA, the FCVT conversions) are
+always-dynamic: they round per `frm`. FP operations accumulate
+their IEEE exception flags into `fflags`, precisely with
+respect to flush. (Encoding detail: isa-encoding.md §5.4,
+§7.9.)
+
 ## Destination
 
 An instruction writes its placement fiber's register by default —
