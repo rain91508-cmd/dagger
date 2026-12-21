@@ -272,8 +272,8 @@ Opcode field op5 at [6:2], except CALL (op4 at [5:2], §3.4).
 
 Sum: 7 + 10 + 2 + 6 + 5 + 2 = 32 ✓. Field positions match
 RI32 (§3.2) exactly. There is no funct field at
-32 bits: the operation is enumerated in the opcode space (§6.2,
-open item O7).
+32 bits: the operation is enumerated in the opcode space (§6.2;
+O7, ruled — §11).
 
 ### 3.2 RI32 — integer register-immediate
 
@@ -387,8 +387,8 @@ Sum: 6 + 10 + 10 + 6 + 8 + 6 + 2 = 48 ✓.
 | [1:0] | 10 | |
 
 Sum: 16 + 10 + 6 + 8 + 6 + 2 = 48 ✓. Like RI32, RI48 has no
-funct field; operations enumerate in the opcode space (open
-item O7).
+funct field; operations enumerate in the opcode space (O7,
+ruled — §11).
 
 ### 4.3 FP48 — floating-point (the RR48 frame)
 
@@ -722,7 +722,7 @@ RR48 funct 6 (op6 = 0x00):
 | 0x13–0x3F | reserved |
 
 The M extension exists only in this funct space in v1 — there
-is no 32-bit M form (open item O7).
+is no 32-bit M form (O7, ruled — §11).
 
 CHAIN funct 3 (16-bit, §2.4); both operands are the chain value
 and imm5, result to the fiber register:
@@ -1293,16 +1293,23 @@ an item is ruled.
   later without disturbing any existing encoding, if
   compiler density data says it pays.
 - **O7 — Operations enumerated in opcode space at 32 bits
-  (and in RI48).** RR32/RI32/RI48 have no funct field, so
-  each operation is a major opcode: 29 of 32 op5 values are
-  used at 32 bits, and the M extension exists only at 48
-  bits. Consequence: future integer operations at 32 bits
-  have almost no room. Options: accept (current); or
-  reclaim space by moving SEL/SELI out of the enumerated
-  space into a funct-carrying frame (they are the least
-  frequent of the enumerated ops). *Recommendation: accept
-  for v1; if a future operation needs a 32-bit home, SEL is
-  the first candidate to move.*
+  (and in RI48) — RULED 2026-12-21: option (a), the
+  nearly exhausted 32-bit opcode space is accepted.**
+  RR32 and RI32 (and RI48) have no funct field, so
+  operations enumerate in major-opcode space: 29 of 32
+  op5 values are assigned at 32 bits, and the M extension
+  lives only in the RR48 funct space. The 32-bit tier is
+  closed for v1: no operation is added to it, and none is
+  evicted to bank headroom for unspecified future
+  operations. If a future operation needs a 32-bit home,
+  it either displaces SEL — whose 48-bit form exists, and
+  which is the named first candidate to move, being the
+  least frequent of the enumerated operations — or enters
+  through a reserved-value funct-escape (one reserved op5
+  value becoming an escape prefix into a funct space
+  inside the form); which route is taken is decided when
+  a concrete need exists. The reserved values are what
+  keep both routes open, so they stay reserved.
 - **O8 — Rounding modes beyond RNE in FMA and FCVT.** FP
   RR3 FMA and all FCVT forms are RNE-only in v1 (FP-ARITH
   carries a full rm field). Options: accept (current); or
