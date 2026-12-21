@@ -999,8 +999,10 @@ stream between loads of different element sizes.
 Stream ids are 1–7 in both PFCONF and load descriptors;
 descriptor stream 0 = none. PFCONF with stream = 0 is illegal.
 The intent bit (PFCONF bit [59]): 0 = demand fills, 1 =
-read-for-ownership intent for store streams (store-stream
-triggering itself is deferred — open item O10).
+read-for-ownership intent (v1 streams are load-triggered
+only; the intent bit applies to load-triggered streams
+configured for ownership — store-triggered streams are
+deferred, O10 ruled, §11).
 Prefetch-streams.md owns the timing/degree policy; this note
 pins only the configured state: {form, base value, stride,
 count, intent, latched element size (from the first
@@ -1525,19 +1527,32 @@ an item is ruled.
   (which would have dissolved the cap, at the price of
   deleting PFCONF and materialising parameters as values —
   PFCONF remains the mechanism).
-- **O10 — Store streams.** PFCONF carries an RFO intent bit,
-  but store descriptors have no stream field in v1 (their
-  stream positions carry class), so nothing can trigger a
-  store stream. Options: defer (current); or give STOP.X a
-  stream field in its spare bits ([13:12] is 2 bits — none
-  plus stream ids 1–3 only, a truncated space that does not
-  match the 1–7 stream ids of PFCONF and load descriptors).
+- **O10 — Store streams — RULED 2026-12-21: option (a),
+  deferred.** V1 prefetch streams are load-triggered only:
+  stream ids live on load descriptors, and PFCONF's RFO
+  intent bit (§7.7) applies to load-triggered streams
+  configured for ownership — the compiler covers the
+  read-for-ownership pattern with a load-triggered stream
+  when it knows a region is about to be written. Store
+  descriptors carry no stream field (their stream positions
+  carry the alias class), so nothing can trigger a stream
+  from the store side, and no encoding changes for this
+  ruling. Considered and not taken: (b) spending STOP.X
+  [13:12] as a 2-bit store stream id — none plus stream
+  ids 1–3 only, asymmetric against the 1–7 ids of PFCONF
+  and load descriptors and available only in the extended
+  descriptor form, a poor shape to standardise early
   **[corrected: the 2-bit space was previously described as
-  if it could carry the stream space; it cannot.]**
-  *Recommendation: defer;
-  demand streams are the v1 mechanism of
-  prefetch-streams.md, and a 2-bit store-stream space is a
-  poor thing to standardise early.*
+  if it could carry the stream space; it cannot]**; and
+  (c) rebalancing the store descriptor for a full 3-bit
+  stream field, which spends contract-machinery bits
+  (class/link space) on a hint. Store-triggered RFO
+  (memset/memcpy destinations, streaming writes — which
+  often want non-temporal/bypass treatment rather than
+  RFO-into-cache in any case) is deferred until stream
+  usage data says it pays; the stream mechanism is still
+  unvalidated, and demand streams are the v1 mechanism of
+  prefetch-streams.md.
 - **O11 — Prior fields are MBZ.** The BR prior fields (2
   bits at 32, 3 at BR.CMP) are reserved for the parked
   branch-prediction partition and must be zero in v1. The
