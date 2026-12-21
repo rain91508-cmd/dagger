@@ -25,9 +25,26 @@ allocated sequentially by construction.
 - Register Bridging built in from the start, not bolted on: a
   small decode-stage circular buffer redirects consumers past
   relay (RMOV) instructions to the original producer.
-- Conventional out-of-order backend (scheduler, LSQ, ROB);
-  recovery is a register-pointer restore from the ROB, not a
-  RAT checkpoint/restore.
+- Out-of-order backend per the design notes below (fiber-based
+  issue, clustered lanes, positional LSQ); recovery is a
+  register-pointer restore from the ROB, not a RAT
+  checkpoint/restore.
+
+## Design notes
+
+Architecture ideas under development live in 
+(recorded as ideas, not yet ruled as the design):
+
+-  — compiler-formed dependence chains (fibers)
+  with head-only wakeup, replacing the CAM issue queue.
+-  — per-lane compute + register files with
+  ISA-visible lane assignment via the fiber id.
+-  — positional LQ/STA/STD hands with
+  compiler-assigned, contract-based load/store dependencies.
+-  — the PAD/STPAD frontier-bump primitive
+  that keeps positional counts path-invariant at joins.
+-  — compiler-configured prefetch pattern
+  registers with hardware-controlled degree and timing.
 
 ## Lineage and prior art
 

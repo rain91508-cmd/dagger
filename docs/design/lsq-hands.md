@@ -2,7 +2,7 @@
 
 Status: **idea, recorded 2026-12-20. Not yet ruled as the DAGGER design; unevaluated.**
 Origin: proposed by Chen Peng, 2026-12-20; feasibility analysis and corrections in the DAGGER study chat of the same date.
-Depends on: the hand/positional naming scheme of Clockhands, and the PAD primitive defined below (shared with the register hands).
+Depends on: the hand/positional naming scheme of Clockhands, and the PAD equalisation primitive (`pad-equalisation.md`), whose store-hand form STPAD is used here.
 
 ## Motivation
 
