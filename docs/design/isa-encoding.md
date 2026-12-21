@@ -1,0 +1,1235 @@
+# ISA Encoding — DAGGER Instruction Encoding Specification
+
+Status: implementer's encoding specification, December 2026. This
+note pins every encoding decision needed to build (a) an LLVM
+MC-layer backend and (b) an ISA simulator: format layouts with
+exact bit ranges, the opcode map, operand classes, and simulator
+state/hooks. It is consistent with, and subordinate to,
+`isa-outline.md`; mechanism rationale lives in the design notes
+(`fiber-issue.md`, `clustered-lanes.md`, `lsq-hands.md`,
+`pad-equalisation.md`, `prefetch-streams.md`) and is not
+re-derived here. Where this note had to pin something the outline
+left open, the pin is marked **[pin]**.
+
+## 0. Conventions
+
+- Bits are numbered [n−1:0], bit 0 = least significant. Parcel 0
+  (bits [15:0]) sits at the lowest address; multi-parcel
+  instructions are little-endian in memory.
+- Length code = bits [1:0] of parcel 0: 00 = 16, 01 = 32,
+  10 = 48, 11 = 64. All instructions are 2-byte aligned.
+- PC-relative offsets (branches, calls) are signed and in units
+  of parcels (2 bytes): target = PC + offset × 2, where PC is the
+  byte address of the instruction itself.
+- The opcode field starts at bit 2 in every format of every
+  length class. Opcode widths vary per format (tables below);
+  two formats (CALL32, RR3) occupy an aligned *pair* of values in
+  the next-wider opcode field because one of their field bits
+  overlaps it — stated where it occurs.
+- Field order is canonical within a class: opcode, fiber,
+  destination, src1, src2, src3, then the format tail
+  (funct / immediate / offset) at the top. Within each
+  (length class, fiber kind) group the fiber and destination
+  fields sit at fixed bit positions:
+  - 32-bit RR/RI: dst at [12:7]; delta anchored with its LSB at
+    bit 13 (width 1 in RR, 2 in RI).
+  - 48-bit RR/RI/FP and all 64-bit fiber-bearing forms: absolute
+    fiber at [15:8], dst at [21:16].
+  - 16-bit delta forms: delta at bit [7].
+- Sources are ordered src1, then src2, then src3, upward from
+  their anchor.
+- Reserved bits are **MBZ** (must be zero). An instruction with a
+  reserved bit set, or matching an illegal-encoding rule in §10,
+  raises an illegal-instruction trap.
+- "Fiber-bearing" instructions carry a fiber field (delta or
+  absolute) and re-base the fiber-select cursor to their own
+  fiber. Control forms at 32/64 bits (BR, CALL, CALL.X is
+  fiber-bearing — see its table), descriptors, PAD, and SYS forms
+  are fiber-less unless their table says otherwise.
+
+## 1. Operand encodings
+
+### 1.1 Full source operand (10 bits)
+
+    [9]    locality
+    [8:5]  hand | lane field (4)
+    [4:0]  distance (5)
+
+- locality = 0: `hand` (0–15) of the executing lane; `distance`
+  counts back from that hand's RP (0 = most recent write).
+- locality = 1: the low 3 bits of the hand|lane field are a lane
+  id, the field's top bit is 0 (MBZ — §10); the operand reads that
+  lane's hand 0 rotating window. Remote specials are illegal.
+- Hand 0, distance 28–31, names the specials: 28 = LR, 29 = SP,
+  30 = current fiber register, 31 = const 0. The special test is
+  `hand == 0 && distance ≥ 28`, local operands only.
+- Source operands naming hands 13–15 read the combined
+  load-result window: combined distance = (hand − 13) × 32 +
+  distance (0–95), counting result-allocating load descriptors
+  since the target load's descriptor (isa-outline.md).
+
+### 1.2 Short source operand (8 bits, RR32 only)
+
+    [7:4]  hand (4)
+    [3:0]  distance (4)
+
+Local only: no locality bit, no remote form, and distance ≤ 15
+cannot reach the hand-0 specials (28–31). The compiler places the
+operand that needs specials, remote reach, or distance > 15 in
+src1 (the full operand).
+
+### 1.3 Destination field (6 bits, where present)
+
+    [5:4]  mode
+    [3:0]  payload
+
+| Mode | Name | Semantics |
+|---|---|---|
+| 00 | FIBER | Fiber register only; payload is format-defined spare. |
+| 01 | DUAL | Fiber register **and** next slot of hand `payload`. |
+| 10 | HAND | Next slot of hand `payload` only; fiber register unchanged. |
+| 11 | SPEC | Special destination; payload[1:0] = special index (distance − 28: 0 = LR, 1 = SP, 2 = fiber register, 3 = const 0), payload[3:2] MBZ. Only SP (index 1), and only from the stack-adjust class (§7.2), is legal. |
+
+Destination writes to hands 13–15 (DUAL/HAND modes) are the
+memory address/data phase writes of §7.5 — they are ordinary
+destination writes whose hand number makes them phases.
+
+### 1.4 Fiber fields
+
+- **Delta** (1–3 bits, per format): new fiber = cursor fiber +
+  delta (mod 32), in the cursor's lane. Deltas are forward only;
+  a backward or cross-lane placement uses an absolute form or
+  SETF. Delta 0 = the cursor's own fiber.
+- **Absolute fiber** (8 bits): the fiber-select value itself —
+  [7:5] = lane, [4:0] = fiber within the lane.
+- Every fiber-bearing instruction re-bases the cursor to its own
+  fiber (delta forms: cursor fiber += delta, lane unchanged).
+
+### 1.5 Immediates
+
+| Name | Width | Interpretation |
+|---|---|---|
+| imm5 (CHAIN) | 5 | Per funct (§7.1): sign-extended for CADD/CSUB, zero-extended for logic, shift amount for shifts. |
+| imm7 (RI32) | 7 | Sign-extended for ADDI/SLTI/SLTIU/SELI; zero-extended for ANDI/ORI/XORI; shifts use imm7[5:0], imm7[6] MBZ. |
+| imm16 (RI48) | 16 | Same rules as imm7, at 16 bits; shifts use imm16[5:0], imm16[15:6] MBZ. |
+| imm42 (LI64) | 42 | Sign-extended to 64 bits. |
+| offset9 (descriptor) | 9 | Signed byte offset, −256..+255 (§7.5). |
+
+## 2. Format tables — 16-bit class (length code 00)
+
+Opcode field: op5 at [6:2] for every 16-bit format **[pin: the
+outline's 4-bit-opcode formats (SETF, PAD, LDOP/STOP) are carried
+in the same 5-bit field; their spare bit is absorbed into the
+opcode space]**.
+
+### 2.1 SETF — set fiber-select cursor (fiber-less effect: it *is* the anchor)
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15] | rsv | MBZ |
+| [14:7] | absfiber 8 | [14:12] lane, [11:7] fiber |
+| [6:2] | op5 = 0x00 | |
+| [1:0] | 00 | |
+
+Sum: 1 + 8 + 5 + 2 = 16 ✓. Sets the cursor to absfiber; carries
+no delta and does not itself belong to a fiber.
+
+### 2.2 PAD — advance a hand's RP
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:11] | n 5 | 0–31; n = 0 is a legal no-op |
+| [10:7] | hand 4 | |
+| [6:2] | op5 = 0x01 | |
+| [1:0] | 00 | |
+
+Sum: 5 + 4 + 5 + 2 = 16 ✓. Fiber-less; does not move the cursor.
+Semantics per hand in §7.6.
+
+### 2.3 LDOP16 / STOP16 — memory descriptors
+
+The low 16 bits of the 32-bit descriptor forms (§3.5) are
+bit-identical to these; a 32-bit descriptor is the 16-bit form
+plus the extension fields above bit 15 **[pin]**.
+
+LDOP16:
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:14] | size 2 | §7.5 size table |
+| [13:12] | mode 2 | contract mode, §7.5 |
+| [11:9] | stream 3 | 0 = no stream; 1–7 = stream id |
+| [8:7] | kind 2 | §7.5 kind table |
+| [6:2] | op5 = 0x02 | |
+| [1:0] | 00 | |
+
+STOP16:
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:14] | size 2 | §7.5 size table |
+| [13:12] | link 2 | store chain link, §7.5 |
+| [11:8] | class 4 | alias class (repurposed stream+kind positions) |
+| [7] | rsv | MBZ |
+| [6:2] | op5 = 0x03 | |
+| [1:0] | 00 | |
+
+Sums: 2 + 2 + 3 + 2 + 5 + 2 = 16 ✓ (LDOP); 2 + 2 + 4 + 1 + 5 +
+2 = 16 ✓ (STOP).
+
+### 2.4 CHAIN — chain-value ALU with immediate
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:11] | imm 5 | per funct, §1.5 |
+| [10:8] | funct 3 | §7.1 chain funct table |
+| [7] | delta 1 | |
+| [6:2] | op5 = 0x04 | |
+| [1:0] | 00 | |
+
+Sum: 5 + 3 + 1 + 5 + 2 = 16 ✓. Operates on the placement
+fiber's register (the chain value) and imm; result to the fiber
+register. No destination field, no full source.
+
+### 2.5 BR.S — branch on chain value
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:8] | offset 8 | signed, parcels: −128..+127 |
+| [7] | delta 1 | |
+| [6:2] | op5 | 0x05 = BRS.NZ, 0x08 = BRS.Z |
+| [1:0] | 00 | |
+
+Sum: 8 + 1 + 5 + 2 = 16 ✓. Fiber-bearing (it terminates the
+fiber whose chain value it tests, and re-bases the cursor to
+that fiber). Tests the placement fiber's register: NZ branches
+if ≠ 0, Z if = 0.
+
+### 2.6 TAP.S — export the chain value to a hand
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:12] | rsv 4 | MBZ |
+| [11:8] | dst hand 4 | any hand, including 13–15 (a phase write) |
+| [7] | delta 1 | |
+| [6:2] | op5 = 0x06 | |
+| [1:0] | 00 | |
+
+Sum: 4 + 4 + 1 + 5 + 2 = 16 ✓. Writes the placement fiber's
+register value to the next slot of `dst hand`; the fiber
+register is unchanged (a HAND-mode tap with the chain value as
+the implicit source).
+
+### 2.7 RDSPEC — special-read moves
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:11] | rsv 5 | MBZ |
+| [10:8] | spec 3 | 0 = RDTLS, 1 = RDLANE, 2–7 reserved (2 is the RDPC candidate, open item O3) |
+| [7] | delta 1 | |
+| [6:2] | op5 = 0x07 | |
+| [1:0] | 00 | |
+
+Sum: 5 + 3 + 1 + 5 + 2 = 16 ✓. Writes the named special value
+to the placement fiber's register.
+
+### 2.8 SYS16
+
+| Bits | Field | Notes |
+|---|---|---|
+| [15:7] | sysop 9 | 0 = EBREAK, 1 = ECALL, rest reserved |
+| [6:2] | op5 = 0x1F | |
+| [1:0] | 00 | |
+
+Sum: 9 + 5 + 2 = 16 ✓. Fiber-less.
+
+## 3. Format tables — 32-bit class (length code 01)
+
+Opcode field op5 at [6:2], except CALL (op4 at [5:2], §3.4).
+
+### 3.1 RR32 — integer register-register (one full + one short source)
+
+| Bits | Field | Notes |
+|---|---|---|
+| [31:24] | src2-short 8 | §1.2 |
+| [23:14] | src1 10 | full operand |
+| [13] | delta 1 | open item O1 (alternative: delta 2) |
+| [12:7] | dst 6 | §1.3 |
+| [6:2] | op5 | per-operation values, §6.2 |
+| [1:0] | 01 | |
+
+Sum: 8 + 10 + 1 + 6 + 5 + 2 = 32 ✓. There is no funct field at
+32 bits: the operation is enumerated in the opcode space (§6.2,
+open item O7).
+
+### 3.2 RI32 — integer register-immediate
+
+| Bits | Field | Notes |
+|---|---|---|
+| [31:25] | imm 7 | §1.5 |
+| [24:15] | src1 10 | full operand |
+| [14:13] | delta 2 | |
+| [12:7] | dst 6 | §1.3 |
+| [6:2] | op5 | per-operation values, §6.2 |
+| [1:0] | 01 | |
+
+Sum: 7 + 10 + 2 + 6 + 5 + 2 = 32 ✓.
+
+### 3.3 BR32 — branch on a predicate operand
+
+| Bits | Field | Notes |
+|---|---|---|
+| [31:30] | prior 2 | MBZ in v1 (parked predictor partition) |
+| [29:17] | offset 13 | signed, parcels: −4096..+4095 |
+| [16:7] | pred src 10 | full operand |
+| [6:2] | op5 | 0x18 = BRZ, 0x19 = BRNZ |
+| [1:0] | 01 | |
+
+Sum: 2 + 13 + 10 + 5 + 2 = 32 ✓. Fiber-less control form: it
+terminates the cursor's fiber (isa-outline.md).
+
+### 3.4 CALL32 — direct call
+
+| Bits | Field | Notes |
+|---|---|---|
+| [31:6] | offset 26 | signed, parcels: −2^25..2^25−1 (±64 MiB) |
+| [5:2] | op4 = 0xF | |
+| [1:0] | 01 | |
+
+Sum: 26 + 4 + 2 = 32 ✓. Writes LR := PC + 4 as a side effect;
+target = PC + offset × 2. In the 5-bit opcode field CALL
+occupies the aligned pair {0x0F, 0x1F} — bit [6] is offset
+bit 0. Fiber-less.
+
+### 3.5 LDOP.X / STOP.X — extended memory descriptors
+
+Bit-identical to §2.3 in bits [15:0] (with op5 = 0x1A / 0x1B),
+plus:
+
+LDOP.X extension:
+
+| Bits | Field | Notes |
+|---|---|---|
+| [31:23] | offset 9 | signed byte offset; MBZ if reuse = 0 |
+| [22] | reuse 1 | §7.5 |
+| [21:16] | dep 6 | mode-interpreted, §7.5 |
+| [15:0] | as LDOP16 | with op5 = 0x1A |
+
+STOP.X extension:
+
+| Bits | Field | Notes |
+|---|---|---|
+| [31:23] | offset 9 | signed byte offset; MBZ if reuse = 0 |
+| [22] | reuse 1 | §7.5 (STA address reuse) |
+| [21:16] | dep 6 | store chain link offset 0–63 (0 = head) |
+| [15:14] | size 2 | |
+| [13:12] | rsv 2 | MBZ (the 16-bit link field is unused here) |
+| [11:8] | class 4 | |
+| [7] | rsv | MBZ |
+| [6:2] | op5 = 0x1B | |
+| [1:0] | 01 | |
+
+Sums: 9 + 1 + 6 + 16 = 32 ✓ (both).
+
+### 3.6 FENCE32 / SYS32
+
+FENCE32: op5 = 0x1C at [6:2]; bits [31:7] MBZ. Encoding
+reserved; semantics deferred (open item O5).
+
+SYS32: op5 = 0x1D at [6:2]; sysop 9 at [15:7] (same space as
+SYS16: 0 = EBREAK, 1 = ECALL); bits [31:16] MBZ. Fiber-less.
+
+## 4. Format tables — 48-bit class (length code 10)
+
+Opcode field op6 at [7:2], except RR3 (op5 at [6:2], §4.4).
+
+### 4.1 RR48 — integer register-register (two full sources)
+
+| Bits | Field | Notes |
+|---|---|---|
+| [47:42] | funct 6 | §7.1 integer funct table (incl. M extension) |
+| [41:32] | src2 10 | |
+| [31:22] | src1 10 | |
+| [21:16] | dst 6 | |
+| [15:8] | abs fiber 8 | |
+| [7:2] | op6 = 0x00 | |
+| [1:0] | 10 | |
+
+Sum: 6 + 10 + 10 + 6 + 8 + 6 + 2 = 48 ✓.
+
+### 4.2 RI48 — integer register-immediate
+
+| Bits | Field | Notes |
+|---|---|---|
+| [47:32] | imm 16 | §1.5 |
+| [31:22] | src1 10 | |
+| [21:16] | dst 6 | |
+| [15:8] | abs fiber 8 | |
+| [7:2] | op6 | per-operation values, §6.2 |
+| [1:0] | 10 | |
+
+Sum: 16 + 10 + 6 + 8 + 6 + 2 = 48 ✓. Like RI32, RI48 has no
+funct field; operations enumerate in the opcode space (open
+item O7).
+
+### 4.3 FP48 — floating-point (the RR48 frame)
+
+Bit-identical layout to RR48. op6 selects the FP group
+(§6.3); funct is interpreted per group:
+
+- FP-ARITH (op6 = 0x02): funct [47:45] = fop 3, funct [44:42]
+  = rm 3 (§7.4).
+- FP-MISC (op6 = 0x03): funct [47:42] = fop 6 (§7.4).
+- FP-CHAIN (op6 = 0x13): funct as FP-ARITH (§7.4).
+
+Integer frames are integer-only in v1: no FP operation exists
+in RR32/RI32/RR48/RI48 funct or opcode spaces.
+
+### 4.4 RR3 — three full sources
+
+| Bits | Field | Notes |
+|---|---|---|
+| [47:46] | rsv 2 | MBZ |
+| [45:36] | src3 10 | |
+| [35:26] | src2 10 | |
+| [25:16] | src1 10 | |
+| [15:10] | dst 6 | |
+| [9:7] | delta 3 | |
+| [6:2] | op5 | 0x02 = FMA, 0x03 = SEL |
+| [1:0] | 10 | |
+
+Sum: 2 + 10 + 10 + 10 + 6 + 3 + 5 + 2 = 48 ✓. RR3 carries a
+delta, not an absolute fiber (isa-outline.md). In the 6-bit
+opcode field RR3 occupies the aligned pairs {0x04, 0x05}
+(FMA) and {0x06, 0x07} (SEL) — bit [7] is delta bit 0.
+
+Semantics: FMA: dst = fma(src1, src2, src3) over binary64,
+round-to-nearest-even in v1 (open item O8). SEL:
+dst = (src1 ≠ 0) ? src2 : src3, bitwise, type-agnostic.
+
+### 4.5 BR.CMP — compare and branch
+
+| Bits | Field | Notes |
+|---|---|---|
+| [47:45] | prior 3 | MBZ in v1 (parked predictor partition) |
+| [44:31] | offset 14 | signed, parcels: −8192..+8191 |
+| [30:21] | src2 10 | |
+| [20:11] | src1 10 | |
+| [10:8] | delta 3 | |
+| [7:2] | op6 | per-condition values, §6.3 |
+| [1:0] | 10 | |
+
+Sum: 3 + 14 + 10 + 10 + 3 + 6 + 2 = 48 ✓. Compares src1 vs
+src2 (condition in the opcode) and branches; writes nothing.
+Fiber-bearing via its delta (it terminates the fiber that
+produced the compared values).
+
+### 4.6 JMP48 — indirect jump / call **[pin: form added by this specification]**
+
+| Bits | Field | Notes |
+|---|---|---|
+| [47:43] | rsv 5 | MBZ |
+| [42] | link 1 | 1 = call (LR := PC + 6), 0 = jump |
+| [41:18] | offset 24 | signed **byte** offset, added to the target operand |
+| [17:8] | target src 10 | full operand |
+| [7:2] | op6 = 0x20 | |
+| [1:0] | 10 | |
+
+Sum: 5 + 1 + 24 + 10 + 6 + 2 = 48 ✓. Target address =
+src value + offset. Fiber-less control form: it terminates
+the cursor's fiber. RET is the pseudo with target = LR,
+offset = 0, link = 0 (§8).
+
+## 5. Format tables — 64-bit class (length code 11)
+
+Opcode field op6 at [7:2].
+
+### 5.1 LI64 — load immediate
+
+| Bits | Field | Notes |
+|---|---|---|
+| [63:22] | imm 42 | sign-extended |
+| [21:16] | dst 6 | |
+| [15:8] | abs fiber 8 | |
+| [7:2] | op6 = 0x00 | |
+| [1:0] | 11 | |
+
+Sum: 42 + 6 + 8 + 6 + 2 = 64 ✓.
+
+### 5.2 PFCONF — configure a prefetch stream
+
+| Bits | Field | Notes |
+|---|---|---|
+| [63:60] | rsv 4 | MBZ |
+| [59] | intent 1 | 0 = demand, 1 = read-for-ownership **[pin: carved from the outline's rsv]** |
+| [58:47] | count 12 | per form, §7.7 |
+| [46:45] | form 2 | §7.7 stream-form table |
+| [44:29] | stride 16 | signed byte stride |
+| [28:19] | base src 10 | full operand; its value at execution is the stream base |
+| [18:16] | stream 3 | 1–7 selects the descriptor; 0 is illegal |
+| [15:8] | abs fiber 8 | |
+| [7:2] | op6 = 0x01 | |
+| [1:0] | 11 | |
+
+Sum: 4 + 1 + 12 + 2 + 16 + 10 + 3 + 8 + 6 + 2 = 64 ✓.
+Fiber-bearing (it is a long form; it re-bases the cursor).
+
+### 5.3 CALL.X — far / indirect call
+
+| Bits | Field | Notes |
+|---|---|---|
+| [63] | rsv 1 | MBZ |
+| [62] | link 1 | 1 = call (LR := PC + 8), 0 = far jump |
+| [61:30] | offset 32 | signed **byte** offset, added to the target operand |
+| [29:26] | set id 4 | compiler-declared indirect target set; 0 = unchecked |
+| [25:16] | target src 10 | full operand |
+| [15:8] | abs fiber 8 | |
+| [7:2] | op6 = 0x02 | |
+| [1:0] | 11 | |
+
+Sum: 1 + 1 + 32 + 4 + 10 + 8 + 6 + 2 = 64 ✓. Target address =
+src value + offset. Fiber-bearing (absolute form).
+
+### 5.4 SYS64 — system group
+
+| Bits | Field | Notes |
+|---|---|---|
+| [63:34] | rsv 30 | MBZ |
+| [33:24] | src1 10 | used by SETTLS only; MBZ otherwise |
+| [23:16] | sysop 8 | table below |
+| [15:8] | rsv 8 | MBZ — SYS64 carries **no** fiber field despite the position |
+| [7:2] | op6 = 0x03 | |
+| [1:0] | 11 | |
+
+Sum: 30 + 10 + 8 + 8 + 6 + 2 = 64 ✓. Fiber-less; does not move
+the cursor.
+
+| sysop | Name | Semantics |
+|---|---|---|
+| 0 | ECALL | Trap to the runtime (system-call analogue). |
+| 1 | EBREAK | Breakpoint trap. |
+| 2 | FENCE | Encoding reserved; semantics deferred (O5). |
+| 3 | SETTLS | TLS pointer := src1 value. The designated thread-setup instruction (isa-outline.md). |
+| 4–255 | — | Reserved. |
+
+Trap cause codes for ECALL/EBREAK are a runtime convention,
+not pinned by this specification.
+
+## 6. Opcode map
+
+Reserved ranges are marked and are illegal in v1 unless a later
+note activates them. Ranges marked **[atomics]** are the
+reserved descriptor space for atomic operations (open item O4);
+**[sys]** ranges are reserved for system expansion.
+
+### 6.1 16-bit class (op5 at [6:2])
+
+| op5 | Format |
+|---|---|
+| 0x00 | SETF |
+| 0x01 | PAD |
+| 0x02 | LDOP16 |
+| 0x03 | STOP16 |
+| 0x04 | CHAIN |
+| 0x05 | BRS.NZ |
+| 0x06 | TAP.S |
+| 0x07 | RDSPEC |
+| 0x08 | BRS.Z |
+| 0x09–0x0F | reserved |
+| 0x10–0x13 | reserved **[atomics]** (short atomic descriptors) |
+| 0x14–0x1E | reserved **[sys]** |
+| 0x1F | SYS16 |
+
+### 6.2 32-bit class (op5 at [6:2]; CALL is op4 at [5:2])
+
+RR32 operations (RR32 frame, §3.1):
+
+| op5 | Op |
+|---|---|
+| 0x00 | ADD |
+| 0x01 | SUB |
+| 0x02 | AND |
+| 0x03 | OR |
+| 0x04 | XOR |
+| 0x05 | SLL |
+| 0x06 | SRL |
+| 0x07 | SRA |
+| 0x08 | SLT |
+| 0x09 | SLTU |
+| 0x0A | SEL (chain predicate: dst = chain ≠ 0 ? src1 : src2-short) |
+
+RI32 operations (RI32 frame, §3.2):
+
+| op5 | Op |
+|---|---|
+| 0x0B | ADDI |
+| 0x0C | ANDI |
+| 0x0D | ORI |
+| 0x0E | XORI |
+| 0x10 | SLLI |
+| 0x11 | SRLI |
+| 0x12 | SRAI |
+| 0x13 | SLTI |
+| 0x14 | SLTIU |
+| 0x16 | SELI (chain predicate: dst = chain ≠ 0 ? src1 : imm) |
+
+Other 32-bit formats:
+
+| op5 | Format |
+|---|---|
+| 0x0F / 0x1F | CALL32 (aligned pair; bit [6] is offset bit 0) |
+| 0x15 | reserved **[atomics]** (AMOP.X) |
+| 0x17 | reserved |
+| 0x18 | BRZ |
+| 0x19 | BRNZ |
+| 0x1A | LDOP.X |
+| 0x1B | STOP.X |
+| 0x1C | FENCE32 (reserved semantics, O5) |
+| 0x1D | SYS32 |
+| 0x1E | reserved **[sys]** |
+
+### 6.3 48-bit class (op6 at [7:2]; RR3 is op5 at [6:2])
+
+| op6 | Format |
+|---|---|
+| 0x00 | RR48 (funct = integer op, §7.1) |
+| 0x01 | reserved (RR48 group extension) |
+| 0x02 | FP-ARITH (§7.4) |
+| 0x03 | FP-MISC (§7.4) |
+| 0x04 / 0x05 | RR3 FMA (aligned pair; bit [7] is delta bit 0) |
+| 0x06 / 0x07 | RR3 SEL (aligned pair) |
+| 0x08 | ADDI (RI48) |
+| 0x09 | ANDI (RI48) |
+| 0x0A | ORI (RI48) |
+| 0x0B | XORI (RI48) |
+| 0x0C | SLLI (RI48) |
+| 0x0D | SRLI (RI48) |
+| 0x0E | SRAI (RI48) |
+| 0x0F | SLTI (RI48) |
+| 0x10 | SLTIU (RI48) |
+| 0x11 | SELI (RI48, chain predicate) |
+| 0x12 | reserved |
+| 0x13 | FP-CHAIN (§7.4) |
+| 0x14–0x17 | reserved |
+| 0x18 | BEQ (BR.CMP) |
+| 0x19 | BNE (BR.CMP) |
+| 0x1A | BLT (BR.CMP) |
+| 0x1B | BGE (BR.CMP) |
+| 0x1C | BLTU (BR.CMP) |
+| 0x1D | BGEU (BR.CMP) |
+| 0x1E–0x1F | reserved |
+| 0x20 | JMP48 |
+| 0x21–0x2F | reserved |
+| 0x30–0x37 | reserved **[atomics]** (48-bit atomic forms) |
+| 0x38–0x3F | reserved **[sys]** |
+
+### 6.4 64-bit class (op6 at [7:2])
+
+| op6 | Format |
+|---|---|
+| 0x00 | LI64 |
+| 0x01 | PFCONF |
+| 0x02 | CALL.X |
+| 0x03 | SYS64 |
+| 0x04–0x0F | reserved |
+| 0x10–0x17 | reserved **[atomics]** |
+| 0x18–0x3F | reserved **[sys]** |
+
+## 7. Semantics pins
+
+Mechanism rationale is in the design notes; this section pins
+only what an implementer must match.
+
+### 7.1 Integer operations and funct tables
+
+Semantics follow RISC-V RV64I/RV64M for the operation of the
+same name, over 64-bit slots: shift amounts are the low 6 bits
+of the shift operand; DIV/DIVU by zero yields −1 / 2^64−1
+respectively (all-ones quotient), REM/REMU by zero yields the
+dividend, and the DIV overflow case (−2^63 ÷ −1) yields −2^63
+with remainder 0.
+
+RR48 funct 6 (op6 = 0x00):
+
+| funct | Op |
+|---|---|
+| 0x00 | ADD |
+| 0x01 | SUB |
+| 0x02 | AND |
+| 0x03 | OR |
+| 0x04 | XOR |
+| 0x05 | SLL |
+| 0x06 | SRL |
+| 0x07 | SRA |
+| 0x08 | SLT |
+| 0x09 | SLTU |
+| 0x0A | MUL |
+| 0x0B | MULH |
+| 0x0C | MULHU |
+| 0x0D | MULHSU |
+| 0x0E | DIV |
+| 0x0F | DIVU |
+| 0x10 | REM |
+| 0x11 | REMU |
+| 0x12 | SEL.C (chain predicate: dst = chain ≠ 0 ? src1 : src2) |
+| 0x13–0x3F | reserved |
+
+The M extension exists only in this funct space in v1 — there
+is no 32-bit M form (open item O7).
+
+CHAIN funct 3 (16-bit, §2.4); both operands are the chain value
+and imm5, result to the fiber register:
+
+| funct | Op | imm5 reading |
+|---|---|---|
+| 0 | CADD | sign-extended |
+| 1 | CSUB (chain − imm) | sign-extended |
+| 2 | CAND | zero-extended |
+| 3 | COR | zero-extended |
+| 4 | CXOR | zero-extended |
+| 5 | CSLL | shift amount (0–31) |
+| 6 | CSRL | shift amount (0–31) |
+| 7 | CSRA | shift amount (0–31) |
+
+### 7.2 The stack-adjust class (the only legal SPEC destination)
+
+A SPEC destination (§1.3) is legal only when **all** of these
+hold: the instruction is RI32 ADDI or RI48 ADDI; dst mode =
+SPEC with payload = SP (index 1); src1 is the SP special
+operand (hand 0, distance 29, local). The assembler pseudo is
+`addsp imm`. Every other SPEC encoding is illegal (§10). CALL
+writes LR as a side effect; no instruction writes LR, TLS, the
+fiber register, or const 0 through a destination field.
+
+### 7.3 Compares and branches
+
+Compares (SLT/SLTU family, FP compares §7.4) write a predicate
+value (0 or 1) through an ordinary destination field; there is
+no flags state. BR.S tests the chain value; BR32 tests its
+predicate operand (BRZ = 0, BRNZ ≠ 0); BR.CMP compares two full
+operands with the condition in its opcode (§6.3). Branch
+targets are PC + offset × 2 (parcels).
+
+### 7.4 Floating-point
+
+FP arithmetic is binary64 in 64-bit slots. There are no FP
+forms at 16 or 32 bits in v1 (open item O6).
+
+FP-ARITH (op6 = 0x02), funct = {fop 3 at [47:45], rm 3 at
+[44:42]}:
+
+| fop | Op |
+|---|---|
+| 0 | FADD |
+| 1 | FSUB |
+| 2 | FMUL |
+| 3 | FDIV |
+| 4 | FSQRT (src2 field MBZ) |
+| 5 | FMIN |
+| 6 | FMAX |
+| 7 | reserved |
+
+rm: 0 = RNE, 1 = RTZ, 2 = RDN, 3 = RUP, 4 = RMM, 5–7
+reserved. FMIN/FMAX follow RISC-V semantics (a single NaN
+operand yields the other operand; −0 < +0).
+
+FP-MISC (op6 = 0x03), funct = fop 6:
+
+| fop | Op | Notes |
+|---|---|---|
+| 0x00 | FEQ | predicate result (0/1) via dst |
+| 0x01 | FLT | predicate result via dst |
+| 0x02 | FLE | predicate result via dst |
+| 0x03 | FCVT.W.D | binary64 → int64 |
+| 0x04 | FCVT.WU.D | binary64 → uint64 |
+| 0x05 | FCVT.D.W | int64 → binary64 |
+| 0x06 | FCVT.D.WU | uint64 → binary64 |
+| 0x07 | FCVT.S.D | binary64 → binary32, stored in the slot's low 32 bits, high bits zero **[pin]** |
+| 0x08 | FCVT.D.S | binary32 (slot low 32 bits) → binary64 |
+| 0x09 | FMV.D | bit copy src1 → dst; src2 field MBZ |
+| 0x0A–0x3F | reserved | |
+
+Conversions use RNE in v1 (open item O8).
+
+FP-CHAIN (op6 = 0x13), funct = {fop 3, rm 3} as FP-ARITH:
+
+| fop | Op |
+|---|---|
+| 0 | FMA.C: dst = fma(src1, src2, chain value) |
+| 1 | FSEL.C: dst = chain ≠ 0 ? src1 : src2 |
+| 2–7 | reserved |
+
+Chain-implicit integer select is SEL/SELI (§6.2, §6.3) and
+SEL.C (RR48 funct 0x12). There is no integer chain-implicit
+FMA; integer multiply-accumulate is MUL followed by ADD, or
+RR3-shaped code at 48 bits if a later note adds it.
+
+### 7.5 Memory descriptors — full field pins
+
+Descriptors are dispatch-time, fiber-less instructions
+(isa-outline.md). A descriptor allocates an LSQ entry when it
+dispatches; the address/data phases arrive as later destination
+writes to hands 13 (LDA) / 14 (STA) / 15 (STD), bound at
+dispatch by tag (§9.3).
+
+size 2 (both descriptor kinds):
+
+| size | Access width |
+|---|---|
+| 0 | B — 8 bits |
+| 1 | H — 16 bits |
+| 2 | W — 32 bits |
+| 3 | D — 64 bits |
+
+kind 2 (LDOP only; STOP repurposes these bits, below):
+
+| kind | Meaning |
+|---|---|
+| 0 | Sign-extend the loaded value to 64 bits (for D: no extension). |
+| 1 | Zero-extend. |
+| 2 | FP load: no extension; the value is a bit pattern for FP consumers. |
+| 3 | **Prefetch-only**: the descriptor allocates an LSQ entry and consumes an address phase, triggers fills (stream field applies), but allocates **no result slot** and does not advance the load-result count. Requires mode = none; any other mode with kind = 3 is illegal. |
+
+mode 2 (LDOP contract mode; numeric assignment **[pin]**):
+
+| mode | Contract |
+|---|---|
+| 0 | none |
+| 1 | unknown |
+| 2 | guaranteed |
+| 3 | chained |
+
+Semantics of the four contracts: isa-outline.md and
+lsq-hands.md.
+
+stream 3 (LDOP): 0 = no stream; 1–7 = the PFCONF stream this
+access triggers (§7.7). STOP: stream is 0 in v1 — the field
+positions carry class instead (below).
+
+**Store class field.** In STOP16 and STOP.X the bits that are
+stream [11:9] + kind [8:7] in a load descriptor are instead:
+class 4 at [11:8], rsv MBZ at [7]. Class 0 is the ISA-reserved
+global/unknown class; classes 1–15 are compiler-assigned
+(isa-outline.md). Every store descriptor carries its class,
+16-bit forms included — the per-class frontier table (§9.2) is
+updated by every store allocation.
+
+**Store link field.** The link is the offset in STA positions
+from the store's own position down to the newest on-chain store
+of its class strictly below it; 0 = head (no on-chain store
+below).
+
+- STOP16 link 2 (bits [13:12], the mode position): 0 = head,
+  1 = offset 1, 2 = offset 2, 3 = **illegal** — a store whose
+  link is not 0/1/2 must be encoded as STOP.X. **[pin: value 3
+  is an illegal encoding, not an escape marker.]**
+- STOP.X: the link is the dep field [21:16], 0–63 (0 = head).
+  Bits [13:12] are MBZ in STOP.X.
+
+**Load dep field (LDOP.X only).** Mode-interpreted:
+
+| mode | dep interpretation |
+|---|---|
+| none (0) | MBZ; nonzero is illegal |
+| unknown (1) | MBZ; nonzero is illegal |
+| guaranteed (2) | Dependency distance 0–63: the named store is `dep` positions below the newest older store (dep 0 = the anchor store itself). LDOP16 has no dep field; its guaranteed name is hardwired to dep 0. |
+| chained (3) | dep [3:0] = alias class id (1–15; 0 selects the class-0-only walk); dep [5:4] MBZ. LDOP16 chained is class-0 only. |
+
+**Reuse and offset (LDOP.X / STOP.X).** With reuse = 1, the
+descriptor does not await a new address-phase write: it binds
+to the address of the immediately preceding descriptor of the
+same kind (load → previous load, store → previous store) plus
+the signed byte offset9. Rules:
+
+- Reuse chains restart at block boundaries: the predecessor
+  must be in the same basic block. This is a compiler contract;
+  hardware binds to the preceding entry regardless, and a
+  cross-block reuse is a contract breach (undefined result),
+  not a trap.
+- offset is MBZ when reuse = 0 (nonzero is illegal).
+- A reuse load allocates a result slot exactly like a normal
+  load; load-result distance counts it (§1.1). A reuse
+  descriptor's own dependence resolution (mode/dep) applies to
+  the reused address unchanged.
+- Exceptions are per-descriptor: a fault on a reused address
+  traps at the reusing descriptor, not the original.
+
+**Phases and pairing.** A non-reuse load descriptor awaits
+exactly one hand-13 write; a store descriptor awaits one
+hand-14 write (address) and one hand-15 write (data), in either
+arrival order (dispatch-tag binding, §9.3). A store's entry is
+complete when both phases have arrived. Prefetch-only loads
+(kind 3) await one hand-13 write and no result is ever
+produced.
+
+**Predication and PAD interaction.** Conditional loads/stores
+use predicated allocation and the null-value rule of
+lsq-hands.md; PAD on the memory hands is §7.6.
+
+### 7.6 PAD semantics per hand
+
+PAD hand, n (§2.2) advances hand `hand`'s RP by n, minting n
+null entries:
+
+- Hands 0–12: null rotating slots (hand 0: rotating region
+  only; specials are absolute and unaffected).
+- Hand 13: n null load entries (conditional-load nulls carry
+  the null value per lsq-hands.md).
+- Hand 14: advances STA **and** STD together by n (the STPAD
+  of lsq-hands.md), minting n null store pairs, born ready.
+- Hand 15: STD alone by n.
+
+### 7.7 PFCONF stream forms
+
+form 2 (PFCONF, §5.2):
+
+| form | Pattern | Parameter reading |
+|---|---|---|
+| 0 | Affine 1D: base + i·stride | count = element count (unsigned); stride = signed byte stride per element |
+| 1 | 2D tiled | stride = signed byte row stride; count [11:6] = rows (0–63), count [5:0] = row length in elements (0–63) **[pin: rows/rowlen packed into count]** |
+| 2–3 | reserved | illegal in v1 |
+
+Stream ids are 1–7 in both PFCONF and load descriptors;
+descriptor stream 0 = none. PFCONF with stream = 0 is illegal.
+The intent bit (PFCONF bit [59]): 0 = demand fills, 1 =
+read-for-ownership intent for store streams (store-stream
+triggering itself is deferred — open item O10).
+Prefetch-streams.md owns the timing/degree policy; this note
+pins only the configured state: {form, base value, stride,
+count, intent} per stream.
+
+### 7.8 Calls and jumps
+
+- CALL32: LR := PC + 4; target = PC + offset × 2.
+- JMP48: target = src + offset (byte offset); link = 1 writes
+  LR := PC + 6.
+- CALL.X: target = src + offset (byte offset); link = 1 writes
+  LR := PC + 8; link = 0 is a far jump. The set-id field names
+  the compiler-declared indirect target set for the target
+  operand (the parked indirect-target machinery,
+  branch-prediction.md); set id 0 = unchecked. A simulator may
+  optionally validate membership (§9).
+- No call or jump reads a fiber field except CALL.X (absolute
+  form, fiber-bearing) — CALL32 and JMP48 are fiber-less and
+  terminate the cursor's fiber.
+
+## 8. LLVM MC-layer notes
+
+### 8.1 Operand classes
+
+| Class | Bits | Encoding | Range / notes |
+|---|---|---|---|
+| `SrcFull` | 10 | §1.1 | locality, hand|lane, distance |
+| `SrcShort` | 8 | §1.2 | RR32 src2 only; local, distance ≤ 15 |
+| `Dst` | 6 | §1.3 | mode + payload |
+| `FiberDelta1/2/3` | 1/2/3 | §1.4 | unsigned, forward only |
+| `FiberAbs` | 8 | §1.4 | lane 3 + fiber 5 |
+| `Imm5Chain` | 5 | §7.1 | per-funct reading |
+| `Imm7` | 7 | §1.5 | signed or zero-extended per op |
+| `Imm16` | 16 | §1.5 | |
+| `Imm42` | 42 | §1.5 | sign-extended |
+| `BrOff8` | 8 | parcels | −128..+127 |
+| `BrOff13` | 13 | parcels | −4096..+4095 |
+| `BrOff14` | 14 | parcels | −8192..+8191 |
+| `CallOff26` | 26 | parcels | ±64 MiB |
+| `JmpOff24` | 24 | bytes | added to target operand |
+| `CallXOff32` | 32 | bytes | added to target operand |
+| `DescSize/Kind/Mode` | 2 each | §7.5 | |
+| `DescStream` | 3 | §7.5 | 0 = none |
+| `DescClass` | 4 | §7.5 | stores only |
+| `DescDep` | 6 | §7.5 | mode-interpreted |
+| `DescOffset9` | 9 | §7.5 | signed bytes |
+| `PFStride` | 16 | §7.7 | signed bytes |
+| `PFCount` | 12 | §7.7 | per form |
+
+### 8.2 Assembler syntax conventions (assumed)
+
+- Full operand: `h<hand>.<dist>` (e.g. `h3.5`); remote:
+  `L<lane>.<dist>` (that lane's hand 0). Specials by name:
+  `zero` (h0.31), `fib` (h0.30), `sp` (h0.29), `lr` (h0.28).
+  Short operand: `s<hand>.<dist>`.
+- Load-result window operands are written with their encoding
+  hand: `h13.<d>` / `h14.<d>` / `h15.<d>` read the window at
+  combined distance (§1.1) — the assembler does not translate;
+  the compiler emits the (hand, distance) pair that encodes the
+  combined distance it wants.
+- Destination: omitted = FIBER. `&h<n>` appended for DUAL
+  (fiber + hand n), `>h<n>` for HAND-only. Memory phase writes
+  are ordinary destinations naming h13/h14/h15.
+- Fiber placement prefix: `@+<k>` for a delta, `@<lane>.<fiber>`
+  for an absolute placement (SETF and long forms). A block
+  prologue is written `setf <lane>.<fiber>`.
+- Descriptors: `ldop.<size>.<mode>`, `stop.<size>`, with
+  `.x` for the extended forms and bracketed fields for
+  dep/class/reuse, e.g. `ldop.x.w.guaranteed [dep=3]`,
+  `stop.x.d [class=2, link=5]`, `ldop.x.b.none [reuse, off=-8]`.
+
+### 8.3 Pseudos and expansions
+
+| Pseudo | Expansion |
+|---|---|
+| `mov dst, src` (32-bit) | RI32 ADDI with imm 0 (full src in src1) |
+| `mov dst, src` (48-bit) | RR48 ADD with src2 = `zero` |
+| `neg dst, src` | RR32/RR48 SUB with src1 = `zero` |
+| `nop` | PAD h1, 0 |
+| `ret` | JMP48 target = `lr`, offset 0, link 0 |
+| `call <sym>` | CALL32 if in range, else LI64 + CALL.X sequence (linker-relaxed) |
+| `li dst, imm` | imm ∈ [−64, 63]: RI32 ADDI from `zero`; imm ∈ [−2^15, 2^15): RI48 ADDI from `zero`; else LI64; wider or multi-piece constants: LI64 + RI48/CHAIN sequences chosen by the assembler |
+| `addsp imm` | RI32/RI48 ADDI, dst = SPEC/SP, src1 = `sp` (§7.2) — the only SPEC form |
+| `ld/st` of a static address | No PC-relative form exists (open item O3): address materialised via `li` into a hand, then descriptor + phase writes |
+
+There are no load/store instructions other than the
+descriptors: a "load" in the backend is an LDOP(.X) plus its
+hand-13 phase write (emitted by the instruction scheduler where
+the address is produced) plus window reads at the use points.
+
+## 9. Simulator notes
+
+### 9.1 Decode order
+
+1. Fetch parcel 0; length from bits [1:0]; fetch remaining
+   parcels.
+2. Extract the opcode field at bit 2 (width per class; for
+   CALL32 and RR3, decode the aligned pair in the wider field).
+3. Select the format from the opcode map (§6); extract fields
+   per §2–§5; check MBZ bits and the illegal-encoding rules
+   (§10) — violations trap as illegal instruction before any
+   state change.
+4. Fiber-bearing forms compute their fiber (delta from the
+   cursor, or absolute) and re-base the cursor at decode.
+
+### 9.2 Architectural state
+
+Per lane (× 8):
+
+- Write counters W[h] for hands 0–12 (monotonic); the value at
+  distance d is write #(W[h] − d), held in slot (W[h] − d) mod
+  depth(h). Depths: hand 0 rotating region 28 (specials are
+  separate registers, not slots), hands 1–12: 32. A read with
+  d ≥ W[h] or d ≥ depth is a contract breach (undefined value;
+  a checked simulator should flag it).
+- RP per hand is W[h] mod depth(h) — the counters are the
+  state; RPs are derived.
+- Fiber registers: 32 per lane, one per fiber.
+- Scoreboard: two bits per hand slot and per fiber register —
+  speculative-ready and confirmed-ready (fiber-issue.md).
+- Specials: LR, SP, TLS pointer per thread (not per lane —
+  specials live in every lane's hand 0 as views of the thread's
+  values **[pin]**); lane id is a constant per lane.
+
+Global:
+
+- Fiber-select cursor (8 bits) + its trap save slot (the
+  auxiliary register pair).
+- Per-class frontier table: 16 × (7-bit STA position + valid) =
+  128 bits.
+- LSQ entries (one per live descriptor): {kind load/store,
+  size, mode/kind or class, anchor (loads: STA frontier at
+  allocation), class-frontier snapshot (chained loads), dep,
+  reuse source, address-phase {arrived, value}, data-phase
+  {arrived, value} (stores), link (stores), result slot index
+  (loads, kind ≠ 3), fault record, descriptor PC}. STA/STD
+  positions are modulo 64 with an epoch bit; load entries are
+  bounded by the 96-deep result window.
+- Load-result window: 96 slots × {value, speculative-ready,
+  confirmed-ready, fault flag}, indexed by descriptor order.
+- Stream descriptors × 7: {form, base value, stride, count,
+  intent} + microarchitectural watermark/usefulness state
+  (prefetch-streams.md). Hint state: not checkpointed,
+  invalidated on context switch.
+- PC, and the ROB/recovery state of fiber-issue.md (the ROB is
+  the recovery anchor; its internals are not encoding state).
+
+Hands 13–15 have no distance-visible RP: their "writes" are
+the LSQ phase fills (§9.3), and their allocation counters are
+the LQ/STA/STD allocation pointers above.
+
+### 9.3 Semantic hooks
+
+- **Descriptor dispatch (allocation).** On LDOP/STOP dispatch,
+  in program order: allocate the LSQ entry; for a load,
+  snapshot the STA frontier as its anchor and (chained) its
+  class frontier; allocate a result slot unless kind = 3;
+  record the descriptor's ROB tag. Descriptors do not issue to
+  a lane and do not move the cursor.
+- **Phase binding.** A destination write to hand 13/14/15 is
+  tagged at its instruction's dispatch with the oldest
+  unfilled entry awaiting that phase (per kind, in allocation
+  order); at completion the value fills the tagged entry,
+  regardless of completion order across lanes. A reuse
+  descriptor performs no phase wait: its address is its
+  predecessor's address + offset, available at allocation.
+- **Load execution.** When a load's address has arrived (or was
+  reused): resolve the contract — none: read memory; unknown:
+  wait until the STA drain reaches the anchor; guaranteed:
+  compare exactly the named store's entry (anchor − dep), take
+  covered bytes from it, the rest from memory; chained: run
+  the walk (§9.4). On completion write the result slot:
+  speculative-ready was set at issue on the assumed L1 hit
+  (fiber-issue.md); confirmed-ready sets on arrival. A fault
+  is recorded in the entry and raised at the descriptor's
+  retire, never at a reader.
+- **Store execution.** A store applies to memory when its
+  descriptor retires and both phases have arrived. A store
+  whose phases never arrive blocks retire (contract breach by
+  the compiler; a checked simulator should flag it at drain).
+- **Chain walk.** Start at the load's class-frontier snapshot
+  (dual walk k∪0 for class k ≠ 0: walk class k's chain, then
+  class 0's, merging per-byte coverage). At each entry:
+  if it is a null entry (predicated-off or PAD), follow its
+  link without a check; if its address has not arrived, stall
+  the walk; else compare addresses and take covered bytes.
+  Follow the entry's link (STA positions) until all bytes are
+  covered, the chain head is reached (remaining bytes from
+  live-in memory), or the walk budget is exhausted — then fall
+  back to the unknown-mode wait (drain to the anchor) for the
+  uncovered bytes.
+- **Flush / checkpoint restore.** A branch checkpoint holds:
+  all W[h] (hands 0–12, all lanes), the STA/STD/LQ allocation
+  pointers and epochs, and the frontier table. On flush:
+  restore those; deallocate LSQ entries and result slots
+  allocated after the checkpoint; clear scoreboard bits for
+  slots whose writes were flushed (recompute from the restored
+  counters). The fiber-select cursor is **not** checkpointed:
+  the redirect target's block prologue re-establishes it
+  (isa-outline.md). Stream descriptors are not restored.
+- **Traps.** On exception/interrupt: save the cursor to its
+  auxiliary save slot and save PC; the handler's stream
+  establishes its own cursor. On trap return: restore the
+  cursor from the save slot before resuming at the saved PC —
+  the one path that resumes mid-block.
+
+## 10. Illegal encodings (consolidated)
+
+An implementation must trap (illegal instruction) on:
+
+1. Any MBZ bit set, in any format (including BR prior fields
+   and descriptor fields marked MBZ).
+2. A source operand with locality = 1 and the hand|lane
+   field's top bit set.
+3. A source operand with locality = 1 and distance ≥ 28
+   (remote special).
+4. A SPEC destination other than §7.2's stack-adjust pattern;
+   SPEC with payload[3:2] ≠ 0; SPEC naming LR, the fiber
+   register, or const 0 (any class).
+5. LDOP with kind = 3 (prefetch-only) and mode ≠ none.
+6. LDOP.X with dep ≠ 0 in modes none/unknown; LDOP.X chained
+   with dep [5:4] ≠ 0.
+7. Any descriptor with reuse = 0 and offset ≠ 0.
+8. STOP16 with link = 3.
+9. PFCONF with stream = 0, or form ≥ 2.
+10. RDSPEC with spec ≥ 2 (spec 2 is reserved for O3's RDPC
+    candidate; it is illegal until that item is ruled).
+11. RI32/RI48 shift forms with the MBZ immediate bits set
+    (§1.5).
+12. FP-ARITH FSQRT or FP-MISC FMV.D with a nonzero src2 field.
+13. SYS opcodes outside the assigned tables (§5.4, §2.8,
+    §3.6), and any opcode in a reserved range of §6.
+14. SETF/PAD/LDOP/STOP 16-bit forms are the only encodings of
+    their operations; the same operations in wider frames are
+    reserved (no 32-bit SETF/PAD in v1).
+
+Contract breaches that are **not** traps (undefined result, a
+checked simulator should flag them): reading a hand slot
+beyond its written depth; cross-block reuse; a load-result
+read beyond the 96-descriptor window; a phase write with no
+awaiting entry.
+
+## 11. Open items
+
+Each item: the question, the options, and this note's
+recommendation. The current encoding stands as written until
+an item is ruled.
+
+- **O1 — RR32 fiber delta width (user-flagged, unruled).**
+  RR32 carries delta 1 (same / next fiber). Option A (current):
+  keep delta 1, short-source distance 4 (reach 16). Option B:
+  trade one bit of the short source's distance (4 → 3, reach
+  8) to make delta 2 (steps 0..+3), matching the breadth-first
+  step distribution better. *Recommendation: B, when ruled —
+  the short source's job is nearby values, and reach 8 covers
+  most of them, while +2/+3 steps are common in the stream;
+  but the current encoding is A and nothing else in this note
+  depends on the choice.*
+- **O2 — No 48-bit LI.** Constants of 17–41 bits pay the
+  64-bit LI64. Options: accept (current); or add LI48 by
+  giving RI48 a large-immediate sibling (imm 32) at the cost
+  of an opcode value and a second RI48-shaped decode.
+  *Recommendation: accept for v1; code density data from the
+  simulator should drive this, and LI64's 42-bit immediate
+  already covers the pointer-constant case in one
+  instruction.*
+- **O3 — Code model / PIC.** There is no PC operand: no
+  PC-relative data addressing exists, and position-independent
+  code must materialise addresses absolutely. Options:
+  absolute-only v1 (current); or activate RDSPEC spec 2 as
+  RDPC (read the instruction's own PC into the fiber
+  register), enabling PC-relative address computation in two
+  instructions. *Recommendation: activate RDPC — it is one
+  reserved encoding value, it makes PIC and jump tables
+  practical, and the alternative (absolute-only) is a
+  permanent ABI constraint bought for one spec value.*
+- **O4 — Atomics.** Only reserved descriptor opcode space
+  exists (16-bit 0x10–0x13, 32-bit 0x15, 48-bit 0x30–0x37,
+  64-bit 0x10–0x17); no atomic semantics are defined, and the
+  contract modes exclude atomics (an atomic is unknown-mode
+  at best). *Recommendation: keep deferred until the memory
+  model for the global LSQ is written; atomics interact with
+  the anchor/contract machinery and should not be pinned
+  piecemeal.*
+- **O5 — FENCE / MMIO ordering.** FENCE32 and SYS64 FENCE
+  encodings are reserved; semantics are deferred. The
+  contracts cover ordinary memory of the own thread only;
+  MMIO and device accesses have no defined ordering or
+  contract treatment in v1. *Recommendation: define FENCE as
+  a full drain of the STA/STD/LQ allocation state (the
+  positional substrate makes this cheap to state) when the
+  memory model is written, with O4.*
+- **O6 — No FP below 48 bits.** FP-heavy code pays 48 bits
+  for every FP operation, including chain-local ones.
+  Options: accept (current); or add a 16-bit FP chain group
+  (FADD.C/FSUB.C/FMUL.C over the chain value + a short
+  operand) mirroring CHAIN. *Recommendation: accept for v1 —
+  the FP frame's funct space is the natural home, and a
+  16-bit FP group can be added in the reserved 16-bit space
+  (0x09–0x0F) without disturbing any existing encoding if
+  density data demands it.*
+- **O7 — Operations enumerated in opcode space at 32 bits
+  (and in RI48).** RR32/RI32/RI48 have no funct field, so
+  each operation is a major opcode: 29 of 32 op5 values are
+  used at 32 bits, and the M extension exists only at 48
+  bits. Consequence: future integer operations at 32 bits
+  have almost no room. Options: accept (current); or
+  reclaim space by moving SEL/SELI out of the enumerated
+  space into a funct-carrying frame (they are the least
+  frequent of the enumerated ops). *Recommendation: accept
+  for v1; if a future operation needs a 32-bit home, SEL is
+  the first candidate to move.*
+- **O8 — Rounding modes beyond RNE in FMA and FCVT.** FP
+  RR3 FMA and all FCVT forms are RNE-only in v1 (FP-ARITH
+  carries a full rm field). Options: accept (current); or
+  spend RR3's rsv 2 on an rm select. *Recommendation:
+  accept; RNE-only conversion is the common case, and the
+  rsv bits stay available.*
+- **O9 — PFCONF 2D packing limits.** The 2D tiled form packs
+  rows and row length into count 12 as 6 + 6 bits (≤ 63
+  each). Options: accept (current); or add a PFCONF2
+  instruction for wide tiles. *Recommendation: accept;
+  tiles beyond 63×63 are rare and can be split by the
+  compiler into multiple stream configurations.*
+- **O10 — Store streams.** PFCONF carries an RFO intent bit,
+  but store descriptors have no stream field in v1 (their
+  stream positions carry class), so nothing can trigger a
+  store stream. Options: defer (current); or give STOP.X a
+  stream field in its spare bits ([13:12] is 2 bits — a
+  4-value stream space for stores). *Recommendation: defer;
+  demand streams are the v1 mechanism of
+  prefetch-streams.md, and a 2-bit store-stream space is a
+  poor thing to standardise early.*
+- **O11 — Prior fields are MBZ.** The BR prior fields (2
+  bits at 32, 3 at BR.CMP) are reserved for the parked
+  branch-prediction partition and must be zero in v1.
+  *Recommendation: no action until the partition is
+  un-parked (branch-prediction.md); encodings are already
+  reserved so nothing needs to change in implementations
+  that honour MBZ.*
