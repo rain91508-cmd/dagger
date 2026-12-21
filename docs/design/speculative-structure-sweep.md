@@ -93,9 +93,13 @@ The conventional machinery services two speculations:
 
 ## What remains open after the sweep
 
-- Fiber cross-operand readiness rule (promotion-check recommended;
-  `fiber-issue.md` gap) and fork-deposit write bandwidth in
-  `clustered-lanes.md` — the two pre-sweep open items, unchanged.
+- Fiber cross-operand readiness rule: **ruled and folded into
+  `fiber-issue.md` 2026-12-21** (promotion check, stall in place,
+  two-tier speculative/confirmed scoreboard with speculation
+  debt). Fork-deposit write bandwidth in `clustered-lanes.md`:
+  counted 2026-12-21 (PRF arithmetic stands; the uncounted cost is
+  one head-buffer write port + one inbound channel per lane, plus
+  a fork-target cap owed to the encoding); fold-in pending.
 - Quantifying the load→use latency price of non-speculative issue
   vs the bounded speculative issue above (evaluation, not analysis).
 - Area/power pricing of the eliminated structures: no citable

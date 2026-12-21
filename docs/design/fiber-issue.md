@@ -57,16 +57,29 @@ anything.
   cover of the DAG: every non-head node consumes its predecessor's
   result. Minimum path cover in a DAG is polynomial (matching-based);
   this is a better-posed compiler problem than general scheduling.
-- **Cross-fiber operands are consumed only at the head.** A node with
-  two producers continues one producer's fiber; the other edge is a
+- **Cross-fiber operands are consumed only at the head, and are
+  checked at promotion (ruled 2026-12-21).** A node with two
+  producers continues one producer's fiber; the other edge is a
   cross input. It is unmonitored while the node sits mid-FIFO (it
-  cannot issue before its fiber predecessor in any case) and is
-  watched once the node becomes head. No correctness or latency loss
-  versus a conventional queue, which waits for all inputs regardless.
-- **The fiber register carries a ready scoreboard bit**, so a head
-  whose predecessor completed before it reached the head sees "ready"
-  immediately instead of waiting for a broadcast it missed. One bit per
-  fiber register — not a CAM.
+  cannot issue before its fiber predecessor in any case). **At
+  promotion to head, the node checks the cross input's scoreboard:
+  if the cross operand is not ready, the head stalls in place** —
+  it remains head, its followers wait behind it (they cannot pass
+  it in any case; a chain stalls as a unit), and it re-checks each
+  cycle. The stall is in-place: no re-queueing, no FIFO surgery.
+  A head may also issue **speculatively** on the cross input's
+  *speculative-ready* bit (see the two-tier scoreboard below),
+  under the containment rules of the speculative-issue section.
+- **The fiber register carries a two-tier scoreboard** (ruled
+  2026-12-21): a *speculative-ready* bit, set when the producer has
+  issued with a known or assumed latency (for a load: at issue, on
+  the L1-hit assumption), and a *confirmed-ready* bit, set when the
+  result has actually arrived. A head whose predecessor completed
+  before it reached the head sees "ready" immediately instead of
+  waiting for a broadcast it missed. Two bits per fiber register —
+  not a CAM. Normal issue requires confirmed-ready for every
+  operand; speculative issue (below) runs on speculative-ready and
+  takes on a speculation debt.
 - **Fixed-latency chains pipeline through.** When a head issues and its
   latency is known (ALU, fixed-latency FMA), followers issue
   back-to-back behind it at the same cadence over the bypass network.
@@ -115,6 +128,23 @@ speculation buys those cycles back, in a bounded form:
 
 Cost when wrong: the fiber's garbage pass (issue slots + energy)
 and re-issue on data arrival — misses only, bounded to one fiber.
+
+**Speculation debt (the general mechanism).** The load case above
+is one instance of the general rule: any head that issues on a
+speculative-ready operand — a promoted head waiting on a cross
+input, per the promotion rule — records a **speculation debt**: the
+identity of the slot whose confirmation it awaits, held in the
+head entry. Confirmation and cancellation broadcast over the *head
+array only* (tens of entries): a confirm clears the debt of every
+head waiting on that slot, transitively confirming their fibers'
+outputs; a cancel replays exactly the fibers holding debt on that
+slot, from their speculatively issued heads. A fiber's outputs are
+confirmed only when its own execution is confirmed *and* every
+debt it took on has confirmed — so a speculation chain across
+fibers confirms in producer order and cancels in consumer order,
+and no confirmed consumer of an unconfirmed value can exist. The
+debt check is a small associative match over heads, never over the
+FIFO bodies, which remain inert storage.
 This is *latency* speculation only; *order* speculation (loads
 past unresolved stores) is not reintroduced — `lsq-hands.md`
 dissolves that by contract. The LQ-internal replay queue for
