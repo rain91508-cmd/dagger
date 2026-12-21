@@ -348,7 +348,8 @@ Sums: 9 + 1 + 6 + 16 = 32 ✓ (both).
 ### 3.6 FENCE32 / SYS32
 
 FENCE32: op5 = 0x1C at [6:2]; bits [31:7] MBZ. Encoding
-reserved; semantics deferred (open item O5).
+reserved; semantics deferred to the memory model (O5,
+ruled — §11).
 
 SYS32: op5 = 0x1D at [6:2]; sysop 9 at [15:7] (same space as
 SYS16: 0 = ECALL, 1 = EBREAK); bits [31:16] MBZ. Fiber-less.
@@ -551,7 +552,7 @@ the cursor.
 |---|---|---|
 | 0 | ECALL | Trap to the runtime (system-call analogue). |
 | 1 | EBREAK | Breakpoint trap. |
-| 2 | FENCE | Encoding reserved; semantics deferred (O5). |
+| 2 | FENCE | Encoding reserved; semantics deferred to the memory model (O5, ruled — §11). |
 | 3 | SETTLS | TLS pointer := src1 value. The designated thread-setup instruction (isa-outline.md). |
 | 4–255 | — | Reserved. |
 
@@ -628,7 +629,7 @@ Other 32-bit formats:
 | 0x19 | BRNZ |
 | 0x1A | LDOP.X |
 | 0x1B | STOP.X |
-| 0x1C | FENCE32 (reserved semantics, O5) |
+| 0x1C | FENCE32 (reserved semantics, O5 ruled deferred) |
 | 0x1D | SYS32 |
 | 0x1E | reserved **[sys]** |
 
@@ -1250,19 +1251,28 @@ an item is ruled.
   it writes memory speculatively, which a flush cannot
   unwrite; executed at retire like a store, every consumer
   of its result stalls to retire. And any AMO pinned
-  without ordering (FENCE is O5, also deferred) would be
+  without ordering (FENCE is O5, ruled deferred) would be
   relaxed-only. The deferred design must settle dual-kind
   entry, STA allocation, execution point, and ordering
   together with the memory model for the global LSQ;
   LR/SC is deferred with it.
-- **O5 — FENCE / MMIO ordering.** FENCE32 and SYS64 FENCE
-  encodings are reserved; semantics are deferred. The
-  contracts cover ordinary memory of the own thread only;
-  MMIO and device accesses have no defined ordering or
-  contract treatment in v1. *Recommendation: define FENCE as
-  a full drain of the STA/STD/LQ allocation state (the
-  positional substrate makes this cheap to state) when the
-  memory model is written, with O4.*
+- **O5 — FENCE / MMIO ordering — RULED 2026-12-21:
+  option (a), deferred to the memory model.** FENCE32 and
+  SYS64 FENCE encodings stay reserved, with no semantics
+  defined in v1; the contracts cover ordinary memory of
+  the own thread only, and MMIO and device accesses have
+  no defined ordering or contract treatment in v1. The
+  reason: in v1's single thread, descriptor allocation
+  order, the single STA drain, and the unknown-mode
+  drain-wait already totally order LSQ memory operations
+  with respect to each other, so a drain fence would be
+  nearly a no-op. What a fence would actually order
+  against — other harts, DMA, or a device observing writes
+  out of drain order — is outside v1 scope, and MMIO is
+  an OS activity on a user-mode-only core. The reserved
+  encoding is what protects the future either way. FENCE
+  semantics and the MMIO rules are to be settled with the
+  memory model, alongside O4's atomics.
 - **O6 — No FP below 48 bits.** FP-heavy code pays 48 bits
   for every FP operation, including chain-local ones.
   Options: accept (current); or add a 16-bit FP chain group
