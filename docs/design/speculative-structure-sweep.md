@@ -99,7 +99,8 @@ The conventional machinery services two speculations:
   debt). Fork-deposit write bandwidth in `clustered-lanes.md`:
   counted 2026-12-21 (PRF arithmetic stands; the uncounted cost is
   one head-buffer write port + one inbound channel per lane, plus
-  a fork-target cap owed to the encoding); fold-in pending.
+  a fork-target cap owed to the encoding); folded into
+  `clustered-lanes.md` 2026-12-21.
 - Quantifying the load→use latency price of non-speculative issue
   vs the bounded speculative issue above (evaluation, not analysis).
 - Area/power pricing of the eliminated structures: no citable

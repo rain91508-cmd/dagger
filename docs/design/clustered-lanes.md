@@ -103,6 +103,55 @@ different problem and is not part of this idea.
   symmetric).
 - Head-buffer sizing per lane, now also the cross-lane fork target.
 
+## Fork-deposit bandwidth (counted 2026-12-21)
+
+The fork mechanism above writes into target lanes' head buffers;
+that traffic is counted here. A deposit consumes **no PRF port**:
+the value rides the producer's result bypass (no read port) and
+lands in the head buffer, not the PRF (no write port). The lane
+PRF arithmetic (3–4 reads / 2–3 writes) stands unchanged. What a
+deposit does consume, per lane:
+
+- **One head-buffer write port** (plus the head entry's own read
+  path), and
+- **One inbound data channel**, arbitrated with cross-lane read
+  returns — the two travel the same direction but use different
+  ports at both ends, and at the rates below a single shared
+  arbitrated channel is not the bottleneck.
+
+Rates, with W = issue width per lane and f = average fiber length:
+deposits are minted only at fork-target fiber starts, a subset of
+all fiber starts, so the average is **≤ W/f per cycle per lane**
+(inbound the same, when partitioning is balanced; L does not enter
+the average). The structural worst case — every lane forking into
+one lane, L·W per cycle — is **not** provisioned in ports; it is
+absorbed by a small **deposit queue** per lane plus backpressure
+(queue full stalls the forking fiber's continuation). That is
+tolerable by construction: cross-lane edges are the slack edges
+(the partitioner keeps critical edges uncut), so deposit queueing
+delay lands on latency-tolerant edges.
+
+Three rules the mechanism requires:
+
+- **Value lifetime.** The continuing fiber overwrites its fiber
+  register at the next hop, so a queued deposit cannot point back
+  at the register: the deposit queue entry **captures the data**
+  (value + target identity). Entry identity comes from the
+  dispatch-allocated buffer position (or a generation tag), never
+  the fiber id alone — a late deposit must not land in a reused
+  fiber register's new fiber.
+- **Deposits write data, never readiness.** A speculatively
+  executed fiber forks garbage on a miss; confirmed-only scoreboard
+  release already prevents any consumer issuing on it, and replay
+  re-deposits the correct value into the same entry — provided the
+  deposit itself sets no ready state.
+- **Fork-target cap (encoding decision).** Uncapped, one
+  instruction mints N−1 deposits for fan-out N, and the worst case
+  above becomes unbounded per instruction. ISA design must cap
+  deposits per instruction (cap at 1 with relay chaining for high
+  fan-out, or encode k targets and pay a broadcast write). Open;
+  recorded here because the encoding, not the hardware, decides it.
+
 ## Risks
 
 - **Static partition vs dynamic imbalance.** Fibers are bound to lanes

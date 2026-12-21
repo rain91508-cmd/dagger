@@ -129,6 +129,23 @@ speculation buys those cycles back, in a bounded form:
 Cost when wrong: the fiber's garbage pass (issue slots + energy)
 and re-issue on data arrival — misses only, bounded to one fiber.
 
+**ISA visibility: none (advisory mark excepted).** Speculative
+operand read is pure microarchitecture. A speculatively issued
+head reads its producer's slot before confirmation and computes on
+what may be garbage; architecturally none of that happened — on
+confirmation the state is identical to a machine that waited, on
+cancellation the fiber re-executes, and confirmed-only release
+guarantees no program can observe which path was taken. It must
+stay invisible: an ISA that could test speculative-ready, or
+architecturally return an unconfirmed value, would make program
+semantics a function of cache timing (the Itanium advanced-load /
+ALAT / NaT design is the precedent for exposed speculation, and
+its permanent register-file and encoding tax is the cautionary
+price). The single ISA-visible piece is the **eligibility mark**
+itself — the compiler's knowledge, carried in the encoding,
+advisory only: hardware may ignore it at a performance cost,
+never a correctness cost.
+
 **Speculation debt (the general mechanism).** The load case above
 is one instance of the general rule: any head that issues on a
 speculative-ready operand — a promoted head waiting on a cross

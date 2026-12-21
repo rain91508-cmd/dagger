@@ -1,6 +1,6 @@
 # Architecture Partition: Branch Prediction — Compiler-Stated Priors, Hardware-Retained Mapping
 
-Status: **partition recorded 2026-12-20/21. Parked by decision 2026-12-20 ("leave it for now"); written up 2026-12-21 ahead of ISA design because branch encodings depend on it. Not ruled as the DAGGER design; unevaluated.**
+Status: **partition recorded 2026-12-20/21. Parked by decision 2026-12-20 ("leave it for now"), reaffirmed parked 2026-12-21; written up 2026-12-21 ahead of ISA design because branch encodings depend on it. Not ruled as the DAGGER design; unevaluated.**
 Sources: `docs/studies/tage-sc-l-predictor-anatomy-2026-12-20.md` (Seznec CBP-5 primary; storage and MPKI figures below are from it).
 
 ## The finding that shapes this partition
