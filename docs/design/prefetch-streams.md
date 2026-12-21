@@ -3,6 +3,21 @@
 Status: **idea, recorded 2026-12-20. Not yet ruled as the DAGGER design; unevaluated.**
 Origin: proposed by Chen Peng, 2026-12-20; feasibility analysis in the DAGGER study chat of the same date.
 
+Reconciliation (2026-12-21, O9 ruled — isa-encoding.md §7.7,
+§11): the encoding as landed differs from the mechanism
+sketch below in two particulars. Element granularity is
+**not** written into the descriptor by the configuration
+instruction; it comes from the triggering load descriptor's
+size field, latched by the first trigger after
+configuration, and all triggers of one stream must agree on
+it. And the 2D tiled form's dimensions are value−1 encoded
+in 6 bits each — tiles to 64×64, with larger tiles split
+across stream descriptors (7 exist); PFCONF's reserved bits
+were not spent on wider dimensions or a granularity field,
+and stream configuration was not moved into the CSR space.
+PFCONF (isa-encoding.md §5.2) is the configuration
+instruction; stream ids are 1–7.
+
 ## Motivation
 
 Conventional data prefetchers spend most of their area and power on

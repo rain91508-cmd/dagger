@@ -505,9 +505,9 @@ Sum: 42 + 6 + 8 + 6 + 2 = 64 ✓.
 
 | Bits | Field | Notes |
 |---|---|---|
-| [63:60] | rsv 4 | MBZ |
+| [63:60] | rsv 4 | MBZ — stays reserved (O9, ruled §11) |
 | [59] | intent 1 | 0 = demand, 1 = read-for-ownership **[pin: carved from the outline's rsv]** |
-| [58:47] | count 12 | per form, §7.7 |
+| [58:47] | count 12 | per form, value−1 encodings, §7.7 |
 | [46:45] | form 2 | §7.7 stream-form table |
 | [44:29] | stride 16 | signed byte stride |
 | [28:19] | base src 10 | full operand; its value at execution is the stream base |
@@ -518,6 +518,9 @@ Sum: 42 + 6 + 8 + 6 + 2 = 64 ✓.
 
 Sum: 4 + 1 + 12 + 2 + 16 + 10 + 3 + 8 + 6 + 2 = 64 ✓.
 Fiber-bearing (it is a long form; it re-bases the cursor).
+PFCONF remains the stream-configuration mechanism; moving
+stream configuration into the CSR space was considered and
+not taken (O9, ruled §11).
 
 ### 5.3 CALL.X — far / indirect call
 
@@ -961,9 +964,37 @@ form 2 (PFCONF, §5.2):
 
 | form | Pattern | Parameter reading |
 |---|---|---|
-| 0 | Affine 1D: base + i·stride | count = element count (unsigned); stride = signed byte stride per element |
-| 1 | 2D tiled | stride = signed byte row stride; count [11:6] = rows (0–63), count [5:0] = row length in elements (0–63) **[pin: rows/rowlen packed into count]** |
+| 0 | Affine 1D: base + i·stride | count = element count − 1 (1–4096 elements); stride = signed byte stride per element |
+| 1 | 2D tiled | stride = signed byte row stride; count [11:6] = rows − 1 (1–64 rows), count [5:0] = row length in elements − 1 (1–64 elements) **[pin: rows/rowlen packed into count; value−1 encodings, O9 ruled §11]** |
 | 2–3 | reserved | illegal in v1 |
+
+The count subfields are value−1 encodings throughout: a
+0-row, 0-length, or 0-element pattern is empty and has no
+defined meaning, so the field value 0 encodes one row / one
+element instead. This applies to the 1D form's count 12 as
+well as to the 2D form's two 6-bit subfields, for one
+uniform reading of the field. Tiles larger than 64×64 are
+split by the compiler across multiple stream configurations
+— which costs stream descriptors (only 7 exist), not merely
+extra PFCONF instructions. PFCONF's rsv 4 at [63:60] stays
+reserved; it is not spent on wider dimensions or on a
+granularity field.
+
+**Element granularity** comes from the triggering load, not
+from PFCONF: a stream's element size is the size field
+(§7.5: B/H/W/D) of the load descriptor that carries its
+stream id. Row length and the 1D element count are in those
+elements; stride remains a signed byte stride (per element
+in the 1D form, per row in the 2D form), so the 2D address
+set is base + r·stride + j·(element size) for r < rows and
+j < row length. The granularity is fixed by the first
+triggering load after the stream is configured (a PFCONF
+clears any previously latched size) and latched in the
+descriptor; every load that triggers the stream must agree
+on element size. Triggering with a different size is a
+compiler contract violation with unspecified hardware
+behaviour, not a trap — the compiler must not share one
+stream between loads of different element sizes.
 
 Stream ids are 1–7 in both PFCONF and load descriptors;
 descriptor stream 0 = none. PFCONF with stream = 0 is illegal.
@@ -972,7 +1003,8 @@ read-for-ownership intent for store streams (store-stream
 triggering itself is deferred — open item O10).
 Prefetch-streams.md owns the timing/degree policy; this note
 pins only the configured state: {form, base value, stride,
-count, intent} per stream.
+count, intent, latched element size (from the first
+triggering load; cleared by PFCONF)} per stream.
 
 ### 7.8 Calls and jumps
 
@@ -1075,7 +1107,7 @@ Rules:
 | `DescDep` | 6 | §7.5 | mode-interpreted |
 | `DescOffset9` | 9 | §7.5 | signed bytes |
 | `PFStride` | 16 | §7.7 | signed bytes |
-| `PFCount` | 12 | §7.7 | per form |
+| `PFCount` | 12 | §7.7 | per form; value−1 encodings (1D: 1–4096 elements; 2D: rows/rowlen each 1–64) |
 | `CsrNum` | 12 | §7.9 | defined addresses only; named or numeric |
 
 ### 8.2 Assembler syntax conventions (assumed)
@@ -1187,7 +1219,9 @@ Global:
 - Load-result window: 96 slots × {value, speculative-ready,
   confirmed-ready, fault flag}, indexed by descriptor order.
 - Stream descriptors × 7: {form, base value, stride, count,
-  intent} + microarchitectural watermark/usefulness state
+  intent, latched element size (from the first triggering
+  load after configuration; cleared by PFCONF — §7.7)} +
+  microarchitectural watermark/usefulness state
   (prefetch-streams.md). Hint state: not checkpointed,
   invalidated on context switch.
 - CSR state (per thread, §7.9): frm (3 bits, reset RNE),
@@ -1464,12 +1498,33 @@ an item is ruled.
   without a CSR mechanism around it — (d) is (c) with the
   mechanism, which is what makes fflags and the counters
   free in the same stroke. RR3's rsv bits stay MBZ.
-- **O9 — PFCONF 2D packing limits.** The 2D tiled form packs
-  rows and row length into count 12 as 6 + 6 bits (≤ 63
-  each). Options: accept (current); or add a PFCONF2
-  instruction for wide tiles. *Recommendation: accept;
-  tiles beyond 63×63 are rare and can be split by the
-  compiler into multiple stream configurations.*
+- **O9 — PFCONF 2D packing limits — RULED 2026-12-21:
+  option (a′), accept 64×64 via value−1, keep rsv 4,
+  granularity from the triggering load.** PFCONF stays the
+  stream-configuration mechanism. The 2D form's two 6-bit
+  count subfields encode rows−1 and row-length−1, so each
+  dimension ranges 1–64 (§7.7); the 1D form's count 12
+  takes the same value−1 reading (1–4096 elements), since
+  a 0-element pattern was equally undefined there. Tiles
+  beyond 64×64 are split by the compiler across multiple
+  stream configurations, at a cost in stream descriptors
+  (only 7 exist), not merely extra PFCONF instructions.
+  Element granularity — previously nowhere in the encoding,
+  though prefetch-streams.md defined the descriptor as
+  carrying it — comes from the triggering load descriptor's
+  size field, latched by the first trigger after
+  configuration; all triggers of one stream must agree on
+  element size (§7.7). PFCONF's rsv 4 at [63:60] stays
+  reserved. Considered and not taken: (b′) spend rsv 4 as
+  granularity 2 + 1 bit per dimension (128×128, granularity
+  in the descriptor); (c′) spend rsv 4 as 2 bits per
+  dimension (256×256, granularity from the trigger); the
+  originally posed stride rebalance and PFCONF2 extension
+  (both dominated once the rsv bits were accounted); and
+  moving stream configuration into the CSR space entirely
+  (which would have dissolved the cap, at the price of
+  deleting PFCONF and materialising parameters as values —
+  PFCONF remains the mechanism).
 - **O10 — Store streams.** PFCONF carries an RFO intent bit,
   but store descriptors have no stream field in v1 (their
   stream positions carry class), so nothing can trigger a

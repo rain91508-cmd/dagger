@@ -373,8 +373,12 @@ memory hands:
 PFCONF (64-bit, above) configures a stream descriptor: the access
 pattern is a compiler-static fact (affine 1D and 2D tiled forms in
 v1), the descriptor carries a 3-bit stream id, and hardware owns
-timing and degree. Prefetches are non-binding fills only. See
-prefetch-streams.md.
+timing and degree. Count fields are value−1 encodings (1D:
+1–4096 elements; 2D: tiles to 64×64, larger tiles split across
+the 7 stream descriptors), and element granularity comes from
+the triggering load's size field, not from PFCONF (O9 ruled —
+isa-encoding.md §7.7). Prefetches are non-binding fills only.
+See prefetch-streams.md.
 
 ## Design notes
 
