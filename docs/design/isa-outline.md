@@ -84,7 +84,10 @@ all hands with no offset for hand 0.
 
 Demoted out of the operand space: the TLS pointer and the lane id
 are read via 16-bit special-read move instructions (RDTLS/RDLANE
-family). The frame pointer is not architectural — the ABI is
+family). RDPC belongs to the same family: it writes the address
+of the RDPC instruction itself into the fiber register, and is
+the code-model primitive — PIC addressing is RDPC plus the
+ordinary immediate forms. The frame pointer is not architectural — the ABI is
 omit-frame-pointer. PAD on hand 0 advances RP0 over the rotating
 slots only; the specials are absolute and unaffected.
 
@@ -165,7 +168,7 @@ in the totals in parentheses).
 | PAD | op 4 · hand 4 · n 5 · rsv 1 |
 | BR.S | op 5 · delta 1 · offset 8 — tests the chain value |
 | TAP.S | op 5 · delta 1 · dst hand 4 · rsv 4 |
-| RDSPEC | special-read moves (RDTLS / RDLANE family) |
+| RDSPEC | special-read moves (RDTLS / RDLANE / RDPC family) |
 | LDOP / STOP | memory descriptors (see Memory) |
 
 ### 32-bit (30 usable)

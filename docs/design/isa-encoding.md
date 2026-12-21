@@ -234,13 +234,16 @@ the implicit source).
 | Bits | Field | Notes |
 |---|---|---|
 | [15:11] | rsv 5 | MBZ |
-| [10:8] | spec 3 | 0 = RDTLS, 1 = RDLANE, 2–7 reserved (2 is the RDPC candidate, open item O3) |
+| [10:8] | spec 3 | 0 = RDTLS, 1 = RDLANE, 2 = RDPC, 3–7 reserved |
 | [7] | delta 1 | |
 | [6:2] | op5 = 0x07 | |
 | [1:0] | 00 | |
 
 Sum: 5 + 3 + 1 + 5 + 2 = 16 ✓. Writes the named special value
-to the placement fiber's register.
+to the placement fiber's register. For RDPC the value written
+is the address of the RDPC instruction itself (the AUIPC/ADR
+convention — its own address, not the next instruction's).
+RDPC is a special-read move, not a PC operand (§11, O3).
 
 ### 2.8 SYS16
 
@@ -1018,7 +1021,7 @@ count, intent} per stream.
 | `call <sym>` | CALL32 if in range, else LI64 + CALL.X sequence (linker-relaxed) |
 | `li dst, imm` | imm ∈ [−64, 63]: RI32 ADDI from `zero`; imm ∈ [−2^15, 2^15): RI48 ADDI from `zero`; imm ∈ [−2^25, 2^25): LI48; else LI64; wider or multi-piece constants: LI64 + RI48/CHAIN sequences chosen by the assembler |
 | `addsp imm` | RI32/RI48 ADDI, dst = SPEC/SP, src1 = `sp` (§7.2) — the only SPEC form |
-| `ld/st` of a static address | No PC-relative form exists (open item O3): address materialised via `li` into a hand, then descriptor + phase writes |
+| `ld/st` of a static address | PC-relative: `rdpc` writes the PC base into the fiber register (§2.7) and an immediate form applies the offset into a hand; or the address is materialised absolutely via `li` into a hand — then descriptor + phase writes either way |
 
 There are no load/store instructions other than the
 descriptors: a "load" in the backend is an LDOP(.X) plus its
@@ -1160,8 +1163,7 @@ An implementation must trap (illegal instruction) on:
 7. Any descriptor with reuse = 0 and offset ≠ 0.
 8. STOP16 with link = 3.
 9. PFCONF with stream = 0, or form ≥ 2.
-10. RDSPEC with spec ≥ 2 (spec 2 is reserved for O3's RDPC
-    candidate; it is illegal until that item is ruled).
+10. RDSPEC with spec ≥ 3.
 11. RI32/RI48 shift forms with the MBZ immediate bits set
     (§1.5).
 12. FP-ARITH FSQRT or FP-MISC FMV.D with a nonzero src2 field.
@@ -1213,16 +1215,18 @@ an item is ruled.
   constant band is now: 17–26 bits take LI48, 27–42 bits
   still take LI64. As a long form, LI48 also re-bases the
   fiber-select cursor and can anchor a block prologue.
-- **O3 — Code model / PIC.** There is no PC operand: no
-  PC-relative data addressing exists, and position-independent
-  code must materialise addresses absolutely. Options:
-  absolute-only v1 (current); or activate RDSPEC spec 2 as
-  RDPC (read the instruction's own PC into the fiber
-  register), enabling PC-relative address computation in two
-  instructions. *Recommendation: activate RDPC — it is one
-  reserved encoding value, it makes PIC and jump tables
-  practical, and the alternative (absolute-only) is a
-  permanent ABI constraint bought for one spec value.*
+- **O3 — Code model / PIC — RULED 2026-12-21:
+  option B.** RDSPEC spec 2 is activated as RDPC (§2.7):
+  a special-read move that writes the address of the RDPC
+  instruction itself into the placement fiber's register
+  (the AUIPC/ADR convention — its own address, not the
+  next instruction's). Spec 2 is consumed; spec 3–7 remain
+  reserved, and spec ≥ 3 is illegal (§10, item 10). The
+  code model is PC-relative: PIC/PIE addressing is RDPC
+  plus the ordinary immediate forms (§8.3). There is still
+  no PC *operand* — RDPC is an instruction, not an operand
+  encoding — so the operand space is unchanged. (Option A,
+  absolute-only v1, was the encoding until this ruling.)
 - **O4 — Atomics.** Only reserved descriptor opcode space
   exists (16-bit 0x10–0x13, 32-bit 0x15, 48-bit 0x30–0x37,
   64-bit 0x10–0x17); no atomic semantics are defined, and the
