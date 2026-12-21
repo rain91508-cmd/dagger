@@ -562,7 +562,8 @@ not pinned by this specification.
 
 Reserved ranges are marked and are illegal in v1 unless a later
 note activates them. Ranges marked **[atomics]** are the
-reserved descriptor space for atomic operations (open item O4);
+reserved descriptor space for atomic operations (O4, ruled
+deferred until the memory model — §11);
 **[sys]** ranges are reserved for system expansion.
 
 ### 6.1 16-bit class (op5 at [6:2])
@@ -1227,14 +1228,33 @@ an item is ruled.
   no PC *operand* — RDPC is an instruction, not an operand
   encoding — so the operand space is unchanged. (Option A,
   absolute-only v1, was the encoding until this ruling.)
-- **O4 — Atomics.** Only reserved descriptor opcode space
-  exists (16-bit 0x10–0x13, 32-bit 0x15, 48-bit 0x30–0x37,
-  64-bit 0x10–0x17); no atomic semantics are defined, and the
-  contract modes exclude atomics (an atomic is unknown-mode
-  at best). *Recommendation: keep deferred until the memory
-  model for the global LSQ is written; atomics interact with
-  the anchor/contract machinery and should not be pinned
-  piecemeal.*
+- **O4 — Atomics — RULED 2026-12-21: option (a), deferred
+  until the memory model.** Only reserved descriptor opcode
+  space exists (16-bit 0x10–0x13, 32-bit 0x15, 48-bit
+  0x30–0x37, 64-bit 0x10–0x17); no atomic semantics are
+  defined, the contract modes exclude atomics, and the
+  reserved ranges stay reserved and illegal in v1. The
+  reason, as corrected during the ruling discussion: an AMO
+  would be the first dual-kind (load+store) descriptor, and
+  the machinery is partitioned by kind everywhere it would
+  touch. Phase binding is per-kind (§9.3), so a
+  load-classified AMO's operand write would steal the next
+  store's STD entry. Younger guaranteed/none loads resolve
+  against store entries and the STA frontier, so an AMO
+  that allocates no STA position is invisible to them — a
+  younger load can bypass it and read pre-AMO memory —
+  while allocating one forces a class and a chain link on
+  the AMO, plus a distinction between the old value it
+  returns and the new value it forwards. Its execution
+  point is likewise undecided: executed early like a load
+  it writes memory speculatively, which a flush cannot
+  unwrite; executed at retire like a store, every consumer
+  of its result stalls to retire. And any AMO pinned
+  without ordering (FENCE is O5, also deferred) would be
+  relaxed-only. The deferred design must settle dual-kind
+  entry, STA allocation, execution point, and ordering
+  together with the memory model for the global LSQ;
+  LR/SC is deferred with it.
 - **O5 — FENCE / MMIO ordering.** FENCE32 and SYS64 FENCE
   encodings are reserved; semantics are deferred. The
   contracts cover ordinary memory of the own thread only;
