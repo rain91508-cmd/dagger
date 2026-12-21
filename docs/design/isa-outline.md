@@ -348,8 +348,10 @@ mode's wait set) past a walk budget. A class-k load (k ≠ 0) walks
 its own chain and class 0's chain (a dual walk, k∪0) — the price
 of the ABI boundary with unanalysed code. 16-bit chained loads
 are class-0 only and start from the frontier[0] snapshot. Null
-entries (predicated-off stores, PAD pairs) are passed through; a
-predicated store carries its link regardless of its predicate.
+entries (PAD pairs) are passed through. Predicated allocation is
+deferred (O12, ruled 2026-12-21): conditional memory operations
+compile by branch+PAD equalisation, so no predicated entries exist
+in v1 (isa-encoding.md §7.5, §11).
 
 Correction on the record: this supersedes the single global chain
 with per-load candidate sets originally described in
@@ -369,9 +371,10 @@ memory hands:
 
 - PAD on hand 14 advances STA and STD together (the STPAD of
   lsq-hands.md), minting null store pairs, born ready.
-- PAD on hand 13 mints null load entries; a conditional load's
-  null entry carries the null value under the conditional-load
-  rule (lsq-hands.md).
+- PAD on hand 13 mints null load entries, born ready, each
+  carrying the null value in its result slot — the conditional
+  load's null entry under the branch+PAD strategy (O12;
+  lsq-hands.md).
 - PAD on hand 15 advances STD alone.
 
 ## Prefetch streams

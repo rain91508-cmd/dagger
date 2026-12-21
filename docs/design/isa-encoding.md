@@ -999,9 +999,23 @@ complete when both phases have arrived. Prefetch-only loads
 (kind 3) await one hand-13 write and no result is ever
 produced.
 
-**Predication and PAD interaction.** Conditional loads/stores
-use predicated allocation and the null-value rule of
-lsq-hands.md; PAD on the memory hands is §7.6.
+**Conditional memory operations (O12, ruled — §11).**
+Predicated allocation is deferred: no descriptor form
+carries a predicate in v1. The pinned v1 compilation
+strategy is branch+PAD equalisation. A conditional store
+compiles to a branch around its descriptor and phases on
+one path and STPAD (PAD 14, a null pair born ready) on the
+other; a conditional load compiles to a branch around its
+descriptor and address phase on one path and PAD 13 (a
+null load entry carrying the null value, §7.6) on the
+other, with a select on the result. STA/LQ allocation
+counts therefore stay path-invariant across the join, so
+anchors, guaranteed/chained resolution, and chain walks
+see the same positions on both paths and already handle
+the null entries; speculation is ordinary branch flush.
+The cost against true predication is a branch per
+conditional memory operation. PAD on the memory hands is
+§7.6.
 
 ### 7.6 PAD semantics per hand
 
@@ -1010,8 +1024,9 @@ null entries:
 
 - Hands 0–12: null rotating slots (hand 0: rotating region
   only; specials are absolute and unaffected).
-- Hand 13: n null load entries (conditional-load nulls carry
-  the null value per lsq-hands.md).
+- Hand 13: n null load entries, born ready, each carrying
+  the null value in its result slot (the conditional-load
+  null entry of the branch+PAD strategy, §7.5).
 - Hand 14: advances STA **and** STD together by n (the STPAD
   of lsq-hands.md), minting n null store pairs, born ready.
 - Hand 15: STD alone by n.
@@ -1561,8 +1576,8 @@ the LQ/STA/STD allocation pointers above.
 - **Chain walk.** Start at the load's class-frontier snapshot
   (dual walk k∪0 for class k ≠ 0: walk class k's chain, then
   class 0's, merging per-byte coverage). At each entry:
-  if it is a null entry (predicated-off or PAD), follow its
-  link without a check; if its address has not arrived, stall
+  if it is a null entry (PAD-minted; predicated allocation
+  is deferred, O12 §11), follow its link without a check; if its address has not arrived, stall
   the walk; else compare addresses and take covered bytes.
   Follow the entry's link (STA positions) until all bytes are
   covered, the chain head is reached (remaining bytes from
@@ -1897,23 +1912,29 @@ an item is ruled.
   Options (a) keep all priors MBZ, (b) reassign all prior
   bits to offset, and (c) legal-but-ignored hints are
   superseded by the split.
-- **O12 — Predicated allocation is unencoded.** The
-  outline and lsq-hands.md require predicated allocation
-  for conditional loads/stores (conditional stores allocate
-  on every path with a valid bit; conditional loads get a
-  null value when their predicate is false), but no
-  encoding exists: no descriptor field names a predicate,
-  descriptors are fiber-less so no chain predicate is
-  identified, and the LSQ entry (§9.2) carries no
-  predicate / null / pass-through state — even though the
-  §9.3 walk already speaks of following "predicated-off"
-  entries. The conditional-load null value, fault
-  suppression for predicated-off accesses, and the
-  readiness rule (predicate-resolved AND (null OR
-  address/data ready)) are likewise undefined. Until this
-  is ruled, conditional memory operations cannot be
-  encoded at all; this is the largest known hole in the
-  encoding.
+- **O12 — Predicated allocation: RULED 2026-12-21,
+  option (c), deferred; branch+PAD equalisation pinned.**
+  No descriptor form carries a predicate in v1, and no
+  encoding change is made. Conditional memory operations
+  compile by branch+PAD equalisation (§7.5): a conditional
+  store is a branch around descriptor+phases on one path
+  and STPAD (PAD 14, null pair born ready) on the other; a
+  conditional load is a branch around descriptor+address
+  phase on one path and PAD 13 (null entry carrying the
+  null value) on the other, with a select on the result.
+  STA/LQ counts stay path-invariant across the join, so
+  anchors, guaranteed/chained resolution, and chain walks
+  already handle the null entries, and speculation is
+  ordinary branch flush. Predicated allocation as a
+  hardware mechanism is deferred until compiler density /
+  performance data shows the branch per conditional memory
+  operation binding. Options considered and not taken:
+  (a) a 48-bit predicated descriptor form with an explicit
+  predicate source operand (branch-free conditional memory
+  operations at 48 bits each), and (b) a fiber-placed
+  predicated descriptor testing the chain value (uniform
+  with the DAG model, but descriptors stop being
+  fiber-less and it still needs a new form).
 - **O13 — PAD on the global hands, class frontiers, and
   chain links is undefined.** §7.6 gives per-hand PAD
   semantics, but: PAD is fiber-less and carries no lane

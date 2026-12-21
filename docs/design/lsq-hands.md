@@ -31,8 +31,7 @@ CAM search.
   conventional core (address uop vs data uop). The two streams are
   **paired statically by ordinal**: the k-th STA entry and the k-th
   STD entry are one store. Pairing by sequence replaces pairing by
-  ROB tag. A store is complete when both halves are present and its
-  predicate (below) is resolved true.
+  ROB tag. A store is complete when both halves are present.
 - The hands do **not** expose all entries to the ISA. Positions are
   allocation state, never operands (see Anchors). The compiler
   reasons only about *counts*, which are static.
@@ -113,13 +112,14 @@ dependence, both driven by alias analysis. Three outcomes:
   observable by other threads — so genuinely unalignable cases
   downgrade rather than being fixed by insertion.
 
-## Equalisation: PAD and predicated allocation
+## Equalisation: PAD and branch+PAD
 
 A static distance is only meaningful if the number of STA allocations
 between producer and load is **path-invariant**. Conditional stores
 break that (a store that allocates on one path and not the other
-shifts every later distance by one, per path). Two primitives restore
-the invariant:
+shifts every later distance by one, per path). The v1 mechanism that
+restores the invariant is branch+PAD equalisation (O12, ruled
+2026-12-21 — isa-encoding.md §7.5, §11):
 
 - **STPAD n.** One instruction bumps *both* the STA and STD frontiers
   by n (they must never diverge in count, or ordinal pairing breaks),
@@ -130,13 +130,25 @@ the invariant:
   non-producers to any load that names their position. Cost: one
   instruction per unbalanced join, plus n entries of queue window
   (space, not time — the same trade as register-hand PAD).
-- **Predicated allocation.** Where a conditional store is not in
-  branch form (predication, select-style code), the store allocates
-  its STA/STD entries on every path with a valid bit gated by its
-  predicate operand. Allocation is unconditional; execution is not.
-  Readiness of such an entry is **predicate-resolved AND (null OR
-  address/data ready)** — until the predicate resolves, a younger
-  load naming that position cannot treat it as a non-producer.
+- **Branch+PAD.** A conditional store compiles to a branch around
+  its descriptor and phases on one path and STPAD on the other, so
+  both paths allocate exactly one STA/STD pair — a real store or a
+  null pair — and counts stay path-invariant. Speculation is
+  ordinary branch flush. The cost against true predication is a
+  branch per conditional memory operation.
+
+**Predicated allocation is deferred** (O12, ruled 2026-12-21). As a
+hardware mechanism it would allocate a conditional store's STA/STD
+entries on every path with a valid bit gated by a predicate operand —
+allocation unconditional, execution not — with entry readiness
+**predicate-resolved AND (null OR address/data ready)**, so that
+until the predicate resolves a younger load naming that position
+cannot treat it as a non-producer. It is deferred until compiler
+density/performance data shows the branch per conditional memory
+operation binding; the candidate encodings (a 48-bit predicated
+descriptor form with explicit predicate source; a fiber-placed
+descriptor testing the chain value) are recorded in isa-encoding.md
+§11, O12.
 
 Hand allocation (LQ, STA, STD, and the register hands alike) is a
 **program-order, serial step** — the allocation frontiers advance in
@@ -148,18 +160,23 @@ design retains, and it is pointer arithmetic, not a map table.
 
 A conditional load can use neither the ALU dodge (if-conversion would
 speculate a possibly-faulting, possibly-MMIO access) nor a plain
-branch (which would desynchronise both the LQ count and the
-destination-hand count). It therefore takes:
+branch alone (which would desynchronise both the LQ count and the
+destination-hand count). In v1 it takes branch+PAD (O12, ruled
+2026-12-21):
 
-- **Predicated LQ allocation** (entry on every path, valid bit gated
-  by the predicate, readiness as above), and
-- **A null-value rule for its destination slot**, which stores do not
-  need because they produce no value: on the not-taken outcome the
-  destination hand still advances, so the slot must receive a defined
-  value — either the load writes a temporary hand and a select picks
-  real-value vs pass-through, or writeback merges conditionally
-  against a pass-through operand. Consumers reference the slot by
-  distance on both paths and must find a value there.
+- **Branch around descriptor+address phase on one path, PAD 13 on
+  the other** — both paths allocate exactly one LQ entry and one
+  result slot, so counts stay path-invariant.
+- **The null-value rule for the PAD-minted entry**, which stores do
+  not need because they produce no value: the null entry is born
+  ready and carries the null value in its result slot, and a select
+  picks real value vs pass-through/default on the result. Consumers
+  reference the slot by distance on both paths and find a value
+  there either way.
+
+Predicated LQ allocation (entry on every path, valid bit gated by a
+predicate, readiness as in the deferred mechanism above) is the
+deferred alternative, under the same O12 ruling.
 
 Stores equalise with PAD alone; loads equalise with PAD plus this
 value rule. The asymmetry is intrinsic: a store is an effect (cannot
@@ -179,7 +196,7 @@ be speculated), a load is a value (cannot be skipped).
 - Recovery is the family mechanism: squash restores the LQ/STA/STD
   frontier pointers (and the register RPs) from the ROB entry. No
   queue content is correctness-critical beyond the pointers;
-  predicated entries on wrong paths are discarded with their entries.
+  wrong-path entries are discarded with their entries.
 
 ## Scope exclusions
 
@@ -210,12 +227,12 @@ address compare, forwarding muxes, or any coherence machinery.
   (guaranteed / chained / unknown / none) with the per-byte
   sole-producer proof for guaranteed mode.
 - Path-invariant STA counts between every named producer and its
-  loads: STPAD placement at joins, predicated allocation for
-  non-branch conditionals, candidate-producer alignment at memory
-  phis.
+  loads: STPAD placement at joins, branch+PAD equalisation for
+  conditional memory operations (O12), candidate-producer alignment
+  at memory phis.
 - Chained-mode link assignment: every store names its clobber-chain
   predecessor.
-- Conditional-load lowering per the null-value rule.
+- Conditional-load lowering per branch+PAD and the null-value rule.
 
 ## Open parameters (to size first)
 
@@ -289,9 +306,17 @@ architectural, and corrects the chained mode:
   store's link stays within its class, a per-class frontier table
   gives each chained load its walk start, and a class-k load
   walks its own chain plus class 0's. The contract modes
-  (none / unknown / guaranteed / chained), the anchor, predicated
-  allocation, and the conditional-load null-value rule are
-  unchanged. See isa-outline.md, "Alias-class chains".
+  (none / unknown / guaranteed / chained), the anchor, and the
+  conditional-load null-value rule are unchanged. See
+  isa-outline.md, "Alias-class chains".
+- **Predicated allocation deferred (O12, ruled 2026-12-21).** No
+  descriptor form carries a predicate in v1; conditional memory
+  operations compile by branch+PAD equalisation (branch around
+  descriptor+phases vs STPAD for stores; branch around
+  descriptor+address phase vs PAD 13 plus a select for loads).
+  The predicated-allocation mechanism and its readiness rule are
+  recorded above as the deferred design. See isa-encoding.md
+  §7.5 and §11, O12.
 - **STPAD is PAD on hand 14** (advancing STA and STD together);
   PAD on hand 13 mints null load entries, PAD on hand 15 advances
   STD alone. See pad-equalisation.md as reconciled.
