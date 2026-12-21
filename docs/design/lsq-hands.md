@@ -1,0 +1,257 @@
+# Architecture Idea: LSQ Hands — Positional Load/Store Queues with Compiler-Assigned Memory Dependencies
+
+Status: **idea, recorded 2026-12-20. Not yet ruled as the DAGGER design; unevaluated.**
+Origin: proposed by Chen Peng, 2026-12-20; feasibility analysis and corrections in the DAGGER study chat of the same date.
+Depends on: the hand/positional naming scheme of Clockhands, and the PAD primitive defined below (shared with the register hands).
+
+## Motivation
+
+A conventional LSQ spends its area on two things: a CAM that checks
+every load against every older store's address (RAW) and against
+ordering constraints (RAR), and a store-set predictor that guesses
+which store a load depends on so the load can be scheduled before all
+addresses resolve. Both structures exist because the queue's size and
+occupancy are invisible to the ISA: the hardware must *discover* at
+run time a dependence relation the compiler largely already knows.
+
+This idea applies the DAGGER move to the memory path: make the queues
+positional (hands), let the compiler *state* each load's dependence as
+a relative position, and eliminate the predictor and the all-stores
+CAM search.
+
+## Mechanism
+
+### Positional queues
+
+- **LQ hand.** Loads allocate load-queue entries in circular order.
+  Each entry carries an ID and a pre-assigned destination PRF slot, so
+  a load's result register is known at allocation with no rename.
+- **STA / STD hands.** Store address and store data allocate in two
+  separate circular hands, decoupled as they already are inside a
+  conventional core (address uop vs data uop). The two streams are
+  **paired statically by ordinal**: the k-th STA entry and the k-th
+  STD entry are one store. Pairing by sequence replaces pairing by
+  ROB tag. A store is complete when both halves are present and its
+  predicate (below) is resolved true.
+- The hands do **not** expose all entries to the ISA. Positions are
+  allocation state, never operands (see Anchors). The compiler
+  reasons only about *counts*, which are static.
+
+### Anchors: how a load locates its dependency store
+
+A load never encodes an absolute store position.
+
+1. At load allocation, hardware records the current STA frontier in
+   the load's LQ entry — the load's **anchor**: the position of the
+   youngest store allocated before this load. The anchor is a frozen
+   per-entry snapshot; stores allocated later do not move it.
+2. The load encodes a **relative distance d**: the static count of STA
+   allocations between its dependency store and itself.
+3. Dependency location is hardware arithmetic: target position =
+   anchor − d (modulo queue size, with a wrap-epoch bit per position
+   to disambiguate recycled slots). The STA entry at that position is
+   checked; its STD pair supplies forwarding data on a byte hit.
+
+Keeping positions out of the operand space is deliberate: binaries
+carry only distances, so any implementation with window ≥ d is
+compatible — the same portability contract as register-hand
+distances — and no program value can ever depend on a queue position.
+
+### The dependence assignment is a contract, in three modes
+
+A hint would eliminate nothing (hardware would still have to verify
+against all stores, keeping the CAM). The assignment is therefore a
+**contract**, compiler-selected per load:
+
+1. **Guaranteed.** The compiler guarantees, **per byte**, that the
+   store at the named position is the sole possible producer of this
+   load among all older stores: for every byte of the load, either
+   that store produces it or no older store does. Hardware checks
+   exactly that one entry — one address comparator — and byte-merges
+   its data with the cache data on a partial hit. No search, no
+   predictor. A violated guarantee is a contract breach (the compiler
+   asserts only what it proved, or what a dominating runtime
+   versioning check established), with the same status as `restrict`
+   in C.
+2. **Chained.** The named store is the head of a static alias chain:
+   each store additionally names its predecessor — the previous store
+   that may alias with it — as a relative offset from its own
+   position. Hardware walks the chain, checking each entry. This is
+   the compiler's MemorySSA clobber chain made explicit, walked at
+   run time when addresses are known. No CAM, no predictor; cost is
+   proportional to alias-class size, not queue size.
+3. **Unknown.** The conservative floor: the load waits until all STA
+   positions ≤ its anchor have resolved addresses (a pointer
+   comparison against the anchor), then proceeds against resolved
+   state. No speculation, no predictor — and still no CAM search over
+   unresolved entries.
+
+A fourth degenerate case, **none** (MemorySSA clobber is
+live-on-entry: the producer is in a caller or is initial memory),
+simply reads memory; the anchor still bounds the in-function stores.
+
+### Locating the dependency store in the compiler (LLVM)
+
+The compiler-side query already exists: MemorySSA gives every load a
+clobbering memory access, and MemoryDependenceAnalysis the per-load
+dependence, both driven by alias analysis. Three outcomes:
+
+- **Single store on all paths** → guaranteed mode if the per-byte
+  sole-producer clause is provable (dominant case: same base, static
+  offsets, provably equal-or-disjoint); else chained.
+- **MemoryPhi (a different store per incoming path)** → the encoding
+  names a *position*, not an instruction, so this is encodable if the
+  compiler aligns the candidate producers to the **same distance** on
+  every path (padding the short path, below) and proves the guarantee
+  for *each* candidate. Loop-carried phis work the same way when the
+  loop body's store count is path-invariant: the producer sits at
+  distance = one iteration's store count, a different dynamic store
+  each iteration at the same position.
+- **Unalignable or unprovable** (conflicting alignment demands on one
+  store from two loads; opaque may-alias) → chained or unknown.
+  Unlike registers, memory has no free relay copy — a re-store is
+  observable by other threads — so genuinely unalignable cases
+  downgrade rather than being fixed by insertion.
+
+## Equalisation: PAD and predicated allocation
+
+A static distance is only meaningful if the number of STA allocations
+between producer and load is **path-invariant**. Conditional stores
+break that (a store that allocates on one path and not the other
+shifts every later distance by one, per path). Two primitives restore
+the invariant:
+
+- **STPAD n.** One instruction bumps *both* the STA and STD frontiers
+  by n (they must never diverge in count, or ordinal pairing breaks),
+  minting n null entry pairs. On the path with fewer stores, STPAD
+  equalises the count against the path with more. PAD-minted nulls
+  are null *unconditionally at decode* — they are genuinely born
+  ready, complete immediately, commit as no-ops, and read as
+  non-producers to any load that names their position. Cost: one
+  instruction per unbalanced join, plus n entries of queue window
+  (space, not time — the same trade as register-hand PAD).
+- **Predicated allocation.** Where a conditional store is not in
+  branch form (predication, select-style code), the store allocates
+  its STA/STD entries on every path with a valid bit gated by its
+  predicate operand. Allocation is unconditional; execution is not.
+  Readiness of such an entry is **predicate-resolved AND (null OR
+  address/data ready)** — until the predicate resolves, a younger
+  load naming that position cannot treat it as a non-producer.
+
+Hand allocation (LQ, STA, STD, and the register hands alike) is a
+**program-order, serial step** — the allocation frontiers advance in
+sequential order even though execution behind them reorders freely
+(fibers, lanes). This is the one rename-like serial function the
+design retains, and it is pointer arithmetic, not a map table.
+
+### Conditional loads
+
+A conditional load can use neither the ALU dodge (if-conversion would
+speculate a possibly-faulting, possibly-MMIO access) nor a plain
+branch (which would desynchronise both the LQ count and the
+destination-hand count). It therefore takes:
+
+- **Predicated LQ allocation** (entry on every path, valid bit gated
+  by the predicate, readiness as above), and
+- **A null-value rule for its destination slot**, which stores do not
+  need because they produce no value: on the not-taken outcome the
+  destination hand still advances, so the slot must receive a defined
+  value — either the load writes a temporary hand and a select picks
+  real-value vs pass-through, or writeback merges conditionally
+  against a pass-through operand. Consumers reference the slot by
+  distance on both paths and must find a value there.
+
+Stores equalise with PAD alone; loads equalise with PAD plus this
+value rule. The asymmetry is intrinsic: a store is an effect (cannot
+be speculated), a load is a value (cannot be skipped).
+
+## Window, wrap, and recovery
+
+- A producer store older than the SQ window has committed, so its
+  bytes are in the cache and the load simply reads them; distances
+  only ever name in-flight stores. The sizing law mirrors the
+  register hands: allocation stalls rather than letting a frontier
+  lap entries that live references still name, and positions carry a
+  wrap-epoch bit.
+- RAR needs almost nothing: load-load value hazards do not exist, and
+  where the memory model orders loads, LQ hand IDs are sequence
+  numbers that provide the order directly.
+- Recovery is the family mechanism: squash restores the LQ/STA/STD
+  frontier pointers (and the register RPs) from the ROB entry. No
+  queue content is correctness-critical beyond the pointers;
+  predicated entries on wrong paths are discarded with their entries.
+
+## Scope exclusions
+
+- **MMIO / volatile / atomics** carry no guarantee: they take unknown
+  mode or barrier form. Device and synchronisation semantics are not
+  the compiler's to promise away.
+- **Other cores' stores** are untouched: the contract covers this
+  thread's older stores only; coherence handles the rest as today.
+- The guarantee is per-thread and per-byte, and covers the interval
+  between the named store and the load. It says nothing about stores
+  younger than the load (impossible producers by program order) or
+  about WAR/WAW among stores, which STA hand order already sequences.
+
+## What it eliminates — and what it does not
+
+Eliminates: the store-set predictor (nothing is predicted; the
+dependence is stated), and the all-older-stores CAM address search
+for RAW (replaced by one comparator in guaranteed mode, a bounded
+chain walk in chained mode, a pointer comparison in unknown mode).
+
+Does not eliminate: the queues themselves (they are now positional
+state, still finite, still stall on full), the one named-store
+address compare, forwarding muxes, or any coherence machinery.
+
+## Compiler obligations (summary)
+
+- MemorySSA-based dependence location per load; mode selection
+  (guaranteed / chained / unknown / none) with the per-byte
+  sole-producer proof for guaranteed mode.
+- Path-invariant STA counts between every named producer and its
+  loads: STPAD placement at joins, predicated allocation for
+  non-branch conditionals, candidate-producer alignment at memory
+  phis.
+- Chained-mode link assignment: every store names its clobber-chain
+  predecessor.
+- Conditional-load lowering per the null-value rule.
+
+## Open parameters (to size first)
+
+- LQ / STA / STD window depths — they bound encodable distance, as D
+  bounds register distance.
+- Distance field width in the load encoding, and the STPAD count
+  field width.
+- Chained-mode walk budget per load (and its interaction with issue
+  latency expectations).
+- Whether STA/STD pairing permits a shared frontier pointer with two
+  data arrays, or two pointers locked by construction.
+
+## Risks
+
+- **Guarantee fragility under weak alias analysis.** Code bases with
+  opaque pointers will fall back to chained/unknown often; the design
+  wins where static-offset accesses dominate and merely ties a
+  conventional LSQ where they do not. It must never be *worse* than
+  the fallback it replaces.
+- **Queue-window pressure from padding.** PAD spends window to buy
+  path-invariance; store-dense joins could make window, not
+  correctness, the binding constraint.
+- **Contract debugging.** A compiler bug in the guarantee is silent
+  data corruption, not a misprediction replay. A checked debug mode
+  (full CAM verification in simulation only) is strongly recommended
+  during compiler bring-up — the onikiri2 DAGGER flow is the natural
+  place for it.
+
+## Relation to prior art
+
+Store sets (Alpha 21264 lineage) are the *dynamic prediction* of the
+assignment this idea makes static: the literature already accepts the
+load→store dependence relation is sparse and learnable; here the
+compiler states it. Itanium's ALAT is the opposite pole — compiler
+speculation with full hardware checking — and kept its check
+hardware, which is the cautionary data point for choosing contract
+over hint. The positional queues themselves are Clockhands' hands
+applied to the memory path, with STPAD as the shared equalisation
+primitive.
