@@ -317,6 +317,13 @@ architectural, and corrects the chained mode:
   The predicated-allocation mechanism and its readiness rule are
   recorded above as the deferred design. See isa-encoding.md
   §7.5 and §11, O12.
-- **STPAD is PAD on hand 14** (advancing STA and STD together);
-  PAD on hand 13 mints null load entries, PAD on hand 15 advances
-  STD alone. See pad-equalisation.md as reconciled.
+- **STPAD is PAD on hand 14** (advancing STA and STD together,
+  minting null pairs with no alias class, no chain link, and no
+  per-class frontier update; walks pass through them stepping
+  by 1); PAD on hand 13 mints born-ready null load entries (null
+  value, no stream, no anchor/frontier snapshot); PAD on hand
+  15 is illegal — STD never advances alone, or ordinal pairing
+  desynchronises. PAD on the per-lane hands 0–12 advances the
+  fiber-select cursor's lane. (O13, ruled 2026-12-21 —
+  isa-encoding.md §7.6, §11.) See pad-equalisation.md as
+  reconciled.

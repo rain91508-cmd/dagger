@@ -366,16 +366,26 @@ load). Per-class chains restore per-class walked and waited sets.
 
 PAD hand, n advances a hand's RP by n, minting null entries — the
 join-equalisation primitive (pad-equalisation.md). The hand field
-is 4 bits and n ≤ 31 (the distance width). Semantics on the
-memory hands:
+is 4 bits and n ≤ 31 (the distance width). PAD is fiber-less,
+takes effect in dispatch order, and does not move the
+fiber-select cursor; for the per-lane hands 0–12 it advances the
+hand of the cursor's lane (the join prologue's SETF establishes
+that lane), while hands 13/14 are global (O13, ruled
+2026-12-21 — isa-encoding.md §7.6). Semantics on the memory
+hands:
 
 - PAD on hand 14 advances STA and STD together (the STPAD of
-  lsq-hands.md), minting null store pairs, born ready.
+  lsq-hands.md), minting null store pairs, born ready. Null
+  pairs carry no alias class and no chain link and update no
+  per-class frontier; chain walks pass through them stepping
+  by 1, and a guaranteed load naming one reads from memory.
 - PAD on hand 13 mints null load entries, born ready, each
   carrying the null value in its result slot — the conditional
   load's null entry under the branch+PAD strategy (O12;
-  lsq-hands.md).
-- PAD on hand 15 advances STD alone.
+  lsq-hands.md). No stream trigger, no anchor or
+  class-frontier snapshot.
+- PAD on hand 15 is illegal: STD advances only together with
+  STA (PAD 14), or ordinal pairing desynchronises.
 
 ## Prefetch streams
 

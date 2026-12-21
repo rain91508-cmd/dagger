@@ -152,7 +152,11 @@ no delta and does not itself belong to a fiber.
 | [1:0] | 00 | |
 
 Sum: 5 + 4 + 5 + 2 = 16 ✓. Fiber-less; does not move the cursor.
-Semantics per hand in §7.6.
+PAD carries no lane field: for the per-lane hands 0–12 it
+advances the hand of the fiber-select cursor's lane; the
+global hands 13/14 are lane-independent. Hand 15 is illegal
+(§10, item 18). Semantics per hand in §7.6 (O13, ruled —
+§11).
 
 ### 2.3 LDOP16 / STOP16 — memory descriptors
 
@@ -949,7 +953,9 @@ class 4 at [11:8], rsv MBZ at [7]. Class 0 is the ISA-reserved
 global/unknown class; classes 1–15 are compiler-assigned
 (isa-outline.md). Every store descriptor carries its class,
 16-bit forms included — the per-class frontier table (§9.2) is
-updated by every store allocation.
+updated by every store *descriptor* allocation. PAD-minted
+null store pairs carry no class and update no frontier
+(§7.6, O13 ruled).
 
 **Store link field.** The link is the offset in STA positions
 from the store's own position down to the newest on-chain store
@@ -1020,16 +1026,42 @@ conditional memory operation. PAD on the memory hands is
 ### 7.6 PAD semantics per hand
 
 PAD hand, n (§2.2) advances hand `hand`'s RP by n, minting n
-null entries:
+null entries. PAD is fiber-less, carries no lane field, does
+not move the fiber-select cursor, and takes effect in
+dispatch (program) order, like descriptor allocation. For
+the per-lane hands 0–12, PAD advances the hand of the
+**fiber-select cursor's lane**; the global hands 13/14 are
+shared across lanes and lane-independent. Compiler
+discipline: a SETF (or an absolute-fiber long form)
+establishes the cursor lane before equalisation pads — the
+join prologue already requires this before any relative
+form, so per-lane pads ride the same anchor (O13, ruled —
+§11).
 
-- Hands 0–12: null rotating slots (hand 0: rotating region
+- Hands 0–12: null rotating slots in the cursor lane (hand
+  0: rotating region only — RP0 advances over rotating slots
   only; specials are absolute and unaffected).
-- Hand 13: n null load entries, born ready, each carrying
-  the null value in its result slot (the conditional-load
-  null entry of the branch+PAD strategy, §7.5).
-- Hand 14: advances STA **and** STD together by n (the STPAD
-  of lsq-hands.md), minting n null store pairs, born ready.
-- Hand 15: STD alone by n.
+- Hand 13: n null load entries, born ready, each occupying
+  a result slot and carrying the null value in it (the
+  conditional-load null entry of the branch+PAD strategy,
+  §7.5). A null load entry is mode-none-equivalent: it
+  triggers no stream, awaits no address phase, cannot
+  fault, and takes no anchor or class-frontier snapshot —
+  there is no contract to resolve.
+- Hand 14: advances STA **and** STD together by n (the
+  STPAD of lsq-hands.md), minting n null store pairs, born
+  ready. A null STA entry carries **no alias class and no
+  chain link**, and PAD 14 updates **no per-class
+  frontier** — the frontier table (§9.2) tracks store
+  descriptors only. Null pairs are non-producers: a
+  guaranteed-mode load naming one takes all its bytes from
+  memory, and a chain walk that reaches one passes through
+  it, stepping to the next older STA position (step by 1;
+  §9.3).
+- Hand 15: **illegal** (§10, item 18). Advancing STD alone
+  would desynchronise STA/STD ordinal pairing for every
+  subsequent store; STD advances only together with STA,
+  via PAD 14.
 
 ### 7.7 PFCONF stream forms
 
@@ -1382,6 +1414,7 @@ as specified above.
 | `CsrNum` | 12 | §7.9 | defined addresses only; named or numeric |
 | `PushCnt` | 3 | §2.8 | PUSH/POP count 1–8, encoded in the sysop value |
 | `LdescCnt` | 3 | §5.5 | LDESC template count − 1 (1–7 templates) |
+| `PadHand/PadCnt` | 4 / 5 | §2.2 | hand 0–14 (15 illegal, §10 item 18); n 0–31, 0 = no-op |
 
 ### 8.2 Assembler syntax conventions (assumed)
 
@@ -1404,6 +1437,12 @@ as specified above.
 - Fiber placement prefix: `@+<k>` for a delta, `@<lane>.<fiber>`
   for an absolute placement (SETF and long forms). A block
   prologue is written `setf <lane>.<fiber>`.
+- PAD: `pad h<hand>, <n>` (n = 0–31). Hand 15 is rejected
+  by the assembler (illegal encoding, §10 item 18). For
+  hands 0–12 the lane is the fiber-select cursor's lane at
+  that point in the stream (§7.6) — the syntax names no
+  lane, so the compiler must have established the cursor
+  lane (SETF / absolute form) before the pad.
 - Descriptors: `ldop.<size>.<mode>`, `stop.<size>`, with
   `.x` for the extended forms and bracketed fields for
   dep/class/reuse, e.g. `ldop.x.w.guaranteed [dep=3]`,
@@ -1508,13 +1547,19 @@ Global:
 - Fiber-select cursor (8 bits) + its trap save slot (the
   auxiliary register pair).
 - Per-class frontier table: 16 × (7-bit STA position + valid) =
-  128 bits.
+  128 bits. Updated at store *descriptor* allocation only;
+  PAD 14 null pairs carry no class and update no frontier
+  (§7.6).
 - LSQ entries (one per live descriptor): {kind load/store,
   size, mode/kind or class, anchor (loads: STA frontier at
   allocation), class-frontier snapshot (chained loads), dep,
   reuse source, address-phase {arrived, value}, data-phase
   {arrived, value} (stores), link (stores), result slot index
-  (loads, kind ≠ 3), fault record, descriptor PC}. STA/STD
+  (loads, kind ≠ 3), fault record, descriptor PC}. PAD-minted
+  null entries are the degenerate case: a null store pair has
+  no class, no link, and no phases to await; a null load
+  entry has no anchor, no class-frontier snapshot, no stream,
+  and a born-ready null result (§7.6). STA/STD
   positions are modulo 64 with an epoch bit; load entries are
   bounded by the 96-deep result window.
 - Load-result window: 96 slots × {value, speculative-ready,
@@ -1552,6 +1597,17 @@ the LQ/STA/STD allocation pointers above.
   class frontier; allocate a result slot unless kind = 3;
   record the descriptor's ROB tag. Descriptors do not issue to
   a lane and do not move the cursor.
+- **PAD dispatch.** PAD takes effect in program order at
+  dispatch and does not move the cursor. Hands 0–12: advance
+  the cursor lane's hand counter by n (hand 0: rotating
+  region only). Hand 13: allocate n null load entries with
+  born-ready null result slots; no anchor/frontier snapshot,
+  no stream trigger. Hand 14: allocate n null STA/STD pairs,
+  born ready, no class, no link, no frontier-table update.
+  Hand 15 traps as an illegal encoding (§10, item 18) and
+  changes no state. Wrong-path PADs are undone by the flush
+  checkpoint restore of the counters/allocation pointers
+  (Flush hook, below) like any other allocation.
 - **Phase binding.** A destination write to hand 13/14/15 is
   tagged at its instruction's dispatch with the oldest
   unfilled entry awaiting that phase (per kind, in allocation
@@ -1577,7 +1633,9 @@ the LQ/STA/STD allocation pointers above.
   (dual walk k∪0 for class k ≠ 0: walk class k's chain, then
   class 0's, merging per-byte coverage). At each entry:
   if it is a null entry (PAD-minted; predicated allocation
-  is deferred, O12 §11), follow its link without a check; if its address has not arrived, stall
+  is deferred, O12 §11), it carries no class and no link
+  (§7.6) — pass through it without a check, stepping to
+  the next older STA position (step by 1); if its address has not arrived, stall
   the walk; else compare addresses and take covered bytes.
   Follow the entry's link (STA positions) until all bytes are
   covered, the chain head is reached (remaining bytes from
@@ -1679,6 +1737,9 @@ An implementation must trap (illegal instruction) on:
     pfsp or pflimit with a non-16-byte-aligned value (§7.10).
     (PUSH/LDESC descriptor-stack overflow is a separate
     precise trap to the runtime, not an illegal encoding.)
+18. PAD with hand = 15 (STD alone): advancing STD without
+    STA would desynchronise STA/STD ordinal pairing (§7.6,
+    O13 ruled). STD advances only via PAD 14.
 
 Contract breaches that are **not** traps (undefined result, a
 checked simulator should flag them): reading a hand slot
@@ -1935,19 +1996,32 @@ an item is ruled.
   predicated descriptor testing the chain value (uniform
   with the DAG model, but descriptors stop being
   fiber-less and it still needs a new form).
-- **O13 — PAD on the global hands, class frontiers, and
-  chain links is undefined.** §7.6 gives per-hand PAD
-  semantics, but: PAD is fiber-less and carries no lane
-  field, while hands 0–12 are per-lane — which lane's RP a
-  PAD advances is unstated. PAD on hand 13 mints null load
-  entries whose result-slot allocation, value, and
-  readiness are unstated. PAD on hand 14 mints null store
-  pairs with no class and no link, yet the §9.3 walk
-  follows PAD entries' links and every store allocation
-  updates the per-class frontier table (§9.2) — whether
-  PAD14 advances a class frontier, and which one, is
-  unstated. PAD on hand 15 (STD alone) and its pairing
-  against STA positions is unstated.
+- **O13 — PAD semantics: RULED 2026-12-21, option (a),
+  pinned as sketched; no encoding change.** §7.6 now pins:
+  PAD is fiber-less, takes effect in dispatch order, does
+  not move the cursor, and for the per-lane hands 0–12
+  advances the hand of the **fiber-select cursor's lane**
+  (the join prologue's SETF already establishes that lane;
+  hands 13/14 are global and lane-independent; hand 0
+  advances over rotating slots only). PAD 13 mints null
+  load entries — born ready, null value in an allocated
+  result slot, mode-none-equivalent, no stream trigger, no
+  anchor or class-frontier snapshot taken. PAD 14 (STPAD)
+  mints null STA/STD pairs — born ready, **no alias class,
+  no chain link, no per-class frontier update** (the
+  frontier table tracks store descriptors only, §7.5/§9.2);
+  chain walks pass through null entries stepping by 1
+  (§9.3, correcting the earlier "follow its link" wording),
+  and a guaranteed-mode load naming a null pair reads all
+  bytes from memory. **PAD 15 is illegal** (§10, item 18):
+  advancing STD alone would desynchronise STA/STD ordinal
+  pairing; STD advances only with STA via PAD 14. Options
+  considered and not taken: (b) a PAD32 form with an
+  explicit lane field (per-lane equalisation pays 32 bits
+  to drop a cursor coupling the join discipline already
+  imposes), and (c) a fiber-placed PAD carrying a delta
+  (lane from the fiber, at the cost of n range and of
+  PAD's fiber-less dispatch-order character).
 - **O14 — Dual k∪0 walk: snapshot and arbitration
   missing.** A chained load's LSQ entry (§9.2) holds a
   singular class-frontier snapshot, but a class-k load

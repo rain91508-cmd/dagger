@@ -125,3 +125,25 @@ and extends its semantics to the memory hands:
   load entries (a conditional load's null entry carries the null
   value, per the conditional-load rule in lsq-hands.md). PAD on
   hand 15 advances STD alone.
+
+## Reconciliation (2026-12-21): O13 ruled — PAD semantics pinned
+
+isa-encoding.md §7.6 (O13, ruled 2026-12-21, option (a)) pins
+the semantics this note left open, superseding the last
+sentence above:
+
+- **Lane.** PAD is fiber-less and carries no lane field; for
+  the per-lane hands 0–12 it advances the hand of the
+  fiber-select cursor's lane (established by the join
+  prologue's SETF), takes effect in dispatch order, and does
+  not move the cursor. Hands 13/14 are global. Hand 0
+  advances over rotating slots only.
+- **PAD 14 (STPAD)** null pairs carry no alias class and no
+  chain link and update no per-class frontier; chain walks
+  pass through them stepping by 1.
+- **PAD 13** null load entries are born ready with the null
+  value, trigger no stream, and take no anchor or
+  class-frontier snapshot.
+- **PAD 15 is illegal** — STD advances only together with
+  STA (PAD 14), or ordinal pairing desynchronises. The
+  "advances STD alone" reading above is withdrawn.
