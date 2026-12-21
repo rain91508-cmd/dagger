@@ -95,6 +95,13 @@ the input data itself.
 
 ## Encoding consequences for ISA design
 
+Encoding home (O11 ruled (split), 2026-12-21,
+isa-encoding.md §11): prior/target-set fields are reserved
+only in the 48-bit-and-above control forms (BR.CMP prior 3,
+CALL.X set id 4, both MBZ in v1). BR32 carries no prior —
+its former prior bits are offset bits — so if this partition
+is un-parked, a branch that needs a prior uses a longer form.
+
 - Branch encoding budget for: static bias (direction + confidence
   class) — small, per-branch.
 - Loop-exit annotation: trip-count field or class — only on branches

@@ -205,14 +205,17 @@ in the totals in parentheses).
 |---|---|
 | RR | op 5 · delta 2 · dst 6 · src1 10 · src2-short 7 |
 | RI | op 5 · delta 2 · dst 6 · src1 10 · imm 7 |
-| BR | op 5 · pred src 10 · offset 13 · bias prior 2 |
+| BR | op 5 · pred src 10 · offset 15 |
 | CALL | op 4 · offset 26 |
 | LDOP.X / STOP.X | extended memory descriptors (see Memory) |
 
 Control forms (BR, CALL) carry no fiber field: a branch or call
 terminates the cursor's fiber, and the compiler emits it where the
-cursor already sits. The bias-prior field is reserved for the
-(parked) branch-prediction partition (branch-prediction.md).
+cursor already sits. BR carries no bias-prior field — its
+offset is 15 bits (O11 ruled (split), isa-encoding.md §11);
+prior/target-set fields for the (parked) branch-prediction
+partition (branch-prediction.md) are reserved only in the
+48-bit-and-above control forms, MBZ in v1.
 
 Chain-implicit three-source operations live in the RR/RI frames:
 FMA accumulates the chain value (the fiber register is its third
@@ -226,7 +229,7 @@ operand), and select takes its predicate from the chain value.
 | RI | op 6 · abs fiber 8 · dst 6 · src1 10 · imm 16 |
 | LI | op 6 · abs fiber 8 · dst 6 · imm 26 |
 | FP | the RR frame, rounding mode 3 taken from funct |
-| BR.CMP | op 6 · delta 3 · src1 10 · src2 10 · offset 14 · prior 3 |
+| BR.CMP | op 6 · delta 3 · src1 10 · src2 10 · offset 14 · prior 3 (MBZ in v1) |
 | RR3 | op 5 · delta 3 · dst 6 · src1 10 · src2 10 · src3 10 · rsv 2 |
 
 RR3 is the only three-source frame. It carries a delta, not an
@@ -239,7 +242,7 @@ absolute fiber — that is what pays for the third source.
 | LI | op 6 · abs fiber 8 · dst 6 · imm 42 |
 | PFCONF | op 6 · abs fiber 8 · stream 3 · base src 10 · stride 16 · form 2 · count 12 · rsv 5 |
 | LDESC | op 6 · abs fiber 8 · cnt 3 · base src 10 · rsv 35, + n 64-bit literal templates |
-| CALL.X / indirect | op 6 · abs fiber 8 · target src 10 · target-set id 4 · offset 32 · rsv 2 |
+| CALL.X / indirect | op 6 · abs fiber 8 · target src 10 · target-set id 4 (MBZ in v1) · offset 32 · rsv 2 |
 
 Length buys operands: 0–1 constrained sources at 16 bits, one full
 plus one short at 32, two full at 48/64, three only at 48 via RR3.

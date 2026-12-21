@@ -310,14 +310,18 @@ Sum: 7 + 10 + 2 + 6 + 5 + 2 = 32 ✓.
 
 | Bits | Field | Notes |
 |---|---|---|
-| [31:30] | prior 2 | MBZ in v1 (parked predictor partition) |
-| [29:17] | offset 13 | signed, parcels: −4096..+4095 |
+| [31:17] | offset 15 | signed, parcels: −16384..+16383 (±32 KiB) |
 | [16:7] | pred src 10 | full operand |
 | [6:2] | op5 | 0x18 = BRZ, 0x19 = BRNZ |
 | [1:0] | 01 | |
 
-Sum: 2 + 13 + 10 + 5 + 2 = 32 ✓. Fiber-less control form: it
-terminates the cursor's fiber (isa-outline.md).
+Sum: 15 + 10 + 5 + 2 = 32 ✓. Fiber-less control form: it
+terminates the cursor's fiber (isa-outline.md). BR32 carries
+no bias-prior field: the 2 bits an earlier draft reserved for
+a prior are assigned to the offset (**O11 ruled (split),
+2026-12-21**, §11). Prior/target-set fields survive only in
+the 48-bit-and-above control forms (§4.5, §5.3), where they
+stay MBZ in v1.
 
 ### 3.4 CALL32 — direct call
 
@@ -452,7 +456,7 @@ dst = (src1 ≠ 0) ? src2 : src3, bitwise, type-agnostic.
 
 | Bits | Field | Notes |
 |---|---|---|
-| [47:45] | prior 3 | MBZ in v1 (parked predictor partition) |
+| [47:45] | prior 3 | MBZ in v1, nonzero illegal (parked predictor partition; O11 ruled (split), §11) |
 | [44:31] | offset 14 | signed, parcels: −8192..+8191 |
 | [30:21] | src2 10 | |
 | [20:11] | src1 10 | |
@@ -548,7 +552,7 @@ not taken (O9, ruled §11).
 | [63] | rsv 1 | MBZ |
 | [62] | link 1 | 1 = call (LR := PC + 8), 0 = far jump |
 | [61:30] | offset 32 | signed **byte** offset, added to the target operand |
-| [29:26] | set id 4 | compiler-declared indirect target set; 0 = unchecked |
+| [29:26] | set id 4 | MBZ in v1, nonzero illegal (parked indirect-target machinery; O11 ruled (split), §11) |
 | [25:16] | target src 10 | full operand |
 | [15:8] | abs fiber 8 | |
 | [7:2] | op6 = 0x02 | |
@@ -829,7 +833,12 @@ value (0 or 1) through an ordinary destination field; there is
 no flags state. BR.S tests the chain value; BR32 tests its
 predicate operand (BRZ = 0, BRNZ ≠ 0); BR.CMP compares two full
 operands with the condition in its opcode (§6.3). Branch
-targets are PC + offset × 2 (parcels).
+targets are PC + offset × 2 (parcels). BR32's offset is
+15 bits (−16384..+16383 parcels) and it carries no bias
+prior; BR.CMP's 3-bit prior field stays MBZ in v1 (nonzero
+illegal), reserved for the parked predictor partition
+(O11 ruled (split), §11). BR.S (§2.5) has no prior field
+either.
 
 ### 7.4 Floating-point
 
@@ -1067,11 +1076,11 @@ descriptors are stacked, saved, and bulk-loaded is §7.10.
 - JMP48: target = src + offset (byte offset); link = 1 writes
   LR := PC + 6.
 - CALL.X: target = src + offset (byte offset); link = 1 writes
-  LR := PC + 8; link = 0 is a far jump. The set-id field names
-  the compiler-declared indirect target set for the target
-  operand (the parked indirect-target machinery,
-  branch-prediction.md); set id 0 = unchecked. A simulator may
-  optionally validate membership (§9).
+  LR := PC + 8; link = 0 is a far jump. The set-id field is
+  reserved for the compiler-declared indirect target set of
+  the parked indirect-target machinery
+  (branch-prediction.md); in v1 it is MBZ and nonzero is
+  illegal (O11 ruled (split), §11).
 - No call or jump reads a fiber field except CALL.X (absolute
   form, fiber-bearing) — CALL32 and JMP48 are fiber-less and
   terminate the cursor's fiber.
@@ -1343,7 +1352,7 @@ as specified above.
 | `Imm16` | 16 | §1.5 | |
 | `Imm42` | 42 | §1.5 | sign-extended |
 | `BrOff8` | 8 | parcels | −128..+127 |
-| `BrOff13` | 13 | parcels | −4096..+4095 |
+| `BrOff15` | 15 | parcels | −16384..+16383 (BR32; no prior field, O11) |
 | `BrOff14` | 14 | parcels | −8192..+8191 |
 | `CallOff26` | 26 | parcels | ±64 MiB |
 | `JmpOff24` | 24 | bytes | added to target operand |
@@ -1373,6 +1382,10 @@ as specified above.
 - Destination: omitted = FIBER. `&h<n>` appended for DUAL
   (fiber + hand n), `>h<n>` for HAND-only. Memory phase writes
   are ordinary destinations naming h13/h14/h15.
+- Branches: `brz <pred>, <label>` / `brnz <pred>, <label>`
+  (BR32, `BrOff15`); BR32 has no prior operand. The BR.CMP
+  prior field and the CALL.X set-id field are not written in
+  v1 syntax — the assembler emits them as zero (MBZ, O11).
 - Fiber placement prefix: `@+<k>` for a delta, `@<lane>.<fiber>`
   for an absolute placement (SETF and long forms). A block
   prologue is written `setf <lane>.<fiber>`.
@@ -1608,8 +1621,10 @@ the LQ/STA/STD allocation pointers above.
 
 An implementation must trap (illegal instruction) on:
 
-1. Any MBZ bit set, in any format (including BR prior fields
-   and descriptor fields marked MBZ).
+1. Any MBZ bit set, in any format (including the BR.CMP
+   prior field, the CALL.X set-id field, and descriptor
+   fields marked MBZ). BR32 has no prior field (O11 ruled
+   (split), §11) — its top bits are offset bits.
 2. A source operand with locality = 1 and the hand|lane
    field's top bit set.
 3. A source operand with locality = 1 and distance ≥ 28
@@ -1859,17 +1874,29 @@ an item is ruled.
   usage data says it pays; the stream mechanism is still
   unvalidated, and demand streams are the v1 mechanism of
   prefetch-streams.md.
-- **O11 — Prior fields are MBZ.** The BR prior fields (2
-  bits at 32, 3 at BR.CMP) are reserved for the parked
-  branch-prediction partition and must be zero in v1. The
-  other parked-machinery field, CALL.X's set id (§5.3), is
-  treated inconsistently: nonzero values are legal in v1
-  (0 = unchecked) and a simulator may optionally validate
-  membership (§7.8). **[corrected: this item previously
-  covered only the BR fields.]** *Recommendation: no
-  action until the partition is un-parked
-  (branch-prediction.md); when it is, rule both fields
-  together.*
+- **O11 — Prior fields — RULED (split), 2026-12-21: at
+  32-bit length the prior bits go to offset; at 48 bits and
+  above the prior/target-set fields stay reserved (MBZ).**
+  BR32 (§3.3) no longer has a bias-prior field: its offset
+  widens 13 → 15 bits (−16384..+16383 parcels, ±32 KiB;
+  `BrOff15`, §8.1). The 32-bit tier is density-critical, so
+  reach wins there and BR32 branches carry no prior. The
+  48-bit-and-above forms keep the parked
+  branch-prediction partition's encoding home where density
+  pressure is lower: BR.CMP's 3-bit prior (§4.5) and
+  CALL.X's 4-bit set id (§5.3) stay MBZ in v1 with nonzero
+  illegal (§10, item 1) — the set id's earlier
+  nonzero-legal treatment (0 = unchecked, optional
+  simulator validation) is withdrawn, so both
+  parked-machinery fields are now treated consistently.
+  Checked for other carriers: JMP48 (§4.6) has no
+  prior/target-set field (only rsv 5, MBZ as before) and
+  BR.S (§2.5) has no prior field. If branch prediction is
+  un-parked, it lives in the 48-bit-and-above forms; a
+  32-bit branch that needs a prior must use a longer form.
+  Options (a) keep all priors MBZ, (b) reassign all prior
+  bits to offset, and (c) legal-but-ignored hints are
+  superseded by the split.
 - **O12 — Predicated allocation is unencoded.** The
   outline and lsq-hands.md require predicated allocation
   for conditional loads/stores (conditional stores allocate
