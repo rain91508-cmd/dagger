@@ -32,18 +32,18 @@ allocated sequentially by construction.
 
 ## Design notes
 
-Architecture ideas under development live in 
+Architecture ideas under development live in `docs/design/`
 (recorded as ideas, not yet ruled as the design):
 
--  — compiler-formed dependence chains (fibers)
+- `fiber-issue.md` — compiler-formed dependence chains (fibers)
   with head-only wakeup, replacing the CAM issue queue.
--  — per-lane compute + register files with
+- `clustered-lanes.md` — per-lane compute + register files with
   ISA-visible lane assignment via the fiber id.
--  — positional LQ/STA/STD hands with
+- `lsq-hands.md` — positional LQ/STA/STD hands with
   compiler-assigned, contract-based load/store dependencies.
--  — the PAD/STPAD frontier-bump primitive
+- `pad-equalisation.md` — the PAD/STPAD frontier-bump primitive
   that keeps positional counts path-invariant at joins.
--  — compiler-configured prefetch pattern
+- `prefetch-streams.md` — compiler-configured prefetch pattern
   registers with hardware-controlled degree and timing.
 
 ## Lineage and prior art
