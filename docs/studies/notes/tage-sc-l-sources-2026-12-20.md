@@ -1,0 +1,17 @@
+# Source notes (read 2026-12-20 EST / 2026-12-21 UTC, index + browser_open)
+
+- Seznec 2016 CBP-5 "TAGE-SC-L Branch Predictors Again" HAL hal-01354253, PDF https://safari.ethz.ch/digitaltechnik/spring2019/lib/exe/fetch.php?media=cbp2016-tage-sc-lagain2016seznec.pdf — VERIFIED via browser_open full text. All §6 storage numbers, SC composition, loop 8/32 entries, MPKI 4.991 (8KB) / 3.986 (64KB) on CBP-5 train traces.
+- Seznec 2007 L-TAGE (CBP-2) http://www.irisa.fr/caps/people/seznec/L-TAGE.pdf — VERIFIED open. 13-comp TAGE (12 tagged + base), hist 4..640, tag widths 7-15, ctr 3b, u 2b, TAGE 241.5 Kbit, loop 256 entries x52b =13 Kbit, total 261,952 bits, 3.314 misp/KI.
+- Seznec 2011 ITTAGE 64KB https://doczz.net/doc/7611059/a-64-kbytes-ittage-indirect-branch-predictor — VERIFIED open. 16 tables, hist {0,0,10,16,27,44,60,96,109,219,449,487,714,1313,2146,3881}, entry target+tag+2b ctr+1b U, region-compressed target 18b offset+7b ptr, 506 Kbit tables +240B region +384B IUM =65,392B.
+- Seznec 2025 TAGE-SC for CBP2025 https://ericrotenberg.wordpress.ncsu.edu/files/2025/06/cbp2025-final37-Seznec.pdf — VERIFIED open. 3.363 MPKI, 143.935 CycWpPKI at 192KB; 64KB 2016 =3.750 on CBP2025 traces; brute-force scaled 192KB =3.438; base 32K entries 64Kbit 3b ctrs; 28 banks x2K x19b; hist 3..1000, 5b path/branch; SC 6b counters, BrIMLI/TaIMLI; local history benefit ~3%, loop ignored as marginal; cookbook realistic =7 physical tables, SC reduces TAGE misp by up to 5%.
+- RUNLTS CBP2025 winner https://ericrotenberg.wordpress.ncsu.edu/files/2025/06/cbp2025-final44-Koizumi.pdf — index summary: 3.197 BrMisPKI, 140.3 CycWpPKI, register-value digests largest gain.
+- Bullseye CBP2025 arXiv:2506.06773 — >50% of TAGE-SC-L remaining mispredictions from <10 static H2P branches in 30M-inst SPEC-INT2017 trace; 159KB TAGE-SC-L +28KB Bullseye =3.4045 MPKI vs 3.4277 for 192KB TAGE-SC-L alone.
+- Jimenez & Lin perceptron HPCA 2001 / TOCS 2002 — 4KB global perceptron 1.94% mispred SPEC2000 int (revised report) / 53% improvement over gshare in abstract variant; linearly separable branches; storage linear in history.
+- Ball & Larus PLDI 1993 — program-based heuristics 20% avg miss incl loops, 26% non-loop; profile-based ~10% miss cited.
+- Fisher & Freudenberger ASPLOS 1992 via secondary summaries — profile static ~90% accuracy; cross-input retains 75-95% of perfect-profile accuracy.
+- ISL-TAGE 2011 loop entry: 64 entries, 47b/entry =3008 bits, provides prediction after 7 successive same iteration counts.
+- AMD Zen4 BTB/RAS: AMD opt guide via x86-64.net summary — L1 BTB 1536, L2 BTB 7680, RAS Zen4 32/thread, Zen5 52/thread, Zen1/2 32 (31 usable), Intel Skylake RSB 16. Chips&Cheese measured L2 BTB 8192, ITA ~3072 targets — CONFLICT with guide 7680, report both.
+- XiangShan Kunminghu HotChips 2024 — 256-entry uBTB, 2K BTB, 16K TAGE-SC, 2K ITTAGE, 48-entry RAS. Published open-source commercial-class design.
+- x86 hints: Pentium4 2E=not taken, 3E=taken, Intel discouraged, ignored on modern cores (kernel patch discussion 2026; note taken-hint revived meaning Redwood/Lion Cove per lore thread — treat as unverified secondary).
+- RISC-V: spec guidance backward taken / forward not taken on first encounter; no branch-hint encoding in base ISA (Wikipedia summary of spec §2.5 — index only).
+- Intel static prediction: Pentium Pro/II opt manual — unconditional taken, backward taken, forward not taken for BTB-miss branches.

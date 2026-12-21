@@ -45,6 +45,10 @@ Architecture ideas under development live in `docs/design/`
   that keeps positional counts path-invariant at joins.
 - `prefetch-streams.md` — compiler-configured prefetch pattern
   registers with hardware-controlled degree and timing.
+- `speculative-structure-sweep.md` — closure record of the
+  speculative / CAM / multiport structure inventory: what each
+  structure became under the ideas above, and the corrections
+  made on the way.
 
 ## Lineage and prior art
 

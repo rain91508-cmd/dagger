@@ -1,0 +1,22 @@
+# Sources read 2026-12-20 (index, unless noted)
+- AMD Zen5 HotChips 2024 PDF https://hc2024.hotchips.org/assets/program/conference/day2/24_HC2024.AMD.Cohen.Subramony.final.pdf — ROB448, IntPRF240/flag192, Vec384, sched ALU88 AGU56 (table: AGU 3x24?/56, FP 3x38, pre-sched96), DTLB96 FA / L2 4096, ITLB64/2048, L1D48K12w, unified scheduler age matrix, 8-wide rename/dispatch/retire, LS 4 pipes 4ld/2st, SQ growth (no number in slides), load queue growth no number.
+- AMD Zen5 via Chips&Cheese secondary: LQ ~202 measured, SQ104 vendor, unified 88-entry ALU sched selects 6/cyc, AGU sched 58/56.
+- AMD Zen4 opt guide via secondary summaries: ROB320, IntPRF224, FP192, int sched 4x24=96, FP 2x32=64, LQ88 documented/136 measured, SQ64, L1DTLB72 FA, L2TLB3072 24-way.
+- Intel Golden Cove: WikiChip Fuse (Intel Arch Day) https://fuse.wikichip.org/news/6111/ ROB512, 6-wide alloc, 12 ports, PRF/scheduler sizes NOT disclosed by Intel at Arch Day. Secondary tables: Int280/FP332, LQ192/SQ114, schedulers ~192 total — flag secondary.
+- Intel Lion Cove: Intel Tech Tour slides via x86-64.net / C&C secondary: ROB576, 8-wide alloc/rename, 12 retire, 18 ports, split int/vec schedulers, L1DTLB128, BOB 180 (C&C measured table), IntPRF ~290, FP ~406, LQ~189, SQ120 — secondary/measured.
+- Arm Neoverse V2 HotChips 2023 PDF https://hc2023.hotchips.org/assets/program/conference/day1/CPU1/HC2023.Arm.MagnusBruce.v04.FINAL.pdf — 320+ OoO window, 8-wide dispatch/retire, PRF read-after-issue (no data in IQ), multiple independent IQs some dual pickers, SX/MX IQ 20->22, VX IQ 20->28, rename checkpoints 5->6, DTLB 40->48 FA, result buses 4x8B int + 3x16B FP/SVE, L1D/L1I 64K 4-way, L2 1-2MB.
+- Arm N2 TRM / X3 comparison secondary: N2 ROB160, X3 ROB320, X4 ROB384, X925 ROB ~768 (2x X4, Arm says 2x instruction window — exact 768 secondary/ISARef), X925 10-wide, LQ192/SQ96 secondary, L1DTLB96 FA, L2TLB2048 8-way (C&C).
+- XiangShan docs https://docs.xiangshan.cc/projects/user-guide/en/kunminghu-v3/typical-configuration/ and HotChips2024 PDF: Kunminghu V2 ROB160 (compression up to 6 uop/entry), RAB/RenameBuffer256, IntPRF224, FP192, Vec128, LQ72, SQ56 (HotChips: 72 inflight load/64 store — discrepancy), IQ Int 24x4, FP 18x3, Mem16, 6-wide decode/rename/dispatch, 8 retire/cyc, DTLB48 FA, L2TLB2048, ITLB48, recovery checkpoint+rollback.
+- XiangShan LSU docs: LQ RAR72 RAW32 Replay72, SQ56, SBuffer16x64B, load TLB48 FA store TLB48 FA, SQ forwarding CAM on paddr/vaddr, SSID store-set.
+- XiangShan IQ docs: 2 enq / 2 deq ports per IQ, speculative+writeback wakeup, AgeDetector oldest-first select, srcState ready bits.
+- XiangShan BypassNetwork docs: 27 FUs, 71 source operands, bypass sources table.
+- XiangShan YQH tutorial slide: Int RF 14R8W (Yanqihu V1).
+- Palacharla ISCA97: wakeup/select+bypass critical, delay ~quadratic in window/width.
+- Vandierendonck et al: wakeup+select energy 18% Alpha21264, 19% PPro, up to 40% P4 (literature-reported, old nodes).
+- ISLPED05 Instruction Packing: IQ power reported 20-25% total chip power in cited works.
+- Chrysos&Emer store sets via LSQ chapter summary; XiangShan SSID confirms in production open design.
+- TRIPS/EDGE GOMACTech05: EDGE encodes dependences in ISA, direct producer->consumer, bypass RF, TRIPS 4 RF banks 1R1W each vs Alpha21264 2 banks 4R4W replicated; blocks up to 128 inst, 8 blocks in flight.
+- WaveScalar MICRO03: decentralized token store / matching table without CAM, wave-ordered memory, no central IQ/RF.
+- R10000 branch masks: 4 mask bits, 4 rename snapshots; Alpha21264 snapshot per ROB entry (80) — via CS152 notes secondary textbook.
+- Intel prefetch: Opt Manual via summaries — L2 streamer, adjacent-line, DCU next-line, DCU IP-stride (low 8 bits IP index); IP-stride 24 entries reverse-engineered (AfterImage, arXiv) — flag RE.
+- Skylake-SP snoop filter: 12-way SF + 11-way LLC combined tag hypothesis from SSP19 paper via Intel forum — flag unverified/reverse-eng.
