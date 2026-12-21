@@ -34,7 +34,7 @@ Distance 0 names the most recent write, counting back from the RP.
   rotating window only. Remote reads of specials are illegal.
 
 A "short" source form exists in one 32-bit frame (see Layout
-frames): hand 4 + distance 3, local only.
+frames): hand 4 + distance 4, local only.
 
 ## Hands
 
@@ -172,7 +172,7 @@ in the totals in parentheses).
 
 | Form | Fields |
 |---|---|
-| RR | op 5 · delta 2 · dst 6 · src1 10 · src2-short 7 |
+| RR | op 5 · delta 1 · dst 6 · src1 10 · src2-short 8 |
 | RI | op 5 · delta 2 · dst 6 · src1 10 · imm 7 |
 | BR | op 5 · pred src 10 · offset 13 · bias prior 2 |
 | CALL | op 4 · offset 26 |
@@ -193,6 +193,7 @@ operand), and select takes its predicate from the chain value.
 |---|---|
 | RR | op 6 · abs fiber 8 · dst 6 · src1 10 · src2 10 · funct 6 |
 | RI | op 6 · abs fiber 8 · dst 6 · src1 10 · imm 16 |
+| LI | op 6 · abs fiber 8 · dst 6 · imm 26 |
 | FP | the RR frame, rounding mode 3 taken from funct |
 | BR.CMP | op 6 · delta 3 · src1 10 · src2 10 · offset 14 · prior 3 |
 | RR3 | op 5 · delta 3 · dst 6 · src1 10 · src2 10 · src3 10 · rsv 2 |
