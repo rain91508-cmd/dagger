@@ -18,7 +18,7 @@ comparator counts) and
 | PRF multiport + bypass crossbar | **Attacked** — clustered lanes (`clustered-lanes.md`); fork-deposit write bandwidth still uncounted (open) |
 | LSQ RAW CAM + store-set predictor | **Replaced** — LSQ hands, compiler contract (`lsq-hands.md`) |
 | Learning prefetcher tables | **Replaced** — compiler-configured streams (`prefetch-streams.md`) |
-| Branch predictor (TAGE-SC-L) | **Partitioned** — compiler states bias priors, loop trip counts, indirect target sets; the TAGE/SC mapping and value-based H2P features stay in hardware. Parked by decision 2026-12-20; no design note |
+| Branch predictor (TAGE-SC-L) | **Partitioned** — compiler states bias priors, loop trip counts, indirect target sets; the TAGE/SC mapping and value-based H2P features stay in hardware. Parked by decision 2026-12-20; partition written up in `branch-prediction.md` 2026-12-21 |
 | Branch masks | **Not a target** (see corrections) |
 | Age-matrix select | **Not a target** (see corrections) |
 | Replay / speculative wakeup | **Split verdict** (below) |
@@ -101,4 +101,3 @@ The conventional machinery services two speculations:
 - Area/power pricing of the eliminated structures: no citable
   current-core vendor breakdown exists; XiangShan synthesis is the
   only fully open path to real numbers.
-- Branch prediction note, if the parked partition is ever taken up.

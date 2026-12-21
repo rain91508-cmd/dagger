@@ -82,6 +82,45 @@ anything.
   pointers (small, RP-like), and wrong-path work is never chained
   behind a guess.
 
+## Speculative head issue (latency speculation)
+
+The rules above make a load a fiber tail, and its consumer a head
+that waits for the load's scoreboard bit. Taken literally, that
+head issues only *after* the data returns, and then still pays
+select + operand-read latency before executing — roughly two
+cycles on every load-to-use chain, on the critical path of exactly
+the pointer-chasing code that can least afford it. Latency
+speculation buys those cycles back, in a bounded form:
+
+- **Speculative issue.** A head whose *sole* unready operand is an
+  in-flight load may issue at load-issue + assumed L1 latency,
+  timed to catch the data on the bypass as it lands. The compiler
+  may mark assume-hit eligibility per head (and leave chains it
+  knows are miss-prone — a streaming load's consumers — unmarked).
+- **Confirmed-only release.** Scoreboard ready bits are set only
+  by *confirmed* results. A speculatively issued head and its
+  fiber may execute and write register slots freely, but none of
+  those writes release a head in another fiber. Cross-fiber
+  speculation depth is zero.
+- **The fiber is the replay unit.** On a miss, restart the fiber
+  from the speculatively issued head. The replay set is identified
+  by fiber id + head position — no CAM search for dependents, no
+  per-entry cancel bits (contrast a conventional scheduler, where
+  cancellation must find an arbitrary timing-determined subset of
+  the issue queue).
+- **Provisional effects are held.** A branch inside an unconfirmed
+  fiber does not redirect fetch or trigger a flush; stores never
+  leave the SQ before retire in any case. A fiber's outputs become
+  real only when the load confirms.
+
+Cost when wrong: the fiber's garbage pass (issue slots + energy)
+and re-issue on data arrival — misses only, bounded to one fiber.
+This is *latency* speculation only; *order* speculation (loads
+past unresolved stores) is not reintroduced — `lsq-hands.md`
+dissolves that by contract. The LQ-internal replay queue for
+resource hazards (bank conflicts, line splits, forwarding
+failures) is ordinary retry of the load itself and is unaffected.
+
 ## What it eliminates — and what it does not
 
 Eliminates: per-entry wakeup CAM and tag broadcast for all non-head
