@@ -1,0 +1,362 @@
+# ISA Outline — DAGGER Instruction Set Architecture
+
+Status: current design state, December 2026. This note fixes the
+encoding-level decisions the design notes below it depend on
+(fiber-issue.md, clustered-lanes.md, lsq-hands.md,
+pad-equalisation.md, prefetch-streams.md). Where a design note and
+this outline disagree, the outline is the later record.
+
+## Basics
+
+Variable length in 16-bit parcels: instruction lengths are 16, 32,
+48, or 64 bits. Length is decoded from parcel-0 bits [1:0]
+(00 = 16, 01 = 32, 10 = 48, 11 = 64). User-mode only. Scalar
+integer and floating-point, in 64-bit slots.
+
+There is no register renaming. Operands name their producers by
+(hand, distance) in a rotating register space; parallelism is
+carried by fibers (fiber-issue.md), not discovered from a renamed
+stream.
+
+## Source operand — 10 bits
+
+Every full source operand is 10 bits:
+
+    [locality 1][hand|lane 4][distance 5]
+
+A hand's register pointer (RP) points at the most recent write to
+that hand. A destination write advances the RP, then stores.
+Distance 0 names the most recent write, counting back from the RP.
+
+- locality = 0: a hand of the executing lane (hand field, 0–15).
+- locality = 1: the low 3 bits of the 4-bit field are a lane id
+  (the top bit is 0); the operand reads that lane's hand 0, in its
+  rotating window only. Remote reads of specials are illegal.
+
+A "short" source form exists in one 32-bit frame (see Layout
+frames): hand 4 + distance 4, local only.
+
+## Hands
+
+Per lane:
+
+- Hand 0 — the mailbox: the lane's interlane window, plus the
+  special registers (below).
+- Hands 1–12 — general rotating hands.
+
+Hands 13, 14, 15 are shared globally across all lanes. The LSQ is
+central, so there is one memory-order sequence for the thread, and
+the memory hands are its interface:
+
+- Hand 13 — LDA: load addresses.
+- Hand 14 — STA: store addresses.
+- Hand 15 — STD: store data.
+
+In destination position, hands 13–15 are write-only (an address or
+data phase write; see Memory below). In source position, hands
+13–15 form one combined load-result window: an operand naming hand
+h (13 ≤ h ≤ 15) at distance d reads the load result at combined
+distance
+
+    (h − 13) × 32 + d,    range 0–95,
+
+counting load descriptors allocated since the target load's
+descriptor. A load's address is short-lived (hand 13, reach 32)
+while its result is long-lived (the window, reach 96); the
+asymmetry is deliberate, and it is why the window spans three hand
+numbers while each address hand spans one.
+
+## Hand 0 layout and the special registers
+
+Hand 0 distances 0–27 are rotating slots. Distances 28–31 are the
+specials:
+
+| Distance | Special |
+|---|---|
+| 28 | LR (link register) |
+| 29 | SP (stack pointer) |
+| 30 | current fiber register |
+| 31 | const 0 |
+
+The special test is `hand == 0 && distance ≥ 28`; it sits on the
+rare side of the decode, and distance bookkeeping is uniform across
+all hands with no offset for hand 0.
+
+Demoted out of the operand space: the TLS pointer and the lane id
+are read via 16-bit special-read move instructions (RDTLS/RDLANE
+family). The frame pointer is not architectural — the ABI is
+omit-frame-pointer. PAD on hand 0 advances RP0 over the rotating
+slots only; the specials are absolute and unaffected.
+
+Special write policy: a special is written as the side effect of
+its owning instruction, or by one designated instruction class —
+never freely through the destination field.
+
+- LR: written only by CALL, as a side effect.
+- SP: written only by the stack-adjust opcode class.
+- TLS pointer: written only by the designated thread-setup
+  instruction.
+- Const 0: never written.
+- Fiber register: never a SPEC destination (it is the default
+  destination; see below).
+
+All specials except the reserved encoding are readable by any
+operand.
+
+## Destination
+
+An instruction writes its placement fiber's register by default —
+no encoding. Where a destination field exists (32-bit forms and
+up) it is 6 bits: mode 2 + payload 4.
+
+| Mode | Meaning |
+|---|---|
+| 00 FIBER | Fiber register only. The payload is format-defined spare (several forms fold it into their immediate/funct fields). |
+| 01 DUAL | Fiber register **and** the next slot of hand `payload`. Payload 0 publishes to the lane's mailbox (export with continuation). |
+| 10 HAND | The next slot of hand `payload` only; the fiber register is unchanged (a tap, or a terminal export). |
+| 11 SPEC | A special destination. Only SP is legal, and only from the stack-adjust class; every other SPEC encoding is illegal. |
+
+16-bit forms have no destination field: fiber register only, or a
+fixed function defined by the format.
+
+There is no flags register. A compare writes its predicate as an
+ordinary value (FIBER or DUAL mode); a branch consumes it as an
+ordinary operand.
+
+## Fiber placement — the fiber-select cursor
+
+There are 8 lanes × 32 fibers per lane. Fiber-select is an 8-bit
+auxiliary register (lane 3 + fiber 5) holding the current fiber
+cursor.
+
+Every fiber-bearing instruction carries either a relative delta or
+(in long forms) an absolute 8-bit fiber, and every fiber-bearing
+instruction re-bases the cursor to its own fiber. Deltas are
+forward only, modulo 32 within the lane; a backward placement
+re-anchors with an absolute form or SETF. The breadth-first stream
+makes +1 the common delta.
+
+Discipline: every multi-predecessor block, every call-return
+continuation, and every function entry begins by establishing the
+cursor — a 16-bit SETF, or a long absolute instruction — before
+any relative form appears. Within a block, the compiler tracks the
+cursor by linear scan. There is no per-branch fiber-select
+checkpoint: any redirect lands on a block whose prologue
+re-establishes the cursor before a relative form executes. On
+exception/interrupt the cursor is saved from, and restored to, the
+auxiliary register, which makes resume at an arbitrary PC exact —
+the one case the prologue discipline cannot cover.
+
+Descriptors (Memory, below) are fiber-less: they carry no
+placement and do not move the cursor.
+
+## Layout frames
+
+Usable bits after the 2-bit length code: 14 / 30 / 46 / 62. Every
+row sums exactly to its instruction length (length code included
+in the totals in parentheses).
+
+### 16-bit (14 usable)
+
+| Form | Fields |
+|---|---|
+| CHAIN | op 5 · delta 1 · funct 3 · imm 5 |
+| SETF | op 4 · absolute fiber 8 · rsv 2 |
+| PAD | op 4 · hand 4 · n 5 · rsv 1 |
+| BR.S | op 5 · delta 1 · offset 8 — tests the chain value |
+| TAP.S | op 5 · delta 1 · dst hand 4 · rsv 4 |
+| RDSPEC | special-read moves (RDTLS / RDLANE family) |
+| LDOP / STOP | memory descriptors (see Memory) |
+
+### 32-bit (30 usable)
+
+| Form | Fields |
+|---|---|
+| RR | op 5 · delta 1 · dst 6 · src1 10 · src2-short 8 |
+| RI | op 5 · delta 2 · dst 6 · src1 10 · imm 7 |
+| BR | op 5 · pred src 10 · offset 13 · bias prior 2 |
+| CALL | op 4 · offset 26 |
+| LDOP.X / STOP.X | extended memory descriptors (see Memory) |
+
+Control forms (BR, CALL) carry no fiber field: a branch or call
+terminates the cursor's fiber, and the compiler emits it where the
+cursor already sits. The bias-prior field is reserved for the
+(parked) branch-prediction partition (branch-prediction.md).
+
+Chain-implicit three-source operations live in the RR/RI frames:
+FMA accumulates the chain value (the fiber register is its third
+operand), and select takes its predicate from the chain value.
+
+### 48-bit (46 usable)
+
+| Form | Fields |
+|---|---|
+| RR | op 6 · abs fiber 8 · dst 6 · src1 10 · src2 10 · funct 6 |
+| RI | op 6 · abs fiber 8 · dst 6 · src1 10 · imm 16 |
+| FP | the RR frame, rounding mode 3 taken from funct |
+| BR.CMP | op 6 · delta 3 · src1 10 · src2 10 · offset 14 · prior 3 |
+| RR3 | op 5 · delta 3 · dst 6 · src1 10 · src2 10 · src3 10 · rsv 2 |
+
+RR3 is the only three-source frame. It carries a delta, not an
+absolute fiber — that is what pays for the third source.
+
+### 64-bit (62 usable)
+
+| Form | Fields |
+|---|---|
+| LI | op 6 · abs fiber 8 · dst 6 · imm 42 |
+| PFCONF | op 6 · abs fiber 8 · stream 3 · base src 10 · stride 16 · form 2 · count 12 · rsv 5 |
+| CALL.X / indirect | op 6 · abs fiber 8 · target src 10 · target-set id 4 · offset 32 · rsv 2 |
+
+Length buys operands: 0–1 constrained sources at 16 bits, one full
+plus one short at 32, two full at 48/64, three only at 48 via RR3.
+What never appears at any length: a fiber-register source
+specifier (the fiber register is read as the hand-0 special at
+distance 30), a remote destination, and a flags field.
+
+## Memory: descriptors plus hands
+
+A load/store operation is split into a descriptor and hand
+writes.
+
+The descriptor is a dispatch-time, fiber-less instruction. When
+it dispatches it allocates an LSQ entry in program order; a load
+descriptor also snapshots the current STA frontier into its entry
+as the load's anchor, and records the contract fields (below).
+The address phase (a write to hand 13 for a load, hand 14 for a
+store) and the store-data phase (a write to hand 15) arrive as
+later hand writes from ordinary instructions. Binding is at
+dispatch: the machine pairs each memory-hand write with its
+pre-allocated entry and tags the writing instruction; the value
+fills the tagged entry at completion, in any order across lanes.
+
+Exceptions are recorded in the LSQ entry and delivered at the
+descriptor's retire — precise, at the load/store instruction,
+never at the reader. Readers of a faulting load's result are
+younger instructions and are flushed as usual.
+
+Descriptor encodings:
+
+| Form | Fields |
+|---|---|
+| LDOP / STOP (16) | op 4 · size 2 · kind 2 · mode 2 · stream 3 · rsv 1 |
+| LDOP.X / STOP.X (32) | op 5 · dep 6 · mode 2 · size 2 · kind 2 · stream 3 · reuse 1 · offset 9 |
+
+(size = B/H/W/D; kind = sign-extend / zero-extend / FP / reserved.
+For stores, kind is unused and stream is 0 in v1; the store
+descriptor's class field occupies the stream/kind positions — see
+Alias-class chains.)
+
+Reuse (extended form only): with the reuse bit set, the
+descriptor binds to the preceding load/store address entry plus a
+signed 9-bit offset instead of awaiting a new address write. This
+is base reuse for field access: one hand-13 write, then a run of
+descriptors walking a struct's fields. Reuse chains restart at
+block boundaries, like the fiber-select cursor, and exceptions
+stay per-descriptor. Because a reuse descriptor allocates a load
+result with no address write, load-result distance (above) counts
+descriptors, not address writes.
+
+Hands 13–15 are global, so descriptor allocation order across all
+lanes is the thread's single memory order, and a load's contract
+may name any older store in the thread, whichever lane produced
+it.
+
+## Contract modes (per load)
+
+The mode field selects how the load's producer is resolved. These
+are contracts, not hints: a hint would keep the LSQ's CAM, and
+eliminating the CAM is the point (lsq-hands.md).
+
+| Mode | Meaning |
+|---|---|
+| none | No older in-window store can alias. The value comes from the memory hierarchy only. |
+| unknown | Wait for the STA drain to reach the anchor, then access memory. |
+| guaranteed | The named store is the per-byte sole producer among older stores. Hardware checks exactly that store and byte-merges with memory on partial overlap. The name is anchor − dep-distance in the 32-bit form; at 16 bits it is hardwired to the anchor store (the newest older store — the dominant forwarding case). |
+| chained | Resolve by walking the per-class store chain (below), collecting per-byte coverage, ending at live-in memory. |
+
+## Alias-class chains (chained mode)
+
+The compiler's alias analysis partitions the program's accesses
+into at most 16 alias classes — may-alias connected components.
+Class 0 is reserved by the ISA as global/unknown, and by ABI rule
+any store that escapes the analysed region is class 0. Classes
+1–15 are the compiler's; the hardware treats the ids as opaque.
+Class assignment is the compiler's (the alias-analysis pass that
+builds the chains and selects contract modes); components above
+15 are merged into class 0, least valuable first.
+
+Each store's descriptor carries its class (4 bits, in the store
+descriptor's otherwise-unused stream/kind field positions) and a
+link. The link is the offset in STA positions from the store's
+own position down to the newest on-chain store of its class
+strictly below it, or head if there is none. A store is on-chain
+if it is a candidate for at least one chained load of its class;
+an off-chain store's link is its entry link to the newest
+on-chain store below it. Link encodings:
+
+- 16-bit STOP: a 2-bit field — head / offset 1 / offset 2 /
+  extended (use STOP.X).
+- 32-bit STOP.X: the 6-bit dep field. STA depth is 64 positions,
+  so 6 bits spans the whole queue and a link can always reach any
+  predecessor.
+
+Hardware keeps a per-class frontier table: 16 entries × (7-bit
+position + valid bit) = 128 bits, updated at store allocation and
+checkpointed per branch. A chained load snapshots its class's
+frontier at allocation as its walk start — the load names no
+store by distance. The walk visits the class's stores in reverse
+order, compares real addresses per byte, stalls at an entry whose
+address has not arrived, and degrades to drain behaviour (unknown
+mode's wait set) past a walk budget. A class-k load (k ≠ 0) walks
+its own chain and class 0's chain (a dual walk, k∪0) — the price
+of the ABI boundary with unanalysed code. 16-bit chained loads
+are class-0 only and start from the frontier[0] snapshot. Null
+entries (predicated-off stores, PAD pairs) are passed through; a
+predicated store carries its link regardless of its predicate.
+
+Correction on the record: this supersedes the single global chain
+with per-load candidate sets originally described in
+lsq-hands.md. One predecessor link per store cannot encode
+per-load candidate sets — on a single global chain the walked set
+is the union of all chained loads' candidates (three stores
+S1 `*p`, S2 `*q`, S3 `*r` with loads for q and p anchored at S3
+force either an unsound skip of S2 or a walk through it for the p
+load). Per-class chains restore per-class walked and waited sets.
+
+## PAD
+
+PAD hand, n advances a hand's RP by n, minting null entries — the
+join-equalisation primitive (pad-equalisation.md). The hand field
+is 4 bits and n ≤ 31 (the distance width). Semantics on the
+memory hands:
+
+- PAD on hand 14 advances STA and STD together (the STPAD of
+  lsq-hands.md), minting null store pairs, born ready.
+- PAD on hand 13 mints null load entries; a conditional load's
+  null entry carries the null value under the conditional-load
+  rule (lsq-hands.md).
+- PAD on hand 15 advances STD alone.
+
+## Prefetch streams
+
+PFCONF (64-bit, above) configures a stream descriptor: the access
+pattern is a compiler-static fact (affine 1D and 2D tiled forms in
+v1), the descriptor carries a 3-bit stream id, and hardware owns
+timing and degree. Prefetches are non-binding fills only. See
+prefetch-streams.md.
+
+## Design notes
+
+- `fiber-issue.md` — fibers, head-only wakeup, speculative head
+  issue, the two-tier scoreboard.
+- `clustered-lanes.md` — clustered compute lanes, ISA-visible lane
+  assignment.
+- `lsq-hands.md` — the positional LSQ and the dependence contract
+  (its queues are hands 13–15 here).
+- `pad-equalisation.md` — PAD and positional equalisation.
+- `prefetch-streams.md` — compiler-configured prefetch streams.
+- `branch-prediction.md` — the compiler/hardware branch-prediction
+  partition (parked).
+- `speculative-structure-sweep.md` — the structure inventory and
+  its dispositions.

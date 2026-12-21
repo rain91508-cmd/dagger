@@ -224,3 +224,35 @@ with the Clockhands naming scheme (hands answer "which value"; fibers
 answer "when can it issue") and with Register Bridging (relays are
 fiber-relevant: a relay is a chain node, and bridging is the hardware
 shortcut across it).
+
+## Reconciliation (2026-12-21): hand export and fiber-select placement
+
+The ISA outline (isa-outline.md) settles the encoding-level
+questions this note left open, and two of its mechanisms
+supersede parts of the model above:
+
+- **Cross-fiber values move through hands, not deposits.** The
+  head circular buffer and the fork-deposit path are superseded
+  by the hand-export model: a producer publishes a cross-fiber
+  value by writing a hand (destination mode DUAL — fiber register
+  plus a hand slot — for export with continuation, or HAND for a
+  terminal export), and a consumer reads it as an ordinary
+  (hand, distance) operand. There is no deposit queue and no
+  per-deposit channel; the fork cost is a hand write.
+- **Placement is by the fiber-select cursor.** An instruction's
+  fiber is not an explicit per-instruction field: fiber-select
+  (an 8-bit auxiliary register, lane + fiber) holds a cursor,
+  instructions carry a forward delta or an absolute fiber, and
+  every fiber-bearing instruction re-bases the cursor to its own
+  fiber. Block prologues (SETF or a long absolute instruction)
+  re-establish the cursor at joins, call returns, and function
+  entries, so no per-branch fiber-select checkpoint exists. See
+  isa-outline.md, "Fiber placement".
+
+What stands unchanged: the fiber rules (cross-fiber operands are
+consumed at heads, fixed-latency chains pipeline through,
+variable-latency operations and branches are fiber tails), the
+promotion check with stall-in-place, speculative head issue, and
+the two-tier scoreboard — its speculative/confirmed ready bits
+live on hand slots and fiber registers, which is where the
+export model needs them.

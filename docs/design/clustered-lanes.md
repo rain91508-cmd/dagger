@@ -184,3 +184,28 @@ mechanism converts most would-be repeated remote reads into one-time
 copies. Clustering failed to generalise in RISC designs largely on
 cross traffic and compiler blindness; both are directly addressed by
 the fiber structure this idea builds on.
+
+## Reconciliation (2026-12-21): hand map and the export model
+
+The ISA outline (isa-outline.md) fixes the hand map this note
+assumed, and supersedes the fork-deposit mechanism:
+
+- **Hands per lane are 0–12.** Hand 0 is the lane's mailbox
+  (interlane window plus the special registers); hands 1–12 are
+  general rotating hands. Hands 13–15 are not per-lane at all:
+  they are the global memory hands (LDA/STA/STD) shared by all
+  lanes, feeding the central LSQ — consistent with "What stays
+  shared" above, now made architectural in the encoding.
+- **The deposit queue is superseded by hand export.** A fork no
+  longer deposits a value into the target lane's head buffer. The
+  producer writes the value to its own hand 0 (destination mode
+  DUAL or HAND in isa-outline.md), and consumers in other lanes
+  read that lane's hand 0 through the remote operand form. The
+  deposit-queue paragraphs in "Fork-deposit bandwidth" above are
+  superseded; the count itself stands as the record, with its
+  channel cost reinterpreted: the scarce resource is now hand-0
+  export write bandwidth (and the arbitrated cross-lane read
+  return path), not a deposit channel. The structural worst case
+  the count identified — many lanes exporting at once — is
+  absorbed by hand 0's rotating window (28 slots) and by
+  backpressure on the export write, rather than by a queue.

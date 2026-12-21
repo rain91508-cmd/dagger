@@ -106,3 +106,22 @@ reasons.
   a frontier within D of the oldest in-flight reference must stall
   like any allocation — stated here so it is not forgotten in the
   microarchitecture.
+
+## Reconciliation (2026-12-21): encoding widths and memory-hand semantics
+
+The ISA outline (isa-outline.md) fixes PAD's encoding parameters
+and extends its semantics to the memory hands:
+
+- **Widths.** The hand field is 4 bits (16 hands), and n ≤ 31:
+  the distance width is 5 bits, and PAD cannot mint entries
+  beyond a hand's addressable reach. The 16-bit PAD form is
+  op 4 · hand 4 · n 5 · rsv 1. (Earlier text above assumed the
+  pre-outline hand/distance widths; the equalisation argument is
+  unaffected — it depends on counts, not on the width of n.)
+- **Memory hands.** Hands 13/14/15 are the global LDA/STA/STD
+  hands (lsq-hands.md, isa-outline.md). PAD on hand 14 is the
+  STPAD form described above: it advances STA and STD together,
+  minting null store pairs, born ready. PAD on hand 13 mints null
+  load entries (a conditional load's null entry carries the null
+  value, per the conditional-load rule in lsq-hands.md). PAD on
+  hand 15 advances STD alone.

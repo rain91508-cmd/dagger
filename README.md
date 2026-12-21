@@ -35,6 +35,10 @@ allocated sequentially by construction.
 Architecture ideas under development live in `docs/design/`
 (recorded as ideas, not yet ruled as the design):
 
+- `isa-outline.md` — the ISA outline: operand scheme,
+  fiber-select placement, layout frames, memory hands and
+  descriptors, contract modes, alias-class chains. This is the
+  encoding-level design's current state.
 - `fiber-issue.md` — compiler-formed dependence chains (fibers)
   with head-only wakeup, replacing the CAM issue queue.
 - `clustered-lanes.md` — per-lane compute + register files with

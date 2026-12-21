@@ -255,3 +255,43 @@ hardware, which is the cautionary data point for choosing contract
 over hint. The positional queues themselves are Clockhands' hands
 applied to the memory path, with STPAD as the shared equalisation
 primitive.
+
+## Reconciliation (2026-12-21): ISA hands, descriptor-first allocation, alias-class chains
+
+The ISA outline (isa-outline.md) makes this note's queues
+architectural, and corrects the chained mode:
+
+- **The queues are ISA hands 13/14/15, global across lanes.**
+  Hand 13 = LDA (this note's load-address side), hand 14 = STA,
+  hand 15 = STD. They are shared by all lanes — the LSQ was
+  already central in this design — so allocation order across
+  lanes is the thread's single memory order, and a load's
+  contract may name any older store in the thread. In source
+  position, hands 13–15 form the combined load-result window
+  (combined distance 0–95, counting load descriptors).
+- **Allocation is descriptor-first.** A 16/32-bit descriptor
+  instruction allocates the LSQ entry in program order, snapshots
+  the anchor (loads), and records the contract fields; the
+  address and data phases arrive afterwards as writes to hands
+  13/14/15, bound to their entries at dispatch and filled at
+  completion. Exceptions are delivered at the descriptor's
+  retire. The extended descriptor adds address reuse (bind to the
+  preceding address entry plus a signed offset) for base-plus-
+  field access patterns. See isa-outline.md, "Memory".
+- **Chained mode is corrected to alias-class chains.** The
+  per-load clobber chain described above — each load walking
+  exactly its own candidate set over one chain — is superseded:
+  one predecessor link per store cannot encode per-load sets, so
+  a single global chain's walked set is the union of all chained
+  loads' candidates. The adopted form partitions accesses into
+  ≤16 alias classes (class 0 = global/unknown, reserved; stores
+  escaping the analysed region are class 0 by ABI rule); each
+  store's link stays within its class, a per-class frontier table
+  gives each chained load its walk start, and a class-k load
+  walks its own chain plus class 0's. The contract modes
+  (none / unknown / guaranteed / chained), the anchor, predicated
+  allocation, and the conditional-load null-value rule are
+  unchanged. See isa-outline.md, "Alias-class chains".
+- **STPAD is PAD on hand 14** (advancing STA and STD together);
+  PAD on hand 13 mints null load entries, PAD on hand 15 advances
+  STD alone. See pad-equalisation.md as reconciled.
