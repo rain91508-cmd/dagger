@@ -386,14 +386,20 @@ Descriptors live on a memory-backed stack (accepted
 2026-12-21): the stream id indexes a window of 7 descriptors
 at `pfsp` (CSR 0x7C0, bound `pflimit` 0x7C1, set by the
 runtime at thread start). PUSH n / POP n (16-bit SYS forms)
-shift the window so each region allocates ids locally;
+shift the window so each region allocates ids locally
+(entering region pushes, count set by its own need; caller
+high ids spill and resume on POP, low ids stay visible);
 descriptors pushed out of the window are preserved in stack
 memory with their watermarks and resume on POP, so streams
-survive calls and — via the two CSRs — context switches.
-LDESC bulk-loads n descriptors from literal templates in the
-instruction stream (one runtime base plus per-template
-offsets) in a single dispatch slot. Descriptor state remains
-hint state: stale contents cost coverage, never correctness.
+survive calls and — via a runtime window writeback (PUSH 8)
+plus pfsp/pflimit save/restore — context switches. Spill
+writeback is commit-ordered and stream ids bind to absolute
+stack slots at dispatch. LDESC bulk-loads n descriptors from
+literal templates in the instruction stream (one runtime
+base plus per-template offsets) in a single dispatch slot.
+Descriptor state remains hint state: stale or forged
+contents cost coverage, never correctness — prefetches fill
+only from cacheable pages, never MMIO.
 See prefetch-streams.md and isa-encoding.md §7.10.
 
 ## Design notes

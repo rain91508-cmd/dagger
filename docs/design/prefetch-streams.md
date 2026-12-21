@@ -75,7 +75,13 @@ boundary:
    PRF, no interaction with the LSQ dependence contract
    (`lsq-hands.md`). A prefetch drops silently on a translation
    fault, stops at a page boundary without a known next-page
-   translation, and never raises an exception.
+   translation, and never raises an exception. Fills come
+   **only from cacheable pages** (TLB attribute check): a
+   non-cacheable/MMIO address drops silently, RFO intent
+   included — this is what makes a corrupted or forged
+   descriptor harmless (useless prefetches only, never a
+   device read). MMIO ordering itself remains deferred
+   (isa-encoding.md O5, ruled).
 
 ## "No learning" — stated precisely
 
@@ -109,17 +115,25 @@ isa-encoding.md §7.10):
   `pflimit` are user-mode CSRs (0x7C0/0x7C1) set by the
   runtime at thread start, TLS-like.
 - **PUSH n / POP n** (16-bit SYS forms, n = 1–8) shift the
-  window. The entering region pushes the n descriptors it
-  will configure and allocates ids locally from 1 — no
-  global id contention. Overlap is deterministic: caller
-  streams at low ids stay visible, renumbered by +n;
-  streams pushed out of the window are preserved in stack
-  memory and resume on POP with their watermarks intact, so
-  a stream that survives a call resumes prefetching where
-  it left off instead of restarting from base. The compiler
-  pushes selectively, only where streams are live across
-  the boundary — callee-saved discipline. Push beyond
-  pflimit traps to the runtime to grow the stack.
+  window. The entering region owns the push, and n is set
+  by the entering region's own descriptor need, not by the
+  caller's live set: a contiguous shift spills caller high
+  ids to stack memory with watermarks intact and they
+  resume on POP, so survival is never at stake — only
+  visibility during the inner region and spill traffic
+  are. Overlap is deterministic: caller streams at ids
+  1–(7−n) stay visible and triggerable, renumbered by +n,
+  so id placement by lifetime class matters only for a
+  caller stream that must remain triggerable during callee
+  execution (allocate it at a low id). A stream that
+  survives a call resumes prefetching where it left off
+  instead of restarting from base. Push beyond pflimit
+  traps to the runtime to grow the stack. Speculation:
+  pfsp is branch-checkpointed, spill writeback to stack
+  memory is commit-ordered (a flushed PUSH writes
+  nothing), and stream ids bind to absolute stack slots
+  at dispatch (triggering loads and PFCONF alike), so
+  flush + re-dispatch cannot rebind an id.
 - **LDESC n** is bulk setup: one 64-bit header plus n
   64-bit literal templates in the instruction stream. It
   pushes n and loads the templates into window ids 1–n,
@@ -127,12 +141,28 @@ isa-encoding.md §7.10):
   signed offset — multi-field streaming over one allocation
   in one dispatch slot instead of n PFCONFs. The matching
   POP n at region exit restores the caller.
-- Context switch save/restore is the two CSRs; writing
-  pfsp refills the window from stack memory. Streams are
+- Context switch: the top window is dirty cached state,
+  so saving pfsp/pflimit alone loses it. Survival requires
+  a window writeback first — no dedicated op exists, so
+  the runtime PUSHes 8 before the switch (spilling the
+  whole window, watermarks included; 128 bytes of headroom
+  below the live pfsp), saves the shifted pfsp + pflimit,
+  and on restore writes them back (WRCSR pfsp refills the
+  window) and POPs 8. Skipping the writeback loses the top
+  window only (below-window descriptors survive in stack
+  memory) — hint loss, never incorrectness. Streams are
   persistent hints now, not volatile ones — still never
-  correctness state: stale or corrupted descriptor contents
-  can only cause useless prefetches, since fills are
-  non-binding and drop on fault.
+  correctness state: stale, corrupted, or forged descriptor
+  contents can only cause useless prefetches, since fills
+  are non-binding, drop on fault, and fill only from
+  cacheable pages (never MMIO/device reads). The stack
+  region is runtime-owned; program accesses aliasing it
+  are a contract violation, and spill/refill sits outside
+  the LSQ contract sequence. pfsp must likewise be
+  saved/restored alongside SP across setjmp/longjmp,
+  exception unwinding, and coroutine switches (the general
+  trap/context protocols are isa-encoding.md O16/O17, still
+  open).
 
 This supersedes invalidate-on-context-switch and
 caller-saved-by-re-emission: the compiler no longer
@@ -142,10 +172,11 @@ descriptor allocation is a local, per-region decision.
 ## State and context rules
 
 - Stream descriptors are **hint state** on a memory-backed
-  stack (above): they survive calls and context switches
-  (save/restore is pfsp + pflimit), but correctness never
-  depends on them — losing or corrupting descriptor state
-  costs prefetch coverage only.
+  stack (above): they survive calls, and context switches
+  under the writeback protocol above (runtime PUSH 8 +
+  pfsp/pflimit), but correctness never depends on them —
+  losing or corrupting descriptor state costs prefetch
+  coverage only.
 - ASID/privilege follow the triggering load's context: the engine
   translates with the current address-space identity and permission
   checks of a speculative read. A stream may only be configured for
@@ -159,12 +190,14 @@ descriptor allocation is a local, per-region decision.
 - Pattern identification: affine/2D analysis of loop nests (the same
   dependence/affine machinery — LoopAccessAnalysis / polly-style —
   that already proves these patterns for vectorisation).
-- Descriptor allocation: local to a region — PUSH n at entry
-  for the n streams the region configures (LDESC for bulk
-  setup over one base), ids assigned from 1, POP n at exit;
-  choosing which loads trigger (normally the demand load at
-  the pattern's current position). Caller streams meant to
-  stay visible across the push are allocated at low ids.
+- Descriptor allocation: local to a region — the entering
+  region PUSHes n at entry, n set by its own descriptor
+  need (LDESC for bulk setup over one base), ids assigned
+  from 1, POP n at exit; choosing which loads trigger
+  (normally the demand load at the pattern's current
+  position). Caller high ids spill and resume on POP
+  regardless of n; only a caller stream that must remain
+  triggerable during the region needs low-id placement.
 - Restraint: configure only where the pattern is proven and the
   range is safe to touch speculatively; short-trip loops where the
   configuration cost cannot amortise are left unconfigured — the

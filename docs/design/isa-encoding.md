@@ -1143,9 +1143,11 @@ Rules:
   §9.2): FP operations in any lane use the one frm and
   accumulate into the one fflags. Save/restore across a
   context switch is the runtime's job, via RDCSR/WRCSR
-  (§8.3) — for the descriptor stack that is pfsp + pflimit,
-  and writing pfsp refills the window from stack memory
-  (§7.10).
+  (§8.3) — for the descriptor stack that is pfsp + pflimit
+  plus the window-writeback protocol of §7.10 (the window
+  is dirty cached state; the two CSRs alone do not save
+  it), and writing pfsp refills the window from stack
+  memory (§7.10).
 
 ### 7.10 Stream-descriptor stack, PUSH/POP, and LDESC **[2026-12-21]**
 
@@ -1164,15 +1166,25 @@ array of 16-byte descriptor slots in the thread's memory.
 Stream ids in PFCONF and load descriptors index this window
 (id 0 = none, as before). Hardware caches the window; the
 memory image is the architectural backing store and is
-coherent at PUSH/POP/LDESC and WRCSR-pfsp boundaries —
+coherent at PUSH/POP/LDESC commit and WRCSR-pfsp
+boundaries (spill writeback is commit-ordered, below) —
 between boundaries hardware may cache descriptor state
 (including the watermark) without writing through, and a
 program reading descriptor-stack memory directly sees
-unspecified (possibly stale) contents. Descriptor state is
-hint state throughout: stale or corrupted contents can
-cause useless prefetches, never wrong execution, because
+unspecified (possibly stale) contents. The stack region is
+runtime-owned: program loads/stores aliasing it are a
+contract violation, and spill/refill traffic sits outside
+the STA/LQ contract sequence by design — no contract mode
+orders against it. Descriptor state is hint state
+throughout: stale, corrupted, or forged contents can cause
+useless prefetches, never wrong execution, because
 prefetches are non-binding fills that drop on fault (§7.7,
-prefetch-streams.md).
+prefetch-streams.md) **and fill only from cacheable pages**:
+the engine checks the TLB page attributes, and a
+non-cacheable/MMIO address drops silently, RFO intent
+included — a forged descriptor can never provoke a device
+read. (MMIO ordering itself remains deferred, O5 ruled,
+§11; this rule only keeps prefetches out of MMIO space.)
 
 **PUSH n / POP n** (SYS16/SYS32 sysops, §2.8; n = 1–8)
 shift the window over the stack:
@@ -1195,18 +1207,42 @@ shift the window over the stack:
   was pushed is a compiler contract violation (unbalanced
   POP; behaviour unspecified).
 
-The entering region pushes the n descriptors it will
-configure and allocates stream ids locally from 1; id
-allocation is per-region, with no global contention. The
-compiler pushes selectively — only where streams are live
-across the boundary or the region needs its own — like
-callee-saved registers. PUSH/POP/PFCONF/LDESC take effect
-in program order at dispatch; a triggering load binds to
-the descriptor its stream id named **at the load's
-allocation**, so a later PUSH/POP does not retarget an
-already-allocated load. PUSH/POP are fiber-less and do not
-move the cursor. A PUSH/POP/LDESC on a flushed path has no
-effect (pfsp is branch-checkpointed, §9.3).
+**Push discipline.** The entering region pushes — push
+ownership is the entering region's, never the caller's —
+and the push count n is set by the entering region's own
+descriptor need (how many fresh ids it will configure),
+not by the caller's live set. A contiguous window shift
+cannot protect an arbitrary live set, and does not need
+to: caller descriptors at high ids spill to stack memory
+with full state including watermark and resume on POP, so
+survival is never at stake. What the shift decides is
+*visibility*: caller ids 1–(7−n) remain in the window,
+renumbered by +n, and stay triggerable during the inner
+region; spilled ids are not triggerable until POP. Id
+placement by lifetime class therefore matters only where
+a caller stream must remain triggerable during callee
+execution (allocate those at low ids); otherwise the cost
+of a push is spill/refill traffic (16 bytes per spilled
+descriptor each way), and the compiler pushes only where
+the region needs descriptors of its own. Id allocation is
+per-region from 1, constrained only by that visibility
+choice.
+
+**Speculation and binding.** pfsp moves speculatively in
+program order at dispatch and is branch-checkpointed
+(§9.3), so a flushed PUSH/POP/LDESC leaves no window
+state. Descriptor-stack *memory writes* — spill writeback
+of descriptors leaving the window — are **commit-ordered**:
+they happen only when the PUSH/LDESC commits, in program
+order, never speculatively; a speculative PUSH must not
+write stack memory a flush cannot unwrite. Stream ids
+bind to **absolute stack slots at dispatch**: a triggering
+load binds to pfsp + (id−1)×16 as of its allocation, and
+a PFCONF binds its target slot at its dispatch (not when
+its base source arrives), so a later PUSH/POP — or a flush
+and re-dispatch — cannot retarget either to a different
+descriptor. PUSH/POP are fiber-less and do not move the
+cursor.
 
 **LDESC n** (§5.5; n = 1–7) is PUSH n plus bulk setup: it
 loads n literal templates from the instruction stream into
@@ -1259,13 +1295,34 @@ microarchitectural, are not saved, and reset on refill.
 descriptor-stack region and sets pfsp/pflimit at thread
 start (TLS-like): pfsp near the top of the region (window
 descriptors occupy pfsp..pfsp+112), pflimit at its bottom.
-Context-switch save/restore is the two CSRs: saving pfsp/
-pflimit and later writing them back refills the window from
-stack memory (WRCSR pfsp refills window descriptors 1–7
-from pfsp..pfsp+112; WRCSR pflimit sets the bound). Streams
-therefore survive context switches as persistent hints,
-superseding invalidate-on-context-switch. Writing pfsp or
-pflimit with a non-16-byte-aligned value traps (§10).
+The top window is dirty cached state, so the two CSRs
+alone do not save it: context-switch survival requires a
+**window writeback** before pfsp/pflimit are saved. There
+is no dedicated writeback operation; the mechanism is a
+runtime PUSH 8 before the switch, which spills the whole
+window (all 7 descriptors, watermarks included) into stack
+memory above the shifted pfsp — the runtime must keep
+128 bytes of headroom below the live pfsp for this, or
+accept the overflow trap. The runtime then saves the
+shifted pfsp + pflimit; on restore it writes them back
+(WRCSR pfsp refills the window from stack memory; WRCSR
+pflimit sets the bound) and POPs 8, refilling the saved
+window with watermarks intact. A runtime that skips the
+writeback loses the top window only — descriptors below
+the window survive in stack memory — which is hint loss,
+never incorrectness; but the survival claim (streams as
+persistent hints across context switches, superseding
+invalidate-on-context-switch) holds only with the
+writeback. The same obligation applies wherever frames
+are abandoned without POP: pfsp must be saved/restored
+alongside SP by setjmp/longjmp, exception unwinding, and
+coroutine switching, or the window depth leaks. How trap
+entry/return and context save/restore work in general is
+not settled here — see open items O16 (trap return/cause)
+and O17 (arbitrary SP set, context save/restore); this
+paragraph pins only the descriptor-stack part of whatever
+protocol those items rule. Writing pfsp or pflimit with a
+non-16-byte-aligned value traps (§10).
 Stream use before the runtime configures the stack is a
 contract violation, except that PUSH/LDESC overflow traps
 as specified above.
@@ -1368,14 +1425,17 @@ across a context switch is the runtime's job, via RDCSR/WRCSR
 alongside the TLS pointer and the fiber-select cursor.
 
 Stream-descriptor allocation is local to a region (§7.10):
-the backend assigns ids from 1 within the region, emits
-PUSH n at region entry for the n descriptors it will
-configure (LDESC when several streams share one runtime
-base — one dispatch slot and a literal block instead of n
-PFCONFs), and POP n at exit. Caller streams allocated at
-low ids stay visible across the push, renumbered by +n;
-deeper nesting spills high ids to stack memory with their
-watermarks. The MC layer must size LDESC as 8 + 8n bytes in
+the entering region owns the push — the backend assigns
+ids from 1 within the region, emits PUSH n at region entry
+where n is the region's own descriptor need (LDESC when
+several streams share one runtime base — one dispatch slot
+and a literal block instead of n PFCONFs), and POP n at
+exit. The push count is not sized to the caller's live
+set: caller high ids spill to stack memory with their
+watermarks and resume on POP regardless; only caller
+streams that must stay triggerable during the region need
+low-id placement (they remain visible, renumbered by +n).
+The MC layer must size LDESC as 8 + 8n bytes in
 branch-offset computation and must not relax or split across
 its literal block.
 
@@ -1439,7 +1499,10 @@ Global:
   is a cached view of descriptor-stack memory at pfsp
   (§7.10); slots above the window live only in stack
   memory. Hint state: contents not checkpointed (pfsp is,
-  §9.3); survives context switch via pfsp/pflimit.
+  §9.3); the window is dirty cached state and survives a
+  context switch only via the §7.10 writeback protocol
+  (runtime PUSH 8, then pfsp/pflimit save/restore, POP 8
+  on return).
 - CSR state (per thread, §7.9): frm (3 bits, reset RNE),
   fflags (5 sticky bits, reset 0), the 64-bit counters
   cycle / time / instret, and pfsp/pflimit (reset 0). Not
@@ -1510,17 +1573,24 @@ the LQ/STA/STD allocation pointers above.
   establishes its own cursor. On trap return: restore the
   cursor from the save slot before resuming at the saved PC —
   the one path that resumes mid-block.
-- **Descriptor-stack operations.** PUSH/POP/LDESC take
-  effect in program order at dispatch: PUSH/POP move pfsp
-  and refill/invalidate the window per §7.10; LDESC
+- **Descriptor-stack operations.** PUSH/POP/LDESC move
+  pfsp speculatively in program order at dispatch
+  (pfsp is branch-checkpointed, Flush hook above) and
+  refill/invalidate the window per §7.10; LDESC
   additionally loads its templates once src1 is
-  confirmed-ready, bases computed as src1 + offset. A
-  triggering load captures its descriptor's stack slot
-  (pfsp + (id−1)×16 at allocation) so later window shifts
-  do not retarget it. PUSH/LDESC overflow traps precisely
-  at the instruction with no state change. On context
-  switch the runtime saves/restores pfsp+pflimit; WRCSR
-  pfsp refills the window from stack memory.
+  confirmed-ready, bases computed as src1 + offset.
+  Descriptor-stack memory writes (spill writeback) are
+  commit-ordered: a PUSH/LDESC writes stack memory only
+  when it commits, in program order — a flushed PUSH
+  writes nothing. Stream ids bind to absolute stack slots
+  at dispatch: a triggering load captures pfsp + (id−1)×16
+  at allocation and a PFCONF captures its target slot at
+  dispatch, so later window shifts (or flush + re-dispatch)
+  do not retarget either. PUSH/LDESC overflow traps
+  precisely at the instruction with no state change. On
+  context switch the runtime writes the window back
+  (PUSH 8), saves pfsp+pflimit, and on restore writes them
+  back (WRCSR pfsp refills the window) and POPs 8 (§7.10).
 - **CSR access.** RDCSR/WRCSR issue as members of their
   placement fiber: RDCSR produces the chain value (scoreboard
   as any fiber-register write), WRCSR consumes src1 as a
