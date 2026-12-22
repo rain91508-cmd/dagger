@@ -1747,3 +1747,45 @@ instruction/byte counts and allocator statistics. 4e streams
 inherit the descriptor machinery unchanged (hands 13–15 global,
 descriptor order lane-independent); stream trigger placement on
 non-zero lanes is the open interaction to price there.
+
+#### Per-test lane usage (2026-12-22 follow-up)
+
+`llvm/tests/lane_per_test.py` breaks the 4d aggregate down per
+corpus file (alloc_metrics corpus; condmem.c excluded as the O12
+kernel). Command: `python3 llvm/tests/lane_per_test.py` on whss5.
+Totals reproduce the stage record exactly (420 segments, 98
+eligible, 26 multi / 72 declined, 10,102/10,067/22,055 insns at
+2 lanes / 1 lane / baseline). CoreMark/Dhrystone are not in this
+corpus (D10); no row below is a CoreMark proxy claim.
+
+| test | segs | elig | multi | uptake | lane1 share | cut/node | remote/insn | width med/p90/max | insns 2L/1L/base |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| libcalls.ll | 13 | 3 | 2 | 67% | 56.3% | 0.1000 | 0.0181 | 2/2/2 | 221/221/416 |
+| fp.c | 23 | 12 | 7 | 58% | 58.6% | 0.1021 | 0.0245 | 2/4/26 | 489/489/1229 |
+| args.ll | 26 | 7 | 4 | 57% | 53.0% | 0.0682 | 0.0179 | 2/6/10 | 335/333/1080 |
+| mem.c | 23 | 8 | 3 | 38% | 50.2% | 0.1077 | 0.0141 | 3/4/7 | 284/281/1057 |
+| abi.c | 47 | 15 | 4 | 27% | 48.9% | 0.1553 | 0.0175 | 1/7/20 | 1086/1063/3366 |
+| divti3.c | 98 | 22 | 4 | 18% | 43.5% | 0.0114 | 0.0009 | 2/5/5 | 4380/4376/7061 |
+| libc.ll | 46 | 10 | 1 | 10% | 50.0% | 0.0022 | 0.0013 | 2/5/6 | 1581/1579/2996 |
+| string.c | 27 | 11 | 1 | 9% | 56.6% | 0.0072 | 0.0083 | 2/5/8 | 481/480/1634 |
+| arith.ll | 26 | 1 | 0 | 0% | — | 0.0000 | 0.0000 | 1/2/20 | 178/178/471 |
+| fib.c | 9 | 1 | 0 | 0% | — | 0.0000 | 0.0000 | 1/7/7 | 166/166/467 |
+| fib.ll | 14 | 0 | 0 | 0% | — | 0.0000 | 0.0000 | 1/3/3 | 148/148/367 |
+| hello.c | 5 | 0 | 0 | 0% | — | 0.0000 | 0.0000 | 3/3/3 | 39/39/98 |
+| indirect.ll | 28 | 1 | 0 | 0% | — | 0.0000 | 0.0000 | 1/2/11 | 230/230/552 |
+| mem.ll | 24 | 5 | 0 | 0% | — | 0.0000 | 0.0000 | 2/3/17 | 292/292/844 |
+| varargs.ll | 11 | 2 | 0 | 0% | — | 0.0000 | 0.0000 | 2/6/10 | 192/192/417 |
+
+Variance is shape-driven, not size-driven: independent-check FP
+(fp.c), many-argument/aggregate setup (args.ll, abi.c), and
+array/memcpy loops (mem.c) accept; serial recursion (fib),
+byte-serial string/division loops (string.c, divti3.c — the
+largest file, 18% uptake, near-zero cut), and control/memory-
+serial IR (mem.ll, indirect.ll, arith.ll despite a width-20
+segment) decline or never become eligible. Lane1 slack-load
+share where accepted is 43–59%: balance is achieved wherever
+the acceptance gate fires; the gate, not balance, is the
+binding constraint. Answering the CoreMark-class question needs
+a clean-room wide integer control+list workload (linked-list
+traversal, state machine, matrix/CRC kernels) in the corpus —
+fetch-at-test-time or clean-room per D10, not vendored CoreMark.
