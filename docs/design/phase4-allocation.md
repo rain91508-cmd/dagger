@@ -1,7 +1,10 @@
 # Phase 4 — Hand/fiber allocation, sequencing, and contract selection
 
-Status: design for user review, 2026-12-22. No Phase 4 code yet.
-This document proposes how the compiler replaces the Phase 3
+Status: design ruled 2026-12-22. No Phase 4 code yet.
+The user approved the §8 recommendations by "Continue phase 4"
+after the review presentation on 2026-12-22; D1–D12 are ruled
+as recorded in §8, with D8 amended as recorded there and in §6.1.
+This document specifies how the compiler replaces the Phase 3
 memory-home skeleton policy (ruling 35, `llvm-backend.md`) with
 real allocation: values resident in fiber registers and hands,
 distances computed by construction, PAD equalisation at joins,
@@ -12,8 +15,8 @@ GlobalISel stateful selector emitting final-form instructions
 mode / class 0 (ruling 37), MC layer complete with byte-identical
 assembler parity (Phase 2), Sail model complete with zero execute
 stubs and 42/42 tests. Architecture-level forks are collected in
-§8 as open decisions with recommendations; they are not decided
-here. Small pins that implementation forces will follow the
+§8 with their ruled outcomes; the body reflects those rulings.
+Small pins that implementation forces will follow the
 standing ambiguity rule (best judgement, alternatives evaluated,
 verdict recorded in `ambiguity-rulings.md`).
 
@@ -153,10 +156,12 @@ remedy and a different metric:
 
 Phase 3's memory-home policy is correct for everything the
 legalizer accepts, and Phase 4 must never regress below it.
-The contract proposed here:
+The contract (ruled, D2):
 
-- Allocation is attempted per function, and within a function
-  per region (block or loop nest; granularity is decision D2).
+- Fallback is layered, value → block → function, first success
+  wins (D2): allocation is attempted per function, and within a
+  function per region (block or loop nest), and a failure at one
+  scope retries at the next wider scope before giving up.
 - Any value, block, or function the allocator cannot place
   falls back to memory-home templates for exactly that scope,
   with hand/fiber state re-established at the boundary
@@ -166,9 +171,11 @@ The contract proposed here:
   (§7.3). A fallback rate that does not fall stage over stage
   is a design bug, not bad luck.
 - A command-line flag (`-dagger-alloc=off|block|function|full`,
-  spelling TBD) forces skeleton behaviour for bisection and for
-  the differential baseline. Default-on per stage only when
-  that stage's exit criteria (§7) are met.
+  spellings other than `off` TBD) forces skeleton behaviour for
+  bisection and for the differential baseline.
+  `-dagger-alloc=off` is retained permanently as that baseline
+  (D2), not a bring-up scaffold to be removed. Default-on per
+  stage only when that stage's exit criteria (§7) are met.
 
 ## 2. Architectural step: virtual DAGGER machine IR
 
@@ -228,9 +235,11 @@ widths, hand numbers. Those are allocator outputs. If a
 virtual instruction ever needs to name a distance, the design
 has leaked.
 
-Representation choice — MachineInstr pseudos with vregs versus a
-side structure owned by the DAGGER target — is decision D1
-(§8). The content above is the requirement either way.
+Representation is ruled (D1): MachineInstr pseudos with vregs,
+with the allocator as a machine pass. The content above is the
+requirement on that representation; distances never enter the
+virtual form, which is what keeps the MachineInstr operand model
+from fighting distance semantics.
 
 ### 2.3 Pipeline placement
 
@@ -240,11 +249,11 @@ InstructionSelect (final form) → PEI. No scheduling, LICM,
 peephole, branch folding, block placement, or RA after
 selection; order is semantics.
 
-Proposed Phase 4 pipeline:
+Phase 4 pipeline (D1):
 
     IRTranslator → Legalizer → RegBankSelect
       → InstructionSelect (virtual form)
-      → Allocation + Sequencing (new, DAGGER-owned)
+      → Allocation + Sequencing (new DAGGER machine pass)
       → Encoding (distances/deltas/widths → final form)
       → PEI (frame index elimination, as today)
 
@@ -311,6 +320,11 @@ checkers, not after them:
 - **Differential execution**: every test runs allocated and
   memory-home (`-dagger-alloc=off`) on Sail; outputs and exit
   codes must match exactly (§7.2).
+- **Contract verification (D11)**: compiler-internal checkers
+  (above) plus Sail breach flags cover 4a–4b; a checked-simulator
+  mode (full-CAM verification of guaranteed/chained loads in
+  simulation only) lands before guaranteed mode is default-on
+  in 4c, where the silent-corruption risk concentrates.
 
 ## 3. Allocator design
 
@@ -331,10 +345,10 @@ ordering constraints, §5).
   (`fiber-issue.md` rules). Minimum path cover is polynomial
   (matching-based), but minimum is not the objective: the
   objective is few fibers *subject to* latency class and
-  distance feasibility. Proposed: greedy critical-path-first
+  distance feasibility. Ruled (D5): greedy critical-path-first
   cover — longest-latency-weighted path becomes a fiber, remove
-  its nodes, repeat — with matching-based cover as the
-  evaluated alternative (decision D5 covers objective weights).
+  its nodes, repeat. Matching-based cover is an evaluated
+  alternative only if greedy metrics disappoint (D5).
 - **Boundary rules are hard**: variable-latency producers
   (loads, divides) and control transfers are fiber tails; their
   consumers are heads. Cross-fiber operands are consumed at
@@ -348,8 +362,10 @@ ordering constraints, §5).
   consumer. The fork-deposit model is superseded; a fork costs
   one hand write (fiber-issue reconciliation).
 - **Fiber colouring**: concurrently live fibers are coloured
-  onto the 32 fiber registers of the lane. Colouring failure
-  is fiber exhaustion (§1.3.2): false-chain the coldest pair
+  onto the lane's fiber registers — budget parameterised by
+  `-mattr`, default 32 (D3), so sizing experiments are
+  recompiles, not redesigns. Colouring failure is fiber
+  exhaustion (§1.3.2): false-chain the coldest pair
   or memory-home a chain's live-ins. In 4a (single block,
   single lane) colouring is trivially bounded; the pressure
   arrives with loops and multi-lane.
@@ -392,15 +408,16 @@ Values are classified by where they must live:
   treats them as three more write streams with their own
   reach bounds (96 result window; STA dep field).
 
-Whether hands 1–12 are a free pool or partitioned by class
-(invariant hands vs cross-fiber hands vs spill-relay hands) is
-decision D4. The design above works either way; partitioning
-trades flexibility for predictability of write density.
+Hands 1–12 are soft-partitioned (ruled, D4): reserved
+invariant hands, the rest a free pool. Invariant quietness is a
+hard rule (§4.2) and is easier to guarantee with reserved hands;
+a full partition by class would waste write-density balance.
 
 ### 3.3 Sequencing: breadth-first with distance deadlines
 
 Sequencing linearises the region's fibers into program order.
-Objectives, in proposed priority order (weights are D5):
+Objectives, in ruled priority order (D5): feasibility >
+issue shape > cursor > width.
 
 1. **Feasibility**: every use within reach of its definition
    on every path; descriptor/phase ordinal correctness;
@@ -435,11 +452,13 @@ memory-home it) — the scheduler must look ahead enough to
 relay *before* expiry, which is why deadlines, not just
 feasibility checks, drive the order.
 
-This is deliberately a greedy list scheduler, not an exact
-solver: regions are large, compile time matters, and the
-fallback contract (§1.4) bounds the cost of greediness. Exact
-or ILP formulations are a research alternative if greedy
-fallback rates disappoint (D5).
+This is deliberately a greedy list scheduler (ruled, D5), not
+an exact solver: regions are large, compile time matters, and
+the fallback contract (§1.4) bounds the cost of greediness.
+Exact or ILP formulations are considered only if greedy
+fallback/relay rates are the binding problem. The latency model
+for critical-path height is a simple fixed table (load latency
+assumption, divide, FP), tuned by metrics, not by cycle claims.
 
 ### 3.4 Relay, republish, rematerialise
 
@@ -454,7 +473,10 @@ When a value will expire before its last use:
   exactly this instruction; the compiler cannot assume it.
 - **Rematerialise**: recompute from still-reachable inputs or
   re-emit a constant. Preferred for LI-class constants and
-  address arithmetic whose inputs are invariants.
+  address arithmetic whose inputs are invariants. Scope is
+  ruled (D12): constants plus address arithmetic, in 4b;
+  broader cheap pure recomputation is evaluated by relay-rate
+  metrics before it is admitted.
 - **Memory-home**: store to frame slot, reload at use. The
   skeleton template, scoped to one value. Always available,
   always correct, most expensive.
@@ -531,8 +553,7 @@ earns or loses its claim.
 
 At a join, a value live across it must be nameable by the same
 (hand, distance) on every incoming path, or be republished in
-the join block before use. Options, in proposed preference
-order (strategy choice is D6):
+the join block before use. Options (strategy ruled, D6):
 
 1. **Agreement by construction**: allocate the CFG so that
    every predecessor leaves each live hand with the same write
@@ -553,9 +574,11 @@ order (strategy choice is D6):
    classic parallel-copy problem in distance form.
 3. **Memory-home the phi**: skeleton behaviour for that value.
 
-Proposed: (2) as the 4b baseline because it is local and
-always works, (1) as the optimisation where write counts
-already nearly agree, (3) as fallback. The metric is PAD +
+Ruled (D6): republish-at-join, (2), is the 4b baseline because
+it is local and always works; agreement-by-construction, (1),
+is the optimisation where write counts already nearly agree,
+and its value is priced by the baseline's overhead metric
+before it is built; (3) is fallback. The metric is PAD +
 republish instructions per join, against the 6% join term in
 the STRAIGHT inflation figure.
 
@@ -571,7 +594,7 @@ The allocator emits the prologue; its cost is in the metrics.
 - **Invariants** hoisted to quiet hands in the preheader
   (§3.2); the body must write those hands zero times (or a
   path-invariant number of times, accounted in distances —
-  proposed: zero, as a hard allocator rule, because
+  the rule is zero, as a hard allocator rule, because
   path-invariance inside a loop body with internal branches
   is exactly loop drift, §1.3.4).
 - **Loop-carried values** (phi at header): the back-edge must
@@ -633,8 +656,8 @@ at dispatch (§7.5). Allocator rules:
   machinery (chain walk stalls on unarrived addresses, unknown
   mode waits for drain) and fixes the result slot's position
   in the 96 window. The cost: window occupancy and anchor
-  snapshot taken earlier (more older stores in scope). Proposed
-  default: descriptor at the point its address computation
+  snapshot taken earlier (more older stores in scope). Default:
+  descriptor at the point its address computation
   *starts* (fiber head), phase when the address value is
   exported to hand 13.
 - **Phase order is ordinal, not adjacent.** Address/data phase
@@ -678,8 +701,11 @@ dual merge-walk k∪0, O14):
   store, or LDOP.X dep ≤ 63) and path-invariant — STA counts
   between producer and load equalised with STPAD at joins.
   A violated guarantee is silent corruption; the bar is proof,
-  not likelihood. Runtime versioning checks (guard + two
-  versions) are the evaluated extension, decision D7.
+  not likelihood. Guaranteed is static-proof only (ruled, D7):
+  no runtime versioning checks in 4c. Guarded fast paths are
+  evaluated later only if mode-distribution metrics justify
+  their code-size and guard cost. Soundness bar in any option:
+  proof or guard, never profile.
 - **Chained** where the load's may-alias set fits an alias
   class: classes are may-alias connected components over the
   function's accesses (bridging stores merge classes, overflow
@@ -697,7 +723,7 @@ dual merge-walk k∪0, O14):
 - **None** where MemorySSA clobber is live-on-entry and no
   in-function store can produce the bytes. Narrower than it
   looks: any class-0 store older than the load that may alias
-  disqualifies it. Proposed: emit none only under the same
+  disqualifies it. Emit none only under the same
   proof standard as guaranteed.
 
 Mode distribution over real code (guaranteed/chained/unknown/
@@ -721,18 +747,55 @@ specifically, because it is the evidence that reopens O12.
 
 ### 6.1 Multi-lane (4d)
 
-Entry criteria (proposed): 4b/4c stable on the full test
+Entry criteria: 4b/4c stable on the full test
 suite, single-lane fallback rate and fiber-exhaustion rate
 measured, and a workload set where single-lane issue shape is
 plausibly the limit (wide DAGs: unrolled loops, independent
 chains). Lane binding is architectural and absolute for v1
 (`clustered-lanes.md`); hardware never re-homes a fiber.
 
-- **Partitioning**: fibers assigned to lanes minimising
-  slack-weighted cross-lane edges under per-lane balance
-  (fiber count, hand write density, unit mix — symmetric
-  lanes v1). Hands 13–15 and the LSQ stay global; memory
-  order is one sequence for the thread regardless of lane.
+- **Lane count**: parameterised, default 2 (ruled, D8).
+  Encoding allows 8; proven clustered designs are 2–4
+  (`clustered-lanes.md` open parameters).
+- **Partition objective (D8, amended)**: lane partitioning
+  jointly minimises interlane communication and maximises
+  utilisation/load balance, and the balance between the two is
+  an explicit tradeoff decision, not a single metric optimised
+  silently. The terms are defined as follows:
+  - *Communication is activity-weighted*: cut edges are weighted
+    by execution frequency (profile data or loop-depth estimate),
+    not counted as static edges — a cold cross-lane edge and a
+    hot one are different costs.
+  - *Balance is slack-weighted*: per-lane load is weighted by
+    slack/criticality (with hand write density and unit mix —
+    symmetric lanes v1), not raw instruction count, so lanes
+    finish together where it matters rather than merely holding
+    equal numbers of instructions.
+  - *Distance reach is a feasibility constraint, not a cost
+    term*: a remote read that cannot name its export within
+    reach (below) makes the partition/sequence infeasible; it
+    is not a penalty the objective may trade away.
+  - *Rematerialisation is priced per value* against the
+    remote-read (and import-once relay) cost: a value cheap to
+    recompute on the consuming lane need not cross lanes at all.
+  - *Objective formulation is decided from the mechanism before
+    algorithm choice*: per-consumer directed cost versus
+    hypergraph net cost under import-once relaying (below) —
+    the two price a multi-consumer value differently, and which
+    one matches the hardware/compiler mechanism is settled
+    before any partitioner is picked.
+  - *Partition unit*: exactly the values the allocator places,
+    at the same granularity the allocator places them — no
+    separate coarser region unit and no finer split than
+    placement itself makes.
+- **Measurement before sophistication (D8, amended)**: cut
+  versus lane count k is measured on representative code before
+  any partitioner sophistication is built, under a
+  pre-registered decision rule: the shipping tradeoff and the
+  benchmarks it is judged on are stated before measuring, so
+  the result decides rather than rationalises. Hands 13–15 and
+  the LSQ stay global; memory order is one sequence for the
+  thread regardless of lane.
 - **Fork/join**: producer exports to its own hand 0 (DUAL/HAND
   payload 0); consumers read remotely (locality=1, that
   lane's hand 0 window, reach 27 rotating slots). Remote
@@ -755,11 +818,17 @@ chains). Lane binding is architectural and absolute for v1
   benefit to leaf-ish, loop-heavy functions first — acceptable,
   and measured before any ABI discussion.
 
-Lane count target (2 vs 4) and partitioning algorithm are
-decision D8. Encoding allows 8; proven clustered designs are
-2–4 (`clustered-lanes.md` open parameters).
+The partitioning algorithm itself (greedy versus graph
+partitioner) is chosen only after the objective formulation
+and the cut-vs-k measurement above (D8); it is not pre-committed
+here.
 
 ### 6.2 Prefetch streams (4e)
+
+Emission policy is ruled (D9): LDESC-first for regions,
+PFCONF for single streams — but the whole stage is gated by
+the entry criteria below, and thresholds (minimum trip count,
+pattern confidence) are set from corpus data, not guessed now.
 
 Entry criteria: 4c contract selection stable (streams trigger
 from load descriptors; granularity latches from the triggering
@@ -812,18 +881,19 @@ sequencing + width selection within one block, lane 0 only,
 unknown-mode/class-0 memory with ordinal-correct phase
 placement, block-entry state = skeleton state (values arrive
 from frame slots/mailbox capture, leave to frame slots),
-fallback per block. No joins reasoning, no PAD, no contract
-selection.
+layered fallback (D2) exercised at value/block scope. No
+joins reasoning, no PAD, no contract selection.
 Exit: C suite + IR codegen suite pass allocated and
 differentially vs memory-home; distance/ordinal checkers
 clean; density metrics (§7.3) reported for the suite;
 fallback rate measured with failure modes classified.
 
 **4b — Cross-block, phis, loops.**
-Scope: CFG-wide allocation, join agreement (§4.1), PAD
-equalisation, SETF prologues, loop invariants and back-edge
-budgets (§4.2), call-boundary handling per §4.3 (capture to
-hands, live-across homing/rematerialisation).
+Scope: CFG-wide allocation, republish-at-join baseline (§4.1,
+D6), PAD equalisation, SETF prologues, loop invariants and
+back-edge budgets (§4.2), call-boundary handling per §4.3
+(capture to hands, live-across homing/rematerialisation),
+rematerialisation of constants and address arithmetic (D12).
 Exit: fib/mem/abi C tests fully allocated across blocks
 (including recursion); loop kernels (array sum, memcpy-class)
 allocated with zero in-loop invariant-hand writes; join
@@ -831,26 +901,33 @@ overhead metric reported; differential suite green.
 
 **4c — Memory contract.**
 Scope: MemorySSA-driven mode selection, alias-class
-assignment and chain links, guaranteed-mode proof + STA
-equalisation, reuse+offset chaining, branch+PAD conditional
-ops, load-result window management under contract modes.
+assignment and chain links, guaranteed-mode proof (static-proof
+only, D7) + STA equalisation, reuse+offset chaining,
+branch+PAD conditional ops, load-result window management
+under contract modes.
 Exit: mem.c and memory IR tests allocated with nonzero
 guaranteed/chained fractions and zero contract breaches under
-Sail's checked flags; mode-distribution and walk-length
-metrics reported; conditional-access overhead measured for
-O12.
+Sail's checked flags; checked-simulator full-CAM mode (D11)
+landed before guaranteed mode is default-on;
+mode-distribution and walk-length metrics reported;
+conditional-access overhead measured for O12.
 
 **4d — Multi-lane.**
-Scope: lane partitioning, mailbox fork/join, remote-read
-sequencing, import-once relaying; lane count per D8.
+Scope: lane partitioning under the amended D8 objective
+(§6.1) — objective formulation and cut-vs-k measurement under
+the pre-registered decision rule before partitioner
+sophistication — mailbox fork/join, remote-read sequencing,
+import-once relaying; lane count parameterised, default 2 (D8).
 Exit: a wide-DAG kernel set allocated across ≥2 lanes,
-correct on Sail (lane count parameterised), cross-lane edge
-and hand-0 export metrics reported; single-lane code
-unchanged when partitioning declines.
+correct on Sail (lane count parameterised), activity-weighted
+cut, slack-weighted balance, and hand-0 export metrics
+reported; single-lane code unchanged when partitioning
+declines.
 
 **4e — Streams.**
-Scope: pattern identification, PFCONF/LDESC/PUSH/POP
-emission, trigger selection, kind=3 one-off prefetches.
+Scope: pattern identification, LDESC-first emission with
+PFCONF for singles (D9), PUSH/POP, trigger selection, kind=3
+one-off prefetches; gated by the §6.2 entry criteria.
 Exit: stream state-machine correctness on Sail (spill/refill
 survival across calls, overflow trap, granularity latch),
 emission-cost metrics; no performance claim (§6.2).
@@ -863,8 +940,11 @@ emission-cost metrics; no performance claim (§6.2).
   -O0/-O2), each run allocated and with `-dagger-alloc=off`,
   outputs/exit codes identical.
 - **Benchmarks vs memory-home baseline on Sail ISS**:
-  Dhrystone and CoreMark compiled freestanding (source/
-  licensing per D10), plus the C suite kernels. Sail is
+  Dhrystone/CoreMark-class benchmarks compiled freestanding,
+  plus the C suite kernels. Licensing is ruled (D10): vendor
+  nothing with unclear licence — fetch-at-test-time or
+  clean-room kernels in-repo, recorded in the test script;
+  CoreMark is not vendored (EEMBC terms). Sail is
   functional, so the comparison is instruction count, byte
   count, and dynamic instruction mix — not cycles. Any
   cycle claim waits for a cycle-level model; the docs will
@@ -905,104 +985,141 @@ Metrics are compiler-emitted (remark/stats output), collected
 by a script in `llvm/tests/`, and recorded in this document's
 stage records as they land — not reconstructed after the fact.
 
-## 8. Open decisions for user review
+## 8. Decisions D1–D12 (ruled 2026-12-22)
 
-Architecture-level forks. Each: alternatives, recommendation.
-Small pins during implementation follow the ambiguity rule;
-these do not.
+Architecture-level forks, ruled 2026-12-22: the user approved
+the recommendations below by "Continue phase 4" after the
+review presentation, with D8 amended as recorded in its entry
+(WAVE partitioning input and the user's tradeoff framing).
+Each entry shows the ruled outcome first, then the alternatives
+considered and the rationale. Small pins during implementation
+follow the ambiguity rule; these do not.
 
-**D1. Virtual MI representation.**
-(a) MachineInstr pseudos with vregs, allocator as a machine
-pass; (b) DAGGER-owned side IR between selection and a final
-MachineInstr emission; (c) allocator inside the selector
-(stateful, no virtual form — selection and allocation fused).
-Recommendation: (a) — reuses verifier, frame-index, and PEI
-machinery; pseudos already carry frame state today (ruling 50).
-Risk: MachineInstr operand model fights distance semantics;
-mitigated because distances never enter the virtual form (§2.2).
+**D1. Virtual MI representation — RULED: MachineInstr pseudos
+with vregs, allocator as a machine pass.**
+Alternatives considered: (b) DAGGER-owned side IR between
+selection and a final MachineInstr emission; (c) allocator
+inside the selector (stateful, no virtual form — selection and
+allocation fused). Rationale: (a) reuses verifier, frame-index,
+and PEI machinery; pseudos already carry frame state today
+(ruling 50). Risk: MachineInstr operand model fights distance
+semantics; mitigated because distances never enter the virtual
+form (§2.2).
 
-**D2. Fallback granularity and flag default.**
-(a) Per-value fallback only; (b) per-block; (c) per-function;
-(d) layered: value → block → function, first success wins.
-Recommendation: (d), with `-dagger-alloc=off` retained
-permanently as baseline/bisection. Cost: boundary state
-re-establishment at each fallback edge, already designed (§1.4).
+**D2. Fallback granularity and flag default — RULED: layered
+fallback, value → block → function, first success wins;
+`-dagger-alloc=off` retained permanently as baseline.**
+Alternatives considered: (a) per-value fallback only; (b)
+per-block; (c) per-function. Cost of the ruled option: boundary
+state re-establishment at each fallback edge, already designed
+(§1.4). `-dagger-alloc=off` is the permanent
+baseline/bisection mode, not a bring-up scaffold.
 
-**D3. Fiber budget assumption.**
+**D3. Fiber budget assumption — RULED: parameterised `-mattr`,
+default 32.**
 Encoding allows 32 fibers/lane; head-array width is an open
-microarchitecture parameter (`fiber-issue.md`). Compile for
-(a) full 32, (b) a conservative budget (e.g. 16) with the
-remainder as headroom, (c) parameterised `-mattr` like lanes
-(ruling 31). Recommendation: (c) with default 32, so sizing
-experiments are recompiles, not redesigns.
+microarchitecture parameter (`fiber-issue.md`). Alternatives
+considered: (a) compile for the full 32 unconditionally; (b) a
+conservative budget (e.g. 16) with the remainder as headroom.
+Rationale for (c) parameterised like lanes (ruling 31), default
+32: sizing experiments are recompiles, not redesigns.
 
-**D4. Hand partitioning.**
-(a) Free pool 1–12; (b) partitioned by class (invariant /
-cross-fiber / relay-scratch); (c) soft partition: reserved
-invariant hands, rest free. Recommendation: (c) — invariant
-quietness is a hard rule (§4.2) and easier to guarantee with
-reserved hands; full partition wastes write-density balance.
+**D4. Hand partitioning — RULED: soft partition — reserved
+invariant hands, rest free.**
+Alternatives considered: (a) free pool 1–12; (b) partitioned by
+class (invariant / cross-fiber / relay-scratch). Rationale:
+invariant quietness is a hard rule (§4.2) and easier to
+guarantee with reserved hands; full partition wastes
+write-density balance.
 
-**D5. Sequencing objective and solver strength.**
-(a) Greedy list scheduling, feasibility > issue shape >
-cursor > width; (b) density-first weighting; (c) exact/ILP
-per region. Recommendation: (a) first, metrics decide; (c)
-only if greedy fallback/relay rates are the binding problem.
-Sub-question: latency model parameters for critical-path
-height (load latency assumption, divide, FP) — proposed
-simple fixed table, tuned by metrics, not by cycle claims.
+**D5. Sequencing objective and solver strength — RULED: greedy
+list scheduling, feasibility > issue shape > cursor > width.**
+Alternatives considered: (b) density-first weighting; (c)
+exact/ILP per region — considered only if greedy fallback/relay
+rates are the binding problem; metrics decide. The latency
+model for critical-path height (load latency assumption,
+divide, FP) is a simple fixed table, tuned by metrics, not by
+cycle claims.
 
-**D6. Join strategy.**
-(a) Republish-at-join baseline, agreement-by-construction as
-optimisation (§4.1); (b) agreement-first with PAD, republish
-only on failure; (c) memory-home phis until 4c. Recommendation:
-(a) — local, always works, and its overhead metric directly
-prices (b)'s value before building it.
+**D6. Join strategy — RULED: republish-at-join baseline.**
+Agreement-by-construction is the optimisation (§4.1), built
+only once the baseline's overhead metric prices its value.
+Alternatives considered: (b) agreement-first with PAD,
+republish only on failure; (c) memory-home phis until 4c.
+Rationale: republish is local and always works.
 
-**D7. Contract aggressiveness.**
-(a) Guaranteed only on static proof; (b) plus runtime
-versioning checks with guarded fast path; (c) chained-first,
-guaranteed only for same-base static offsets. Recommendation:
-(a) in 4c, with mode-distribution metrics deciding whether
-(b) is worth its code-size and guard cost. Soundness bar is
-not negotiable in any option: proof or guard, never profile.
+**D7. Contract aggressiveness — RULED: guaranteed mode on
+static proof only.**
+Alternatives considered: (b) plus runtime versioning checks
+with guarded fast path — evaluated later only if
+mode-distribution metrics justify its code-size and guard cost;
+(c) chained-first, guaranteed only for same-base static
+offsets. Soundness bar is not negotiable in any option: proof
+or guard, never profile.
 
-**D8. Multi-lane target.**
-(a) 2 lanes; (b) 4 lanes; (c) parameterised, default 2.
-Recommendation: (c). Partitioning algorithm (greedy
-slack-weighted vs graph partitioner) deferred to 4d design
-note once 4b metrics show DAG widths.
+**D8. Multi-lane target — RULED: parameterised, default 2;
+partition objective amended (below).**
+Alternatives considered: (a) 2 lanes fixed; (b) 4 lanes fixed.
+Amendment (WAVE partitioning input + user tradeoff framing;
+§6.1 carries the design text): the lane partition objective
+jointly minimises interlane communication and maximises
+utilisation/load balance, as an explicit tradeoff decision —
+not a single metric optimised silently. In particular:
 
-**D9. Stream emission policy.**
-(a) PFCONF only; (b) LDESC-first for regions, PFCONF for
-singles; (c) kind=3 one-off only, no configured streams.
-Recommendation: (b) per descriptor-stack design intent, but
-4e entry criteria (§6.2) gate the whole stage; thresholds
-(minimum trip count, pattern confidence) set from corpus
-data, not guessed now.
+- cut is activity-weighted (execution frequency via profile or
+  loop-depth estimate), not static edges;
+- balance is slack-weighted, not raw instruction count;
+- distance reach is a feasibility constraint, not a cost term;
+- rematerialisation is priced per value against remote-read
+  cost;
+- the objective formulation — per-consumer directed cost vs
+  hypergraph net cost under import-once relaying — is decided
+  from the mechanism before algorithm choice;
+- cut versus lane count k is measured on representative code
+  before partitioner sophistication;
+- the decision rule is pre-registered: the shipping tradeoff
+  and benchmarks are stated before measuring;
+- the partition unit is exactly the values the allocator
+  places, at the same granularity the allocator places them.
 
-**D10. Benchmark corpus.**
-Dhrystone/CoreMark sources and licensing for a public repo,
-plus kernel set (memcpy-class, array reductions, FP kernel
-for O6, conditional-access kernel for O12). Recommendation:
-vendor nothing with unclear licence; fetch-at-test-time or
-clean-room kernels in-repo, recorded in the test script.
-Needs user word on CoreMark specifically (EEMBC terms).
+The partitioning algorithm (greedy vs graph partitioner) is
+chosen after that formulation and measurement, once 4b metrics
+show DAG widths; it is not pre-committed.
 
-**D11. Contract verification strength.**
-(a) Compiler-internal checkers (§2.5) + Sail breach flags;
-(b) plus a checked-simulator mode (full-CAM verification of
-guaranteed/chained loads in simulation only, as
-`lsq-hands.md` recommends); (c) formal allocator verification.
-Recommendation: (a) in 4a–4b, (b) before guaranteed mode is
-default-on in 4c — the silent-corruption risk concentrates
-there. (c) is out of scope for Phase 4.
+**D9. Stream emission policy — RULED: LDESC-first for regions,
+PFCONF for singles, gated by the 4e entry criteria.**
+Alternatives considered: (a) PFCONF only; (c) kind=3 one-off
+only, no configured streams. Rationale: (b) per descriptor-
+stack design intent; the §6.2 entry criteria gate the whole
+stage, and thresholds (minimum trip count, pattern confidence)
+are set from corpus data, not guessed now.
 
-**D12. Rematerialisation scope.**
-(a) Constants only; (b) constants + address arithmetic;
-(c) any cheap pure recomputation with reachable inputs.
-Recommendation: (b) in 4b, (c) evaluated by relay-rate
-metrics. Interacts with D4/D5 cost model.
+**D10. Benchmark corpus — RULED: vendor nothing with unclear
+licence; CoreMark is not vendored.**
+Dhrystone/CoreMark-class sources and the kernel set
+(memcpy-class, array reductions, FP kernel for O6,
+conditional-access kernel for O12) are obtained by
+fetch-at-test-time or written as clean-room kernels in-repo,
+recorded in the test script. CoreMark specifically is not
+vendored (EEMBC terms).
+
+**D11. Contract verification strength — RULED: compiler-
+internal checkers (§2.5) + Sail breach flags, with a
+checked-simulator full-CAM mode before guaranteed mode is
+default-on.**
+Alternatives considered: (c) formal allocator verification —
+out of scope for Phase 4. The checked-simulator mode (full-CAM
+verification of guaranteed/chained loads in simulation only, as
+`lsq-hands.md` recommends) lands before guaranteed default-on
+in 4c, where the silent-corruption risk concentrates;
+checkers + breach flags cover 4a–4b.
+
+**D12. Rematerialisation scope — RULED: constants + address
+arithmetic, in 4b.**
+Alternatives considered: (a) constants only; (c) any cheap
+pure recomputation with reachable inputs — evaluated by
+relay-rate metrics before admission. Interacts with the D4/D5
+cost model.
 
 ## 9. What this design does not decide
 
