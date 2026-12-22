@@ -1131,6 +1131,495 @@ def build_brcmp_callx():
     return p.build(), make_data({})
 
 
+# --- FP48/RR3 tests --------------------------------------------------
+# Directed checks for FP-ARITH/FP-MISC/FP-CHAIN and RR3 FMA/SEL
+# (encoding doc S7.4/S4.4, ambiguity rulings 22-23). Expected bit
+# patterns and fflags are literals derived from IEEE 754 /
+# RISC-V semantics; a failed check exits with a distinct code.
+
+def fp48_enc(op6, absfiber, d, s1, s2, funct):
+    v = ((funct << 42) | (s2 << 32) | (s1 << 22) | (d << 16)
+         | (absfiber << 8) | (op6 << 2) | 0b10)
+    return struct.pack("<Q", v)[:6]
+
+
+def rr3_enc(is_fma, delta, d, s1, s2, s3):
+    op5 = 0x04 if is_fma else 0x05
+    v = ((s3 << 36) | (s2 << 26) | (s1 << 16) | (d << 10)
+         | (delta << 7) | (op5 << 2) | 0b10)
+    return struct.pack("<Q", v)[:6]
+
+
+DUAL_H3 = dst(1, 3)
+H1_SRC, H2_SRC, H3_SRC = src(0, 1, 0), src(0, 2, 0), src(0, 3, 0)
+
+F_ZERO = 0x0000000000000000
+F_NEGZERO = 0x8000000000000000
+F_HALF = 0x3FE0000000000000
+F_ONE = 0x3FF0000000000000
+F_ONE_ULP = 0x3FF0000000000001
+F_NEGONE = 0xBFF0000000000000
+F_NEGONE_ULP = 0xBFF0000000000001
+F_1P5 = 0x3FF8000000000000
+F_TWO = 0x4000000000000000
+F_2P25 = 0x4002000000000000
+F_2P5 = 0x4004000000000000
+F_THREE = 0x4008000000000000
+F_3P5 = 0x400C000000000000
+F_3P75 = 0x400E000000000000
+F_FOUR = 0x4010000000000000
+F_SEVEN = 0x401C000000000000
+F_TEN = 0x4024000000000000
+F_13 = 0x402A000000000000
+F_INF = 0x7FF0000000000000
+F_NEGINF = 0xFFF0000000000000
+F_QNAN = 0x7FF8000000000000          # canonical NaN (ruling 22)
+F_QNAN_PAY = 0x7FFC000000000000
+F_SNAN = 0x7FF4000000000000
+F_EPS53 = 0x3CA0000000000000         # 2^-53, half ulp of 1.0
+F_3EPS54 = 0x3CA8000000000000        # 3 * 2^-54, 3/4 ulp of 1.0
+F_MAXFIN = 0x7FEFFFFFFFFFFFFF
+F_MINNORM = 0x0010000000000000       # 2^-1022
+F_MINSUB = 0x0000000000000001        # 2^-1074
+F_2M1023 = 0x0008000000000000        # subnormal 2^-1023
+
+NV, DZ, OF, UF, NX = 16, 8, 4, 2, 1
+RNE, RTZ, RDN, RUP, RMM, DYN = 0, 1, 2, 3, 4, 7
+FADD, FSUB, FMUL, FDIV, FSQRT, FMIN, FMAX = range(7)
+FEQ, FLT, FLE = 0, 1, 2
+FCVT_W_D, FCVT_WU_D, FCVT_D_W, FCVT_D_WU = 3, 4, 5, 6
+FCVT_S_D, FCVT_D_S, FMV_D = 7, 8, 9
+
+
+def _load_hand_fp(p, hand, value):
+    """_load_hand with a short form for patterns whose low 22
+    bits are zero (most FP constants): LI64 of value >> 22,
+    then SLLI 22 (the sign extension shifts out)."""
+    value &= M64
+    if value & ((1 << 22) - 1) == 0 and value != 0:
+        p.fixed(li64_enc(0, dst(1, hand), value >> 22))
+        return p.fixed(ri32(16, 0, dst(1, hand), src(0, hand, 0), 22))
+    return _load_hand(p, hand, value)
+
+
+def _check_h1_fp(p, expected, fail):
+    ok = "ok_%d_%d" % (len(p.items), fail)
+    _load_hand_fp(p, 2, expected)
+    p.fixed(rr32(1, 0, FIBER, H1_SRC, short(2, 0)))  # SUB
+    p.brs(False, ok)
+    p.exit_code(fail)
+    return p.label(ok)
+
+
+def _farith(p, fop, rm, a, b, expected, fail):
+    _load_hand_fp(p, 1, a)
+    _load_hand_fp(p, 2, b)
+    s2 = 0 if fop == FSQRT else H2_SRC      # src2 field MBZ
+    p.fixed(fp48_enc(0x02, 0, DUAL_H1, H1_SRC, s2, (fop << 3) | rm))
+    return _check_h1_fp(p, expected, fail)
+
+
+def _fmisc(p, fop, a, b, expected, fail):
+    _load_hand_fp(p, 1, a)
+    _load_hand_fp(p, 2, b)
+    s2 = 0 if fop == FMV_D else H2_SRC      # src2 field MBZ
+    p.fixed(fp48_enc(0x03, 0, DUAL_H1, H1_SRC, s2, fop))
+    return _check_h1_fp(p, expected, fail)
+
+
+def _wrcsr(p, csr, value):
+    _load_hand_fp(p, 1, value)
+    return p.fixed(sys64_enc(5, 0, H1_SRC, csr))
+
+
+def _check_csr(p, csr, expected, fail):
+    p.fixed(sys64_enc(4, 0, 0, csr))                 # RDCSR -> fiber
+    p.fixed(ri32(0x0B, 0, DUAL_H1, FIB_SRC, 0))      # fiber -> hand1
+    return _check_h1_fp(p, expected, fail)
+
+
+def _check_fflags(p, expected, fail):
+    return _check_csr(p, 1, expected, fail)
+
+
+def _clear_fflags(p):
+    return _wrcsr(p, 1, 0)
+
+
+def _set_frm(p, rm):
+    return _wrcsr(p, 2, rm)
+
+
+def build_fp_arith():
+    f = FailCodes(30)
+    p = Prog().setf0()
+    # Exact basics.
+    _farith(p, FADD, RNE, F_1P5, F_2P25, F_3P75, f())
+    _farith(p, FSUB, RNE, F_ONE, F_TWO, F_NEGONE, f())
+    _farith(p, FMUL, RNE, F_1P5, F_1P5, F_2P25, f())
+    _farith(p, FDIV, RNE, F_ONE, F_THREE, 0x3FD5555555555555, f())
+    _farith(p, FSQRT, RNE, F_TWO, 0, 0x3FF6A09E667F3BCD, f())
+    _farith(p, FSQRT, RNE, F_FOUR, 0, F_TWO, f())
+    _farith(p, FMUL, RNE, 0x5F30000000000000, 0x5F30000000000000,
+            0x7E70000000000000, f())                  # 2^500 squared
+    _farith(p, FADD, RNE, F_MINSUB, F_MINSUB, 2, f())
+    _farith(p, FMUL, RNE, F_MINNORM, F_HALF, F_2M1023, f())
+    # Rounding: 1 + 2^-53 is an exact tie at 1.0.
+    _farith(p, FADD, RNE, F_ONE, F_EPS53, F_ONE, f())
+    _farith(p, FADD, RTZ, F_ONE, F_EPS53, F_ONE, f())
+    _farith(p, FADD, RDN, F_ONE, F_EPS53, F_ONE, f())
+    _farith(p, FADD, RUP, F_ONE, F_EPS53, F_ONE_ULP, f())
+    _farith(p, FADD, RMM, F_ONE, F_EPS53, F_ONE_ULP, f())
+    # Negative tie: -1 - 2^-53.
+    _farith(p, FADD, RNE, F_NEGONE, 0xBCA0000000000000, F_NEGONE, f())
+    _farith(p, FADD, RDN, F_NEGONE, 0xBCA0000000000000,
+            F_NEGONE_ULP, f())
+    _farith(p, FADD, RUP, F_NEGONE, 0xBCA0000000000000, F_NEGONE, f())
+    _farith(p, FADD, RMM, F_NEGONE, 0xBCA0000000000000,
+            F_NEGONE_ULP, f())
+    # Above the tie: 1 + 3*2^-54 rounds up under RNE, down RTZ.
+    _farith(p, FADD, RNE, F_ONE, F_3EPS54, F_ONE_ULP, f())
+    _farith(p, FADD, RTZ, F_ONE, F_3EPS54, F_ONE, f())
+    # DYN (rm = 7) follows frm; a static rm overrides frm.
+    _set_frm(p, RUP)
+    _farith(p, FADD, DYN, F_ONE, F_EPS53, F_ONE_ULP, f())
+    _farith(p, FADD, RNE, F_ONE, F_EPS53, F_ONE, f())
+    _set_frm(p, RTZ)
+    _farith(p, FADD, DYN, F_ONE, F_EPS53, F_ONE, f())
+    _set_frm(p, RNE)
+    # Overflow result by rounding mode.
+    _farith(p, FADD, RNE, F_MAXFIN, F_MAXFIN, F_INF, f())
+    _farith(p, FADD, RTZ, F_MAXFIN, F_MAXFIN, F_MAXFIN, f())
+    _farith(p, FADD, RDN, F_MAXFIN, F_MAXFIN, F_MAXFIN, f())
+    _farith(p, FADD, RUP, 0xFFEFFFFFFFFFFFFF, 0xFFEFFFFFFFFFFFFF,
+            0xFFEFFFFFFFFFFFFF, f())
+    _farith(p, FADD, RDN, 0xFFEFFFFFFFFFFFFF, 0xFFEFFFFFFFFFFFFF,
+            F_NEGINF, f())
+    # Division by zero signs.
+    _farith(p, FDIV, RNE, F_ONE, F_ZERO, F_INF, f())
+    _farith(p, FDIV, RNE, F_NEGONE, F_ZERO, F_NEGINF, f())
+    _farith(p, FDIV, RNE, F_ONE, F_NEGZERO, F_NEGINF, f())
+    # Invalid operations yield the canonical NaN (ruling 22),
+    # as does any NaN operand, payload not propagated.
+    _farith(p, FDIV, RNE, F_ZERO, F_ZERO, F_QNAN, f())
+    _farith(p, FSUB, RNE, F_INF, F_INF, F_QNAN, f())
+    _farith(p, FMUL, RNE, F_ZERO, F_INF, F_QNAN, f())
+    _farith(p, FDIV, RNE, F_INF, F_INF, F_QNAN, f())
+    _farith(p, FSQRT, RNE, F_NEGONE, 0, F_QNAN, f())
+    _farith(p, FADD, RNE, F_QNAN_PAY, F_ONE, F_QNAN, f())
+    _farith(p, FADD, RNE, F_SNAN, F_ONE, F_QNAN, f())
+    # FMIN/FMAX: values, signed zeros, NaN operand rules.
+    _farith(p, FMIN, RNE, F_TWO, F_ONE, F_ONE, f())
+    _farith(p, FMAX, RNE, F_TWO, F_ONE, F_TWO, f())
+    _farith(p, FMIN, RNE, F_NEGZERO, F_ZERO, F_NEGZERO, f())
+    _farith(p, FMAX, RNE, F_NEGZERO, F_ZERO, F_ZERO, f())
+    _farith(p, FMIN, RNE, F_QNAN, F_ONE, F_ONE, f())
+    _farith(p, FMAX, RNE, F_ONE, F_QNAN_PAY, F_ONE, f())
+    _farith(p, FMIN, RNE, F_QNAN, F_QNAN_PAY, F_QNAN, f())
+    _farith(p, FMAX, RNE, F_SNAN, F_ONE, F_ONE, f())
+    # Absolute placement: FP48 into fiber 5 re-bases the cursor.
+    _load_hand_fp(p, 1, F_1P5)
+    _load_hand_fp(p, 2, F_2P25)
+    p.fixed(fp48_enc(0x02, 5, FIBER, H1_SRC, H2_SRC, (FADD << 3) | RNE))
+    p.fixed(ri32(0x0B, 0, DUAL_H1, FIB_SRC, 0))
+    _check_cursor(p, 5, f())   # before the check load re-bases to 0
+    _check_h1_fp(p, F_3P75, f())
+    p.setf0()
+    # HAND destination: hand written, fiber unchanged.
+    _load_hand_fp(p, 1, F_ONE)
+    _load_hand_fp(p, 2, F_TWO)               # fiber = 2.0 pattern
+    p.fixed(fp48_enc(0x02, 0, dst(2, 3), H1_SRC, H2_SRC,
+                     (FADD << 3) | RNE))
+    p.fixed(ri32(0x0B, 0, DUAL_H1, FIB_SRC, 0))
+    _check_h1_fp(p, F_TWO, f())
+    p.fixed(ri32(0x0B, 0, DUAL_H1, H3_SRC, 0))
+    _check_h1_fp(p, F_THREE, f())
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_fp_flags():
+    f = FailCodes(90)
+    p = Prog().setf0()
+    _clear_fflags(p)
+    _check_fflags(p, 0, f())
+    _farith(p, FADD, RNE, F_1P5, F_2P25, F_3P75, f())   # exact
+    _check_fflags(p, 0, f())
+    _farith(p, FDIV, RNE, F_ONE, F_THREE, 0x3FD5555555555555, f())
+    _check_fflags(p, NX, f())
+    _farith(p, FADD, RNE, F_ONE, F_ONE, F_TWO, f())     # exact, sticky
+    _check_fflags(p, NX, f())
+    _clear_fflags(p)                                    # CSR clear
+    _check_fflags(p, 0, f())
+    _farith(p, FDIV, RNE, F_ONE, F_ZERO, F_INF, f())
+    _check_fflags(p, DZ, f())
+    _farith(p, FDIV, RNE, F_ONE, F_THREE, 0x3FD5555555555555, f())
+    _check_fflags(p, DZ | NX, f())                      # accumulates
+    _clear_fflags(p)
+    _farith(p, FADD, RNE, F_MAXFIN, F_MAXFIN, F_INF, f())
+    _check_fflags(p, OF | NX, f())
+    _clear_fflags(p)
+    _farith(p, FDIV, RNE, F_MINSUB, F_TWO, F_ZERO, f())
+    _check_fflags(p, UF | NX, f())
+    _clear_fflags(p)
+    _farith(p, FDIV, RUP, F_MINSUB, F_TWO, F_MINSUB, f())
+    _check_fflags(p, UF | NX, f())
+    _clear_fflags(p)
+    _farith(p, FSQRT, RNE, F_NEGONE, 0, F_QNAN, f())
+    _check_fflags(p, NV, f())
+    # Comparisons: FEQ quiet (NV only on sNaN), FLT/FLE signal
+    # on any NaN; FMIN/FMAX NV only on sNaN (S7.4).
+    _clear_fflags(p)
+    _fmisc(p, FEQ, F_SNAN, F_ONE, 0, f())
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _fmisc(p, FEQ, F_QNAN, F_ONE, 0, f())
+    _check_fflags(p, 0, f())
+    _clear_fflags(p)
+    _fmisc(p, FLT, F_QNAN, F_ONE, 0, f())
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _fmisc(p, FLE, F_ONE, F_SNAN, 0, f())
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _farith(p, FMIN, RNE, F_SNAN, F_ONE, F_ONE, f())
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _farith(p, FMIN, RNE, F_QNAN, F_ONE, F_ONE, f())
+    _check_fflags(p, 0, f())
+    # Comparison values.
+    _fmisc(p, FEQ, F_ONE, F_ONE, 1, f())
+    _fmisc(p, FEQ, F_NEGZERO, F_ZERO, 1, f())
+    _fmisc(p, FLT, F_NEGZERO, F_ZERO, 0, f())
+    _fmisc(p, FLE, F_NEGZERO, F_ZERO, 1, f())
+    _fmisc(p, FLT, F_ONE, F_TWO, 1, f())
+    _fmisc(p, FLE, F_TWO, F_ONE, 0, f())
+    _fmisc(p, FEQ, F_INF, F_INF, 1, f())
+    _fmisc(p, FLT, F_NEGINF, F_MAXFIN, 1, f())
+    # fcsr combined view: frm at [7:5], fflags at [4:0].
+    _clear_fflags(p)
+    _set_frm(p, RTZ)
+    _farith(p, FDIV, RNE, F_ONE, F_ZERO, F_INF, f())
+    _check_csr(p, 3, (RTZ << 5) | DZ, f())              # fcsr
+    _check_csr(p, 2, RTZ, f())                          # frm
+    _wrcsr(p, 3, (RUP << 5) | 0)                        # write fcsr
+    _check_csr(p, 2, RUP, f())
+    _check_fflags(p, 0, f())
+    _set_frm(p, RNE)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_fp_cvt():
+    f = FailCodes(140)
+    p = Prog().setf0()
+    # FCVT.W.D: rounding per frm (always-dynamic), NX on inexact.
+    _clear_fflags(p)
+    _fmisc(p, FCVT_W_D, F_1P5, 0, 2, f())
+    _check_fflags(p, NX, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_W_D, F_TWO, 0, 2, f())
+    _check_fflags(p, 0, f())
+    _fmisc(p, FCVT_W_D, F_2P5, 0, 2, f())               # tie to even
+    _fmisc(p, FCVT_W_D, F_3P5, 0, 4, f())
+    _fmisc(p, FCVT_W_D, 0xBFF8000000000000, 0, M64 - 1, f())  # -1.5
+    _set_frm(p, RTZ)
+    _fmisc(p, FCVT_W_D, F_1P5, 0, 1, f())
+    _fmisc(p, FCVT_W_D, 0xBFF8000000000000, 0, M64, f())
+    _set_frm(p, RNE)
+    # Saturation, RISC-V style (ruling 22): overflow and NaN
+    # clip to the range end, NV set.
+    _clear_fflags(p)
+    _fmisc(p, FCVT_W_D, 0x43E0000000000000, 0, (1 << 63) - 1, f())
+    _check_fflags(p, NV, f())                           # 2^63
+    _fmisc(p, FCVT_W_D, F_QNAN, 0, (1 << 63) - 1, f())
+    _fmisc(p, FCVT_W_D, F_INF, 0, (1 << 63) - 1, f())
+    _fmisc(p, FCVT_W_D, F_NEGINF, 0, INT_MIN, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_W_D, 0xC3E0000000000000, 0, INT_MIN, f())
+    _check_fflags(p, 0, f())                            # -2^63 exact
+    _fmisc(p, FCVT_W_D, 0xC3E0000000000001, 0, INT_MIN, f())
+    # FCVT.WU.D.
+    _fmisc(p, FCVT_WU_D, F_1P5, 0, 2, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_WU_D, F_NEGONE, 0, 0, f())
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_WU_D, 0xBFE0000000000000, 0, 0, f())  # -0.5 RNE
+    _check_fflags(p, NX, f())
+    _set_frm(p, RDN)
+    _clear_fflags(p)
+    _fmisc(p, FCVT_WU_D, 0xBFE0000000000000, 0, 0, f())  # -0.5 RDN
+    _check_fflags(p, NV, f())
+    _set_frm(p, RNE)
+    _fmisc(p, FCVT_WU_D, 0x43F0000000000000, 0, M64, f())  # 2^64
+    _fmisc(p, FCVT_WU_D, F_QNAN, 0, M64, f())
+    # FCVT.D.W / FCVT.D.WU.
+    _fmisc(p, FCVT_D_W, M64, 0, F_NEGONE, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_D_W, (1 << 63) - 1, 0, 0x43E0000000000000, f())
+    _check_fflags(p, NX, f())
+    _fmisc(p, FCVT_D_W, (1 << 53) + 1, 0, 0x4340000000000000, f())
+    _set_frm(p, RUP)
+    _fmisc(p, FCVT_D_W, (1 << 53) + 1, 0, 0x4340000000000001, f())
+    _set_frm(p, RNE)
+    _fmisc(p, FCVT_D_WU, M64, 0, 0x43F0000000000000, f())
+    _fmisc(p, FCVT_D_WU, 0, 0, F_ZERO, f())
+    # FCVT.S.D: binary32 in the low 32 bits, high bits zero.
+    _fmisc(p, FCVT_S_D, F_1P5, 0, 0x3FC00000, f())
+    _fmisc(p, FCVT_S_D, 0x3FF0000010000000, 0, 0x3F800000, f())
+    _set_frm(p, RUP)                                    # 1 + 2^-24 tie
+    _fmisc(p, FCVT_S_D, 0x3FF0000010000000, 0, 0x3F800001, f())
+    _set_frm(p, RNE)
+    _clear_fflags(p)
+    _fmisc(p, FCVT_S_D, 0x4C70000000000000, 0, 0x7F800000, f())
+    _check_fflags(p, OF | NX, f())                      # 2^200
+    _fmisc(p, FCVT_S_D, F_QNAN_PAY, 0, 0x7FC00000, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_S_D, F_SNAN, 0, 0x7FC00000, f())
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_S_D, F_MINSUB, 0, 0, f())
+    _check_fflags(p, UF | NX, f())
+    # FCVT.D.S: low 32 bits read, high bits ignored (ruling 23).
+    _fmisc(p, FCVT_D_S, 0xDEADBEEF3FC00000, 0, F_1P5, f())
+    _fmisc(p, FCVT_D_S, 0x00000001, 0, 0x36A0000000000000, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_D_S, 0x7FA00000, 0, F_QNAN, f())     # sNaN32
+    _check_fflags(p, NV, f())
+    _clear_fflags(p)
+    _fmisc(p, FCVT_D_S, 0x7FC00001, 0, F_QNAN, f())     # qNaN32 payload
+    _check_fflags(p, 0, f())
+    # FMV.D: bit copy, payload preserved, no flags.
+    _clear_fflags(p)
+    _fmisc(p, FMV_D, F_SNAN, 0, F_SNAN, f())
+    _check_fflags(p, 0, f())
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def _set_chain(p, value):
+    _load_hand_fp(p, 3, value)
+    return p.fixed(ri32(0x0B, 0, FIBER, H3_SRC, 0))
+
+
+def _fpchain(p, fop, rm, a, b, chain, expected, fail):
+    _load_hand_fp(p, 1, a)
+    _load_hand_fp(p, 2, b)
+    _set_chain(p, chain)
+    p.fixed(fp48_enc(0x13, 0, DUAL_H1, H1_SRC, H2_SRC, (fop << 3) | rm))
+    return _check_h1_fp(p, expected, fail)
+
+
+def _rr3(p, is_fma, a, b, c, expected, fail):
+    _load_hand_fp(p, 1, a)
+    _load_hand_fp(p, 2, b)
+    _load_hand_fp(p, 3, c)
+    p.fixed(rr3_enc(is_fma, 0, DUAL_H1, H1_SRC, H2_SRC, H3_SRC))
+    return _check_h1_fp(p, expected, fail)
+
+
+def build_fp_chain():
+    f = FailCodes(200)
+    p = Prog().setf0()
+    # FMA.C: dst = fma(src1, src2, chain).
+    _fpchain(p, 0, RNE, F_TWO, F_THREE, F_ONE, F_SEVEN, f())
+    # Single rounding: (1+2^-52)(1-2^-53) - 1 = 2^-53 - 2^-105,
+    # exactly representable (0x3C9FFFFFFFFFFFFE); a separate FMUL
+    # rounds the product to 1.0 first and the sum is 0 (below).
+    a, b = 0x3FF0000000000001, 0x3FEFFFFFFFFFFFFF
+    _fpchain(p, 0, RNE, a, b, F_NEGONE, 0x3C9FFFFFFFFFFFFE, f())
+    _farith(p, FMUL, RNE, a, b, F_ONE, f())
+    _load_hand_fp(p, 2, F_NEGONE)
+    p.fixed(fp48_enc(0x02, 0, DUAL_H1, H1_SRC, H2_SRC, (FADD << 3) | RNE))
+    _check_h1_fp(p, F_ZERO, f())
+    # FMA.C rm field and DYN: fma(1, 2^-53, 1) is the 1.0 tie.
+    _fpchain(p, 0, RNE, F_ONE, F_EPS53, F_ONE, F_ONE, f())
+    _fpchain(p, 0, RUP, F_ONE, F_EPS53, F_ONE, F_ONE_ULP, f())
+    _set_frm(p, RTZ)
+    _fpchain(p, 0, DYN, F_ONE, F_EPS53, F_ONE, F_ONE, f())
+    _set_frm(p, RUP)
+    _fpchain(p, 0, DYN, F_ONE, F_EPS53, F_ONE, F_ONE_ULP, f())
+    _set_frm(p, RNE)
+    # FMA.C accumulate: dst FIBER feeds the next chain value.
+    _load_hand_fp(p, 1, F_TWO)
+    _load_hand_fp(p, 2, F_THREE)
+    _set_chain(p, F_ONE)
+    p.fixed(fp48_enc(0x13, 0, FIBER, H1_SRC, H2_SRC, (0 << 3) | RNE))
+    # Operands still at hand1.0/hand2.0; chain is now 7.0.
+    p.fixed(fp48_enc(0x13, 0, DUAL_H1, H1_SRC, H2_SRC, (0 << 3) | RNE))
+    _check_h1_fp(p, F_13, f())
+    # FSEL.C: chain bit pattern is the predicate (-0.0 selects
+    # src1); selection is bitwise, NaN payload preserved.
+    _fpchain(p, 1, RNE, F_QNAN_PAY, F_NEGZERO, F_ZERO, F_NEGZERO, f())
+    _fpchain(p, 1, RNE, F_QNAN_PAY, F_NEGZERO, 5, F_QNAN_PAY, f())
+    _fpchain(p, 1, RNE, F_QNAN_PAY, F_NEGZERO, F_NEGZERO,
+             F_QNAN_PAY, f())
+    # RR3 FMA: arbitrary triple, always-dynamic, single rounding.
+    _rr3(p, True, F_TWO, F_THREE, F_FOUR, F_TEN, f())
+    _rr3(p, True, a, b, F_NEGONE, 0x3C9FFFFFFFFFFFFE, f())
+    _set_frm(p, RUP)
+    _rr3(p, True, F_ONE, F_EPS53, F_ONE, F_ONE_ULP, f())
+    _set_frm(p, RTZ)
+    _rr3(p, True, F_ONE, F_EPS53, F_ONE, F_ONE, f())
+    _set_frm(p, RNE)
+    _clear_fflags(p)
+    _rr3(p, True, F_INF, F_ZERO, F_ONE, F_QNAN, f())
+    _check_fflags(p, NV, f())
+    _rr3(p, True, F_TWO, F_THREE, F_NEGINF, F_NEGINF, f())
+    _rr3(p, True, F_TWO, F_THREE, F_QNAN_PAY, F_QNAN, f())
+    # RR3 SEL: src1 bit pattern predicates, bitwise.
+    _rr3(p, False, F_ZERO, F_QNAN_PAY, F_NEGZERO, F_NEGZERO, f())
+    _rr3(p, False, F_QNAN_PAY, F_QNAN_PAY, F_NEGZERO, F_QNAN_PAY, f())
+    _rr3(p, False, F_NEGZERO, F_ONE, F_TWO, F_ONE, f())
+    # RR3 delta placement: delta 1 from fiber 0 lands in fiber 1
+    # and re-bases the cursor.
+    p.setf0()
+    _load_hand_fp(p, 1, 1)
+    _load_hand_fp(p, 2, 42)
+    _load_hand_fp(p, 3, 43)
+    p.fixed(rr3_enc(False, 1, FIBER, H1_SRC, H2_SRC, H3_SRC))
+    p.fixed(ri32(0x0B, 0, DUAL_H1, FIB_SRC, 0))
+    _check_cursor(p, 1, f())   # before the check load re-bases to 0
+    _check_h1_fp(p, 42, f())
+    p.setf0()
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_illegal_fp_rm():
+    # FP-ARITH rm = 5 is reserved (S7.4/S10).
+    return setf(0, 0) + fp48_enc(0x02, 0, FIBER, ZERO, ZERO,
+                                 (FADD << 3) | 5)
+
+
+def build_illegal_fp_misc():
+    # FP-MISC fop 0x0A is reserved (S7.4/S10).
+    return setf(0, 0) + fp48_enc(0x03, 0, FIBER, ZERO, ZERO, 0x0A)
+
+
+def build_illegal_fp_chain():
+    # FP-CHAIN fop 2 is reserved (S7.4/S10).
+    return setf(0, 0) + fp48_enc(0x13, 0, FIBER, ZERO, ZERO,
+                                 (2 << 3) | RNE)
+
+
+def build_illegal_frm():
+    # Writing frm with 5 traps (S7.9/S10 item 16).
+    p = Prog().setf0()
+    _wrcsr(p, 2, 5)
+    p.exit_code(0)   # unreachable
+    return p.build()
+
+
+FP_TESTS = [
+    ("fp_arith", build_fp_arith),
+    ("fp_flags", build_fp_flags),
+    ("fp_cvt", build_fp_cvt),
+    ("fp_chain", build_fp_chain),
+]
+
+
 CORE_TESTS = [
     ("rr48_ri48", build_rr48_ri48),
     ("m_ext", build_m_ext),
@@ -1213,8 +1702,16 @@ def main():
     write_elf(os.path.join(here, "fetch_odd.elf"), build_fetch_odd())
     write_elf(os.path.join(here, "ldesc_illegal.elf"),
               build_ldesc_illegal())
+    write_elf(os.path.join(here, "illegal_fp_rm.elf"),
+              build_illegal_fp_rm())
+    write_elf(os.path.join(here, "illegal_fp_misc.elf"),
+              build_illegal_fp_misc())
+    write_elf(os.path.join(here, "illegal_fp_chain.elf"),
+              build_illegal_fp_chain())
+    write_elf(os.path.join(here, "illegal_frm.elf"),
+              build_illegal_frm())
     names = []
-    for name, builder in MEM_TESTS + CORE_TESTS:
+    for name, builder in MEM_TESTS + CORE_TESTS + FP_TESTS:
         code, data = builder()
         write_elf(os.path.join(here, name + ".elf"), code, data)
         names.append(name + ".elf")

@@ -7,7 +7,27 @@ CC      ?= gcc
 PYTHON  ?= python3
 CFLAGS  ?= -O2 -w
 
-MODEL := types.sail state.sail platform.sail memory.sail decode.sail execute.sail main.sail
+# Berkeley SoftFloat 3 (FP arithmetic, fp.sail/softfloat.c).
+# Not vendored: clone ucb-bar/berkeley-softfloat-3 outside the
+# repo and build its C library with the RISCV specialization
+# (canonical NaN, tininess after rounding, RISC-V conversion
+# saturation), e.g.
+#   git clone https://github.com/ucb-bar/berkeley-softfloat-3 \
+#       /Local/chenpeng/dagger-upstream/berkeley-softfloat-3
+#   make -C /Local/chenpeng/dagger-upstream/berkeley-softfloat-3/build/Linux-x86_64-GCC \
+#       SPECIALIZE_TYPE=RISCV
+# then point SOFTFLOAT_DIR at the clone (default below) or set
+# SOFTFLOAT_LIB/SOFTFLOAT_INC directly. The build directory name
+# is platform-specific (Linux-x86_64-GCC on whss5); override
+# SOFTFLOAT_BUILD for other hosts.
+SOFTFLOAT_DIR   ?= /Local/chenpeng/dagger-upstream/berkeley-softfloat-3
+SOFTFLOAT_BUILD ?= $(SOFTFLOAT_DIR)/build/Linux-x86_64-GCC
+SOFTFLOAT_LIB   ?= $(SOFTFLOAT_BUILD)/softfloat.a
+SOFTFLOAT_INC   ?= -I$(SOFTFLOAT_DIR)/source/include \
+                   -I$(SOFTFLOAT_DIR)/source/RISCV \
+                   -I$(SOFTFLOAT_BUILD)
+
+MODEL := types.sail state.sail platform.sail memory.sail decode.sail fp.sail execute.sail main.sail
 SAIL_LIB := $(shell $(SAIL) --dir)/lib
 RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
            $(SAIL_LIB)/sail_failure.c $(SAIL_LIB)/elf.c $(SAIL_LIB)/cJSON.c
@@ -15,22 +35,31 @@ RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
 MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
             mem_reuse mem_cond mem_prefetch mem_loop ambig_core
 CORE_PASS := rr48_ri48 m_ext brcmp_callx
+FP_PASS := fp_arith fp_flags fp_cvt fp_chain
 TEST_ELFS := tests/test.elf tests/illegal.elf \
-             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS) $(CORE_PASS))) \
+             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS) $(CORE_PASS) $(FP_PASS))) \
              tests/mem_fault_load.elf tests/mem_fault_store.elf \
              tests/mem_fault_handler.elf tests/mem_breach.elf \
              tests/mem_breach_ecall.elf tests/mem_breach_result.elf \
              tests/illegal_fiber_payload.elf tests/illegal_lane.elf \
-             tests/fetch_odd.elf tests/ldesc_illegal.elf
+             tests/fetch_odd.elf tests/ldesc_illegal.elf \
+             tests/illegal_fp_rm.elf tests/illegal_fp_misc.elf \
+             tests/illegal_fp_chain.elf tests/illegal_frm.elf
 
 all: dagger-sim
 
 # sail --c-build does not pass -lgmp on this toolchain; link manually.
-dagger.c dagger.h: $(MODEL)
-	$(SAIL) -c -o dagger $(MODEL)
+dagger.c dagger.h: $(MODEL) fp_foreign.h
+	$(SAIL) -c --c-include fp_foreign.h -o dagger $(MODEL)
 
-dagger-sim: dagger.c dagger.h platform.c
-	$(CC) $(CFLAGS) -I$(SAIL_LIB) -o $@ dagger.c platform.c $(RUNTIME) -lgmp -lz
+dagger-sim: dagger.c dagger.h platform.c softfloat.c fp_foreign.h $(SOFTFLOAT_LIB)
+	$(CC) $(CFLAGS) -I$(SAIL_LIB) $(SOFTFLOAT_INC) -o $@ dagger.c platform.c softfloat.c $(RUNTIME) $(SOFTFLOAT_LIB) -lgmp -lz
+
+$(SOFTFLOAT_LIB):
+	@echo "FAIL: SoftFloat library not found at $(SOFTFLOAT_LIB)"; \
+	echo "Clone and build berkeley-softfloat-3 (SPECIALIZE_TYPE=RISCV)"; \
+	echo "and set SOFTFLOAT_DIR; see the Makefile header / README."; \
+	exit 1
 
 # One recipe writes every test ELF.
 $(TEST_ELFS) &: tests/make_test.py
@@ -47,7 +76,7 @@ test: dagger-sim $(TEST_ELFS)
 	if [ $$rc -eq 0 ]; then echo "FAIL: illegal.elf exited 0"; exit 1; fi; \
 	echo "$$out" | grep -q "tcause = 0" || { echo "FAIL: no tcause=0 report"; exit 1; }; \
 	echo "PASS: illegal.elf (illegal-instruction trap, tcause=0, exit $$rc)"
-	@for t in $(MEM_PASS) $(CORE_PASS); do \
+	@for t in $(MEM_PASS) $(CORE_PASS) $(FP_PASS); do \
 		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
 		if [ -n "$$out" ]; then echo "$$out"; fi; \
 		if [ $$rc -ne 0 ]; then echo "FAIL: $$t.elf exit $$rc"; exit 1; fi; \
@@ -71,7 +100,7 @@ test: dagger-sim $(TEST_ELFS)
 	if [ -n "$$out" ]; then echo "$$out"; fi; \
 	if [ $$rc -ne 42 ]; then echo "FAIL: mem_fault_handler.elf exit $$rc, want 42"; exit 1; fi; \
 	echo "PASS: mem_fault_handler.elf (handler saw tcause=1, exit $$rc)"
-	@for t in illegal_fiber_payload illegal_lane ldesc_illegal; do \
+	@for t in illegal_fiber_payload illegal_lane ldesc_illegal illegal_fp_rm illegal_fp_misc illegal_fp_chain illegal_frm; do \
 		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
 		echo "$$out"; \
 		if [ $$rc -ne 128 ]; then echo "FAIL: $$t.elf exit $$rc, want 128"; exit 1; fi; \

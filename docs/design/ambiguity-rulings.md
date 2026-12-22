@@ -16,6 +16,8 @@ condition is named. The Sail model is aligned to every entry; no
 
 Ruling 21 was added 2026-12-22 during the RR48/RI48/M/BR.CMP/
 CALL.X execute completion, under the same instruction.
+Rulings 22–23 were added 2026-12-22 during the FP48/RR3
+execute completion, under the same instruction.
 
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
@@ -47,6 +49,8 @@ cost; reversibility.
 | 19 | Window overflow | Allocation stalls (backpressure), never a trap/breach architecturally | pinned ISA, deferred model |
 | 20 | Chain class mismatch | Compiler contract breach, undefined result; checked simulator flags | pinned |
 | 21 | Operand read vs write order | All sources and the chain value read pre-instruction state; destination/link writes after | pinned |
+| 22 | FP NaN results, tininess, conversion saturation | Canonical quiet NaN, no payload propagation; tininess after rounding; RISC-V saturation incl. NaN → maximum | pinned |
+| 23 | FCVT.D.S high bits; FP select predicate | High 32 bits ignored; FSEL.C/RR3 SEL predicate is the bit pattern (nonzero incl. −0.0/NaN) | pinned |
 
 ## Entries
 
@@ -427,3 +431,59 @@ hand its source reads is the normal accumulate shape). Pinned in
 §7.1/§7.8. Model unchanged in behaviour — the existing clauses
 already read before writing; the RR48/RI48/BR.CMP/CALL.X clauses
 follow the same order, with a directed CALL.X src = LR test.
+
+### 22. FP NaN results, tininess, and conversion saturation
+
+**Choice: the full RISC-V package.** Every FP operation that
+produces a NaN — invalid operation or NaN operand, arithmetic,
+FMA, FSQRT, FMIN/FMAX with two NaN operands, FCVT.S.D/FCVT.D.S
+— produces the canonical quiet NaN (binary64
+0x7FF8000000000000, binary32 0x7FC00000); operand payloads are
+never propagated. Tininess is detected after rounding.
+Float-to-integer conversions saturate RISC-V style: overflow
+and NaN clip to the nearest range end (NaN → maximum, signed
+or unsigned; negative → 0 for FCVT.WU.D once the rounded
+result is below zero), NV set; inexact in-range results set
+NX.
+
+Alternatives: payload propagation (IEEE-permitted and what
+x86/ARM do — rejected: §7.4 already adopts RISC-V semantics
+for FMIN/FMAX and flag behaviour, the CSR map and rm encoding
+are RISC-V's to ease LLVM porting (§7.9), and a payload rule
+would need its own pinning for every operation shape);
+tininess before rounding (rejected: RISC-V detects after
+rounding, and the difference is observable only in UF on
+boundary results); NaN → 0 on conversion, or the x86
+indefinite value (rejected: both break the RISC-V lowering
+the encoding deliberately mirrors, and saturation-to-maximum
+is what makes the overflow and NaN cases one rule). This is
+exactly Berkeley SoftFloat's RISCV specialization, which the
+model links, so the pin costs no fixup logic. Pinned in §7.4.
+Directed tests: canonical results for 0/0, ∞−∞, 0×∞, ∞/∞,
+√−1, payload and signalling NaN operands, FMIN/FMAX two-NaN,
+FCVT.S.D/FCVT.D.S NaNs; saturation at ±2^63, 2^64, ±∞ and
+NaN for both integer conversions, with NV.
+
+### 23. FCVT.D.S high bits and the FP select predicate
+
+**Choice: FCVT.D.S ignores the slot's high 32 bits**, reading
+only the low-32 binary32 pattern; **the FSEL.C chain
+predicate and RR3 SEL src1 predicate test the bit pattern** —
+any nonzero pattern, including −0.0 and NaNs, selects the
+first operand, and selection is bitwise (payloads preserved,
+no flags).
+
+Alternatives: FCVT.D.S requiring high bits zero, trapping or
+producing a canonical NaN otherwise (the RISC-V NaN-boxing
+rule — rejected: ruling 18 already chose zero-fill over
+NaN-boxing for sub-64-bit FP values, so there is no box to
+validate, and a check would only punish values the
+zero-fill convention already defines); an FP-compare predicate
+(chain ≠ 0.0 numerically, so −0.0 and NaN select the second
+operand — rejected: §4.4/§7.4 write the predicate as ≠ 0 over
+slots that also hold integers, integer SEL tests the pattern,
+and a numeric test would make FSEL.C raise NV on a signalling
+NaN chain value, a flag side effect no other select has).
+Pinned in §7.4. Directed tests: FCVT.D.S with garbage high
+bits, FSEL.C/RR3 SEL with −0.0 and NaN-payload predicates and
+payload preservation.

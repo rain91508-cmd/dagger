@@ -2,13 +2,15 @@
    not-implemented stub (Sail failure naming the instruction),
    distinct from the illegal-instruction trap.
    Implemented: CHAIN, RR32/RI32 integer ALU, RR48/RI48 integer
-   ALU incl. the M extension and SEL.C/SELI, BR.CMP, CALL.X,
-   SETF, PAD (incl. PAD 13/14 null entries), BR.S, BR32, CALL32,
-   JMP48, LI48, LI64, TAP.S (incl. phase writes), RDSPEC,
-   ECALL/EBREAK, TRET, RDCSR/WRCSR, SETTLS/SETSP/SETLR, and
-   memory descriptors LDOP16/LDOP.X/STOP16/STOP.X with phase
-   writes and contract resolution (memory.sail). Stubbed: FP48,
-   RR3, PFCONF/stream engine, LDESC, PUSH/POP, FENCE. */
+   ALU incl. the M extension and SEL.C/SELI, FP48 (FP-ARITH/
+   FP-MISC/FP-CHAIN) and RR3 FMA/SEL via Berkeley SoftFloat
+   (fp.sail), BR.CMP, CALL.X, SETF, PAD (incl. PAD 13/14 null
+   entries), BR.S, BR32, CALL32, JMP48, LI48, LI64, TAP.S
+   (incl. phase writes), RDSPEC, ECALL/EBREAK, TRET,
+   RDCSR/WRCSR, SETTLS/SETSP/SETLR, and memory descriptors
+   LDOP16/LDOP.X/STOP16/STOP.X with phase writes and contract
+   resolution (memory.sail). Stubbed: PFCONF/stream engine,
+   LDESC, PUSH/POP, FENCE. */
 
 function place_delta(delta : int) -> (int, int) = {
   let lane = cursor_lane();
@@ -21,9 +23,6 @@ function place_abs(absfiber : bits(8)) -> (int, int) = {
   cursor = absfiber;
   (unsigned(absfiber[7 .. 5]), unsigned(absfiber[4 .. 0]))
 }
-
-function bool_to_bits(b : bool) -> xlenbits =
-  if b then 0x0000000000000001 else 0x0000000000000000
 
 /* RR32 operation semantics follow RV64I (S7.1); SEL is the
    chain-predicate select. */
@@ -353,8 +352,45 @@ function execute(instr : ast) -> unit = {
       alloc_store(size, class_id, unsigned(dep), reuse == 0b1,
                   signed(offset)),
     FENCE32() => not_implemented("FENCE32 (semantics deferred, O5)"),
-    FP48(_, _, _, _, _, _) => not_implemented("FP48"),
-    RR3(_, _, _, _, _, _) => not_implemented("RR3 (FMA/SEL)"),
+    FP48(op, absfiber, dst, src1, src2, funct) => {
+      /* Absolute placement; sources and the chain value are read
+         before the destination write (ruling 21). op6 0x02
+         FP-ARITH and 0x13 FP-CHAIN carry funct = {fop, rm};
+         op6 0x03 FP-MISC carries funct = fop. Decode has
+         bounded fop/rm and the MBZ src2 fields. */
+      let (lane, fiber) = place_abs(absfiber);
+      let chain = get_fiber(lane, fiber);
+      let a = read_src(lane, fiber, src1);
+      /* The MBZ src2 fields (FSQRT, FMV.D) are not operands and
+         must not be read. */
+      let need_b = if unsigned(op) == 2
+                   then funct[5 .. 3] != 0b100
+                   else if unsigned(op) == 3
+                   then unsigned(funct) != 9
+                   else true;
+      let b = if need_b then read_src(lane, fiber, src2)
+              else 0x0000000000000000;
+      let result = if unsigned(op) == 2
+                   then fp_arith(unsigned(funct[5 .. 3]),
+                                 funct[2 .. 0], a, b)
+                   else if unsigned(op) == 3
+                   then fp_misc(unsigned(funct), a, b)
+                   else fp_chain(unsigned(funct[5 .. 3]),
+                                 funct[2 .. 0], a, b, chain);
+      write_dst(lane, fiber, dst, result)
+    },
+    RR3(is_fma, delta, dst, src1, src2, src3) => {
+      /* Delta placement (S4.4); all three sources read before
+         the destination write (ruling 21). FMA is
+         always-dynamic; SEL is bitwise on src1 != 0. */
+      let (lane, fiber) = place_delta(unsigned(delta));
+      let a = read_src(lane, fiber, src1);
+      let b = read_src(lane, fiber, src2);
+      let c = read_src(lane, fiber, src3);
+      let result = if is_fma then fp_fma_rr3(a, b, c)
+                   else if a != 0x0000000000000000 then b else c;
+      write_dst(lane, fiber, dst, result)
+    },
     PFCONF(_, _, _, _, _, _, _) => not_implemented("PFCONF stream configuration"),
     LDESC(_, cnt, _) => {
       /* Template validation before any state change (ruling 8):

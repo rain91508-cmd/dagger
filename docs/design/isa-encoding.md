@@ -935,6 +935,14 @@ yields the other operand; −0 < +0). FP operations accumulate
 the sticky IEEE exception flags into fflags (§7.9), with
 RISC-V flag behaviour (e.g. FMIN/FMAX and FEQ raise NV on a
 signalling NaN input; FLT/FLE raise NV on any NaN input).
+NaN results are the canonical quiet NaN (binary64
+0x7FF8000000000000, binary32 0x7FC00000): an operation with a
+NaN operand, or an invalid operation, produces the canonical
+NaN and never propagates an operand payload; tininess is
+detected after rounding. **[Ambiguity ruling 22.]** The
+FMIN/FMAX rm field is ignored (the operations do not round).
+The FSQRT and FMV.D src2 fields are MBZ and are not operands:
+they are not read.
 
 FP-MISC (op6 = 0x03), funct = fop 6:
 
@@ -960,6 +968,16 @@ bits — the FCVT.S.D convention above; there is no NaN-boxing.
 Conversions are always-dynamic: they round per frm (§7.9).
 The FP-MISC funct space has no rm field, so there is no
 static-mode conversion encoding.
+Float-to-integer conversions saturate RISC-V style: a result
+outside the destination range, and a NaN input, clip to the
+nearest range end (NaN converts to the maximum, signed or
+unsigned; a negative input to FCVT.WU.D clips to 0 once it
+rounds below zero), with NV set; an inexact in-range result
+sets NX. **[Ambiguity ruling 22.]** FCVT.D.S reads the
+binary32 pattern from the slot's low 32 bits and ignores the
+high 32 bits, whatever they hold. **[Ambiguity ruling 23.]**
+FMV.D is a bit copy: it preserves NaN payloads and raises no
+flags.
 
 FP-CHAIN (op6 = 0x13), funct = {fop 3, rm 3} as FP-ARITH
 (rm values as FP-ARITH, including 7 = DYN):
@@ -969,6 +987,11 @@ FP-CHAIN (op6 = 0x13), funct = {fop 3, rm 3} as FP-ARITH
 | 0 | FMA.C: dst = fma(src1, src2, chain value) |
 | 1 | FSEL.C: dst = chain ≠ 0 ? src1 : src2 |
 | 2–7 | reserved |
+
+The FSEL.C chain predicate, like the RR3 SEL src1 predicate
+and integer SEL, tests the bit pattern: any nonzero pattern
+(including −0.0 and NaNs) selects the first operand, and
+selection is bitwise. **[Ambiguity ruling 23.]**
 
 Chain-implicit integer select is SEL/SELI (§6.2, §6.3) and
 SEL.C (RR48 funct 0x12). There is no integer chain-implicit

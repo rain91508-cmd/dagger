@@ -2,9 +2,10 @@
 
 Executable Sail specification of the DAGGER ISA, following
 `docs/design/isa-encoding.md`. The full encoding space decodes, the
-integer/control core and the memory descriptor/phase/contract
-semantics execute end-to-end, and everything else is an explicit
-not-implemented stub (distinct from an illegal-encoding trap). The
+integer/control core, the FP48/RR3 floating-point semantics and
+the memory descriptor/phase/contract semantics execute end-to-end,
+and everything else is an explicit not-implemented stub (distinct
+from an illegal-encoding trap). The
 model is the semantics oracle for the future assembler/LLVM work.
 Behaviours the encoding doc originally left ambiguous were ruled
 2026-12-22 in `docs/design/ambiguity-rulings.md` (the review
@@ -15,7 +16,25 @@ conventions and model limitations that remain.
 ## Build and run
 
 Requires Sail 0.20.x with z3 on `PATH` (the Sail typechecker shells
-out to z3), a C compiler, libgmp and zlib.
+out to z3), a C compiler, libgmp, zlib, and Berkeley SoftFloat 3
+for FP arithmetic. SoftFloat is not vendored: clone it outside the
+repo and build its C library with the RISCV specialization
+(canonical NaN results, tininess after rounding, RISC-V conversion
+saturation — ambiguity ruling 22):
+
+```sh
+git clone https://github.com/ucb-bar/berkeley-softfloat-3 \
+    /Local/chenpeng/dagger-upstream/berkeley-softfloat-3
+make -C /Local/chenpeng/dagger-upstream/berkeley-softfloat-3/build/Linux-x86_64-GCC \
+    SPECIALIZE_TYPE=RISCV
+```
+
+The Makefile locates it via `SOFTFLOAT_DIR` (default
+`/Local/chenpeng/dagger-upstream/berkeley-softfloat-3`);
+`SOFTFLOAT_BUILD` overrides the platform build directory
+(`Linux-x86_64-GCC` on whss5), and `SOFTFLOAT_LIB`/`SOFTFLOAT_INC`
+can point at a prebuilt library directly. `make` fails with a
+pointer here if the library is missing.
 
 ```sh
 . ./env.sh        # point at a Sail install (SAIL_ENV_ROOT overrides)
@@ -26,8 +45,15 @@ DAGGER_TRACE=1 ./dagger-sim -e tests/test.elf   # per-instruction trace
 ```
 
 The C emulator is linked manually against the Sail runtime
-(`sail.c sail_config.c rts.c sail_failure.c elf.c cJSON.c -lgmp -lz`);
-`sail --c-build` is not used (it omits `-lgmp`). ELF files are loaded
+(`sail.c sail_config.c rts.c sail_failure.c elf.c cJSON.c -lgmp -lz`)
+and `softfloat.a`; `sail --c-build` is not used (it omits
+`-lgmp`). FP arithmetic is Berkeley SoftFloat through foreign
+calls, the sail-riscv pattern: `fp.sail` declares the wrappers,
+`softfloat.c` implements them (set rounding mode, clear flags,
+call SoftFloat, return `(fflags, result)`), and `fp_foreign.h`
+carries their prototypes into the generated C via Sail's
+`--c-include`. The DAGGER rm encoding and fflags bit order are
+RISC-V's, which SoftFloat's match numerically. ELF files are loaded
 by the Sail runtime (`-e file`); the entry point comes from the ELF
 header. Generated files (`dagger.c/h`, `dagger-sim`, `sail_smt_cache`,
 test ELFs) are git-ignored.
@@ -41,8 +67,10 @@ test ELFs) are git-ignored.
 | `platform.sail` | memory interface, trap entry, ECALL simulator syscalls |
 | `memory.sail` | descriptor allocation, phase binding, contract resolution, store commit, descriptor retire/fault delivery, destination writes |
 | `decode.sail` | parcel-length decode, AST, field extraction, illegal-encoding checks |
+| `fp.sail` | FP48/RR3 semantics over Berkeley SoftFloat foreign calls |
 | `execute.sail` | execute semantics; stubs raise `Error_not_implemented` |
 | `platform.c` | host hooks: putchar, exit, trace flag |
+| `softfloat.c` / `fp_foreign.h` | SoftFloat wrappers and their C prototypes |
 | `main.sail` | reset, fetch/decode/execute step loop |
 | `tests/make_test.py` | hand encoder + ELF writer for the test programs |
 
@@ -137,7 +165,14 @@ data truncates to the access size, little-endian.
 - Execute: CHAIN (all functs), RR32/RI32 integer ALU (incl. SEL/SELI),
   RR48/RI48 integer ALU (incl. the M extension — MUL/MULH/MULHU/
   MULHSU/DIV/DIVU/REM/REMU with the S7.1 div-by-zero and overflow
-  pins — and SEL.C/SELI chain selects), BR.CMP (all six conditions),
+  pins — and SEL.C/SELI chain selects), FP48 (FP-ARITH
+  FADD/FSUB/FMUL/FDIV/FSQRT/FMIN/FMAX with static rm and rm = 7
+  DYN via frm; FP-MISC FEQ/FLT/FLE, FCVT.W/WU.D, FCVT.D.W/WU,
+  FCVT.S.D/FCVT.D.S, FMV.D, conversions always-dynamic; FP-CHAIN
+  FMA.C/FSEL.C) and RR3 FMA (always-dynamic, single rounding) /
+  SEL, all binary64 via Berkeley SoftFloat with sticky fflags
+  accumulation, canonical NaN results and RISC-V conversion
+  saturation (rulings 22-23), BR.CMP (all six conditions),
   CALL.X (link and far-jump forms), SETF, PAD (hands 0-12, PAD13
   null loads, PAD14 null store pairs),
   BR.S (BRS.Z/BRS.NZ), BR32 (BRZ/BRNZ), CALL32, JMP48, LI48, LI64,
@@ -168,8 +203,7 @@ data truncates to the access size, little-endian.
 
 ## Stubbed (decode + illegal checks done, execute raises not-implemented)
 
-- FP48 (FP-ARITH/FP-MISC/FP-CHAIN), RR3 (FMA/SEL), PFCONF, LDESC,
-  PUSH/POP, FENCE32.
+- PFCONF, LDESC, PUSH/POP, FENCE32.
 - Stream-descriptor window refill on pfsp writes; stream watermark
   engine and PFCONF configuration. Descriptor stream fields are
   recorded and kind = 3 fills issue, but stream state is hint state
@@ -249,6 +283,34 @@ and exact output where a program prints.
   address, cursor re-base across the call), link = 0 far jump
   (LR unchanged, negative byte offset), CALL.X src = LR with
   link = 1 reading the pre-instruction LR (ruling 21).
+- `fp_arith.elf`: FP-ARITH exact basics, FSQRT, subnormals, all
+  five rounding modes on exact ties (positive and negative) and
+  above-tie, rm = 7 DYN via frm with static-rm override, overflow
+  result per mode, division-by-zero signs, canonical NaN for
+  invalid operations and NaN operands (payload not propagated),
+  FMIN/FMAX values/signed zeros/NaN rules, absolute placement +
+  cursor re-base, HAND destination.
+- `fp_flags.elf`: fflags accumulation — exact ops set nothing, NX
+  stickiness across ops, CSR clear, DZ then DZ|NX accumulation,
+  OF|NX, UF|NX (both roundings of min-subnormal/2), NV from
+  FSQRT(-1); FEQ quiet vs FLT/FLE signalling vs FMIN sNaN-only NV;
+  comparison values incl. -0/+0; fcsr combined read/write.
+- `fp_cvt.elf`: FCVT.W.D rounding per frm (tie-to-even, RTZ),
+  RISC-V saturation at 2^63/-2^63/2^64/inf/NaN with NV, FCVT.WU.D
+  negative edges (-1 NV, -0.5 NX under RNE / NV under RDN),
+  FCVT.D.W/WU inexact and frm rounding, FCVT.S.D low-32/high-zero
+  with tie, overflow OF|NX, NaN canonicalisation, underflow;
+  FCVT.D.S high-bits-ignored, subnormal widening, sNaN/qNaN;
+  FMV.D payload copy with no flags.
+- `fp_chain.elf`: FMA.C value, single-rounding exactness against
+  the FMUL+FADD double-rounding contrast, rm/DYN tie, accumulate
+  through the fiber register; FSEL.C bit-pattern predicate (-0.0
+  selects src1) and payload preservation; RR3 FMA arbitrary
+  triple, exactness, frm-dynamic tie, inf*0 NV, NaN addend; RR3
+  SEL predicate shapes; RR3 delta placement + cursor re-base.
+- `illegal_fp_rm.elf` / `illegal_fp_misc.elf` /
+  `illegal_fp_chain.elf` / `illegal_frm.elf`: reserved rm/fop and
+  frm write of 5 trap cause 0, exit 128.
 - `ambig_core.elf`: ambiguity-ruling checks — guaranteed naming
   before the first store, reset specials zero, remote dispatch
   binding, PAD rotating zero, SPEC stack-adjust fiber unchanged,
@@ -266,7 +328,10 @@ use a second PT_LOAD data segment at 0x20000 for initial patterns.
 
 The 20 ambiguities found while modelling were ruled 2026-12-22,
 with ruling 21 (read-before-write operand order) added during
-the RR48/RI48/M/BR.CMP/CALL.X execute completion;
+the RR48/RI48/M/BR.CMP/CALL.X execute completion and rulings
+22-23 (canonical NaN / RISC-V conversion saturation; FCVT.D.S
+high bits and the FP select predicate) during the FP48/RR3
+execute completion;
 see `docs/design/ambiguity-rulings.md` for alternatives, choice,
 and rationale per item, and `isa-encoding.md` for the pins. The
 model is aligned to every ruling (behaviour flips: FIBER payload
