@@ -1092,6 +1092,51 @@ does not move: its in-function producer dominates across a region
 boundary, so none is blocked by the producer and guaranteed dep
 across the call is unnameable.
 
+Attack 5 (D7(b) runtime versioning) is a priced deferral, not an
+implementation. Residue after attacks 2-4 is 34/57 non-volatile
+unknown (59.6%); all-loads 71/94 unknown (75.5%), of which 37 are
+volatile, the correct floor. The versionable subset is small: the
+4 memmove loop loads (libc.ll/string.c duplicates) are the only
+residue a range-disjointness guard converts, 7.0 points of the
+non-volatile denominator if every copy converted, while the static
+load count grows because the slow path keeps its unknown loads.
+The rest is not guard-shaped: va_arg loads (20) have producers in
+the va_start save area / caller stack area reached through memory,
+post-call producer loads (10) have dep positions a guard cannot
+name, and the 2 loop-carried mini_printf loads need index
+reasoning, not a runtime check. Pricing experiment (clean-room
+memmove kernel, allocated): plain 214 insns/970 B with both loop
+loads unknown; manually versioned with a disjoint-range guard and
+a restrict fast loop 321 insns/1428 B (+50% insns, +47% bytes),
+fast-path load none, slow-path loads still unknown. With no cycle
+model to price the latency the fast path buys against ~1.5x code
+size on the versioned function, D7(b) stays deferred until either
+a cycle model or a wider corpus with a material versionable share
+exists. Static proof (attacks 2-4) plus restrict annotation
+remains the cheaper sound route.
+
+Exploration summary (non-volatile unknown share, 57 loads;
+all-loads unknown of 94 in parentheses):
+
+| attack | before | after | movement |
+|---|---|---|---|
+| 1 census | 38/57 66.7% (75) | 38/57 66.7% (75) | baseline |
+| 2 aligned producer | 66.7% (75) | 66.7% (75) | 0 loads, stop rule |
+| 3 restrict/noalias/TBAA | 66.7% (75) | 36/57 63.2% (73) | 2 loads, -3.5 pt |
+| 4 summaries/gap refinement | 63.2% (73) | 34/57 59.6% (71) | 2 loads, -3.5 pt |
+| 5 D7(b) versioning | 59.6% (71) | 59.6% (71) | priced deferral |
+
+Final distribution: non-volatile none 16 (28.1%), unknown 34
+(59.6%), guaranteed 7 (12.3%), chained 0; all-loads none 16
+(17.0%), unknown 71 (75.5%), guaranteed 7 (7.4%), chained 0.
+What remains unknown and why: volatile 37 (floor); va_arg loads
+20 (producer through va_list memory, no static cover); post-call
+producer loads 10 (sret/intrinsic/libcall producer, dep across the
+call unnameable, chained frontier polluted by callee stores);
+memmove loop loads 4 (overlap legal, D7(b) deferred above);
+template-gap frame loads 2 (va_start is the producer);
+loop-carried mini_printf loads 2 (no static cover).
+
 ### 6.4 TODO: 4-lane configuration needs investigation (logged 2026-12-22)
 
 TODO (user, 2026-12-22): the 4-lane configuration needs
