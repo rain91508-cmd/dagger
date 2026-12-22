@@ -1360,3 +1360,136 @@ atomicity); scheduler homing under extreme reach pressure remains
 heavier than capacity requires (4a note, corpus relays still 0);
 no cycle/performance claim — Sail is functional, metrics are
 instruction/byte counts and allocator statistics.
+
+### Stage 4c record (2026-12-22)
+
+Implemented: memory contract selection and descriptor scheduling
+(§5). Analysis lives in the allocator backend, not MemorySSA
+(ruling 74): address provenance over the VOP DAG, frame-escape
+analysis, CFG dominance/reachability, exact STA offsets.
+Guaranteed only on per-byte sole-producer static proof (D7),
+dep in STA positions including PAD nulls and slot/frame stores;
+chained via may-alias components (classes 1–14, class 0
+global/escaping, frame-private class 15, overflow merges to 0),
+store class+link emission, dual-walk proof with static full
+coverage or frame-object exhaustion (rulings 76, 77, 80); none
+only on the same proof standard; unknown floor with downgrade
+reason counters. `-dagger-alloc-contract=off` is the
+unknown-only bisection flag; `-dagger-alloc=off` baseline is
+byte-identical (22055 insns / 91408 bytes, unchanged from 4b).
+Descriptor scheduling: two-phase schedule (ruling 75) —
+descriptor allocation order fixed by the first schedule,
+descriptor-first early allocation, phases placed by operand
+readiness under per-hand ordinal order (phase serialisation
+broken), consumers gated on contract resolution, load-result
+window deadlines in the remedy ladder. Reuse+offset chaining
+for field access, restarting at block/segment boundaries
+(ruling 79). Conditional memory is branch+PAD (O12, ruling 78):
+PAD 14 STA equalisation, PAD 13 LDA equalisation on the
+non-load predecessor of a load-result phi. Checkers: contract
+re-walk (dep/link arithmetic, mode/dep/class/link encoding
+consistency, ordinal queues updated for early/reuse descriptors
+and PAD 13/14); `-dagger-alloc-corrupt=contract` joins
+distance/ordinal corruption. Ambiguity rulings 74–81 record the
+small pins.
+
+Commits: LLVM fork branch `dagger` `9cc449679` (pushed to
+`dagger-llvm`); dagger tests/metrics/docs committed and pushed
+(this commit).
+
+Density metrics (`llvm/tests/alloc_metrics.py`, same corpus as
+4b; Sail is functional, counts and bytes, not cycles):
+
+| corpus | insns alloc | insns base | bytes alloc | bytes base | B/insn alloc | B/insn base |
+|---|---:|---:|---:|---:|---:|---:|
+| arith.ll | 178 | 471 | 902 | 2096 | 5.07 | 4.45 |
+| fib.ll | 148 | 367 | 674 | 1512 | 4.55 | 4.12 |
+| args.ll | 333 | 1080 | 1440 | 4356 | 4.32 | 4.03 |
+| varargs.ll | 192 | 417 | 806 | 1700 | 4.20 | 4.08 |
+| mem.ll | 292 | 844 | 1350 | 3566 | 4.62 | 4.23 |
+| indirect.ll | 230 | 552 | 1044 | 2274 | 4.54 | 4.12 |
+| libcalls.ll | 221 | 416 | 966 | 1710 | 4.37 | 4.11 |
+| libc.ll | 1579 | 2996 | 6472 | 12322 | 4.10 | 4.11 |
+| hello.c | 39 | 98 | 176 | 386 | 4.51 | 3.94 |
+| fib.c | 166 | 467 | 686 | 1896 | 4.09 | 4.06 |
+| mem.c | 281 | 1057 | 1348 | 4420 | 4.80 | 4.18 |
+| fp.c | 489 | 1229 | 2154 | 5218 | 4.40 | 4.25 |
+| abi.c | 1063 | 3366 | 4432 | 13846 | 4.17 | 4.11 |
+| string.c | 480 | 1634 | 2068 | 6612 | 4.31 | 4.05 |
+| divti3.c | 4376 | 7061 | 17986 | 29494 | 4.11 | 4.18 |
+| **total** | **10067** | **22055** | **42504** | **91408** | **4.22** | **4.14** |
+
+Total vs 4b (10073 / 42516): −6 instructions, −12 bytes —
+contract selection is a latency/contract mechanism, not a
+density one; LDOP.X/STOP.X width and equalisation pads roughly
+cancel reuse phase savings at this corpus scale. Vs baseline:
+54% fewer instructions, 53% fewer bytes. Width histogram
+allocated 16b=2372 32b=4731 48b=2438 64b=526; baseline
+16b=5363 32b=10246 48b=5935 64b=511.
+
+Contract mode distribution over the corpus (94 user loads):
+none=12 (12.8%), unknown=75 (79.8%), guaranteed=7 (7.4%),
+chained=0 (0.0%). The corpus is dominated by unknown-pointer
+loop accesses (string/memcpy shapes), volatile MMIO, and
+post-call loads; downgrades to unknown: volatile=37,
+call/gap=30, no-proof=6, link=2, dep=0, class-overflow=0.
+Store classes: class0=18, classn=28, max classes used in one
+function=4, overflow=0. Reuse: loads=4, stores=5, chain max=3.
+Descriptor lead (descriptor to phase, instructions): average
+1.37, max 19 over 131 phases. Max window distance 10 (4b: 11),
+max hand distance 7. Equalisation pads: STA=3, LDA=2
+(conditional-load=2). Fallback events 0 (value/block/function
+all zero; reach/fiber/join/loopdrift/window/cursor all zero);
+checker rejections/failures 0; phase-relax-skipped segments 0.
+
+Directed tests (`run_alloc_tests.sh`) cover what the corpus
+does not reach: guaranteed forwarding at dep=1 past a disjoint
+store plus a none-mode load; chained dual walk past an
+unknown-address store with both aliasing outcomes (walk length
+2); reuse+offset field access (reuse loads=2, stores=2,
+guaranteed dep up to 2); conditional store/load branch+PAD
+both paths (STA pad amount 2, LDA pad 1); contract-off
+unknown-only bisection; contract corruption rejected with
+execution succeeding via fallback. The 4a/4b directed tests
+still pass.
+
+Conditional-access overhead for the O12 reopening
+(`llvm/tests/condmem.c`, per-function, conditional vs
+unconditional equivalent with the same signature; overhead
+includes branch, join agreement/republish, and pads, not pads
+alone):
+
+| opt | access | alloc insns/B | alloc overhead | baseline insns/B | baseline overhead |
+|---|---|---:|---:|---:|---:|
+| -O2 | cond_store | 25 / 110 | +11 insns / +52 B | 77 / 292 | +27 insns / +112 B |
+| -O2 | cond_load | 33 / 134 | +24 insns / +102 B | 82 / 306 | +53 insns / +204 B |
+| -O0 | cond_store | 49 / 218 | +15 insns / +76 B | 156 / 602 | +38 insns / +164 B |
+| -O0 | cond_load | 54 / 230 | +32 insns / +140 B | 137 / 530 | +66 insns / +280 B |
+
+Verification: every allocated corpus and directed run executes
+under `DAGGER_CHECK_CONTRACT=1` on the Sail checked simulator
+(ruling 73) with zero contract violations — MC parity pass;
+Sail `make test` pass (the contract-invalid `mem_chained`/
+`mem_cond` mechanics tests still flag checked, as designed;
+compiler output does not); IR codegen suite pass allocated and
+`-dagger-alloc=off` with identical exit lines; C suite
+(-O2/-O0, now including condmem) pass allocated and baseline
+with identical exit/output lines; directed allocator tests
+pass allocated, baseline, and contract-off. Differential
+allocated vs baseline is clean on every suite.
+
+Limitations feeding 4d: chained mode fires only in directed
+tests on this corpus — unknown-pointer loop loads, volatile
+MMIO, and post-call accessible loads dominate and correctly
+downgrade; loop-carried guaranteed/chained proofs largely
+downgrade (per-iteration STA regions, ruling 78) and
+MemoryPhi-style aligned producers across joins are not yet
+proved; accessible-object partial cover and walk exhaustion
+are excluded by producer identity (ruling 80); reuse still
+schedules the address computation (only the phase is saved);
+conditional memory is allocator branch+PAD, not a
+descriptor+PAD+select CFG transform, and its join overhead
+above is the O12 price; frame slots retained; s128/byval/
+vararg/jump-table barriers remain; no cycle/performance claim
+— Sail is functional, metrics are instruction/byte counts and
+allocator statistics.

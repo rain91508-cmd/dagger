@@ -35,6 +35,10 @@ every compiled object.
 Ruling 73 was added 2026-12-22 during Phase 4 stage 4c part 1
 (checked-simulator mode, D11), under the same instruction; it is
 a simulator convention, not ISA.
+Rulings 74-81 were added 2026-12-22 during Phase 4 stage 4c
+part 2 (memory contract selection + descriptor scheduling),
+under the same instruction; they are toolchain conventions, not
+ISA.
 
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
@@ -1751,3 +1755,203 @@ same proof standard (§5.2) and can join later without changing
 the mechanism. A check incompletable at a trap halt (phases the
 trap squashed) does not mask the trap report; reopen if a
 handler-resume flow needs the verdict.
+
+### 74. Contract analysis lives in the allocator backend, not MemorySSA
+
+**Choice: stage 4c contract selection is a backend analysis inside
+the allocator pass over the virtual MI — address provenance over
+the VOP DAG (frame object / global object / unknown base, static
+offset when known), frame-escape analysis, CFG dominance and
+reachability, and exact STA offsets from the first schedule —
+not an IR MemorySSA query. The GISel pipeline preserves no
+MemorySSA to the MachineFunction, the selector has already
+discarded MMO alias information into VOPs, and the final
+descriptor stream contains slot, gap-template, and frame-lowering
+accesses MemorySSA never sees; dep/link/frontier facts are
+scheduling facts about that stream, so the proof substrate must
+be too. Volatile or nonzero-address-space accesses (carried in
+the VOP aux) are barriers: unknown mode, class 0, no reuse, and a
+may-alias volatile store defeats every stronger proof. Atomic
+accesses remain selector barriers. §5.2's "MemorySSA-driven"
+wording is superseded by this equivalent backend analysis; the
+proof standard (D7 static proof only) is unchanged.**
+
+Alternatives: (a) Thread MemorySSA through GISel into the
+allocator — rejected: it still cannot see slot/gap/frame
+descriptors or STA positions, so a second backend proof layer
+would be needed anyway, and the IR clobber answer would need
+re-validation against the scheduled stream. (b) Annotate VOPs in
+the selector from MMO alias scopes — rejected: alias scopes do
+not give per-byte sole-producer or path-invariant STA distance,
+which are the actual proof obligations.
+
+### 75. Two-phase schedule: descriptor order fixed, phases relaxed
+
+**Choice: each segment is scheduled twice. The first schedule is
+the 4b serial-phase schedule; it fixes descriptor allocation
+order and STA/LDA counts. Contract analysis runs over the first
+schedules. The second schedule must allocate descriptors in
+exactly that order (descriptor keys: user, slot load/store,
+capture/publish stack) but places phases by operand readiness
+under per-hand ordinal order only — cross-hand/cross-kind phase
+serialisation is broken. A load consumer is gated on contract
+resolution readiness: none on its address phase, guaranteed on
+the named store's phases, chained on the walk stores' phases,
+unknown on all older in-segment user store phases and older load
+resolutions recursively. Segments whose first schedule
+relay-homed a value keep the first schedule (serial phases, reuse
+address phases removed, equalisation pads inserted), because
+re-relaying could insert or remove a store descriptor the
+analysis counted; relay homing is forbidden in the second
+schedule, and a second-schedule failure escalates through the
+existing layered fallback and re-analyses. Descriptor allocation
+is early (address-computation start; reuse descriptors need no
+address value), and window pressure (pending window value slack
+≤ 8) makes consumers/phases win over new descriptors, with the
+existing remedy ladder relaying/homing before window expiry.**
+
+Alternatives: (a) Analyse, then schedule once with contract
+constraints — rejected: dep/link/anchor arithmetic needs exact
+STA positions, which only a completed schedule gives; iterating
+to a fixpoint is the two-phase form without the invariant that
+makes it exact. (b) Relax descriptor order too — rejected:
+anchor/frontier snapshots are allocation-order facts; freeing
+them invalidates every proof for no measured need.
+
+### 76. Frame-private class 15; escaping-store class rule
+
+**Choice: under contract selection, allocator/frame-lowering
+frame-slot, incoming/outgoing, LR/vararg-save, and frame-object
+stores take reserved alias class 15 and no chained load walks
+them; user alias classes are 1–14, class 0 global/unknown,
+class 15 frame-private (still ≤ 16 classes). The VA_START store
+through the va_list pointer stays class 0. An unknown-address,
+volatile, gap-template, or fallback store is class 0 (the ABI
+escape rule). A known-object store takes its may-alias component
+class even if the object escapes, because unknown accesses that
+may alias it are class 0 and the chained dual walk `k ∪ 0`
+visits them; bridging known accesses merge components by
+union-find, and an unknown store bridges through class 0 rather
+than merging all components. Components beyond 14 merge to
+class 0, largest store-count components first. Contract-off and
+`-dagger-alloc=off` keep every store class 0, byte-for-byte the
+baseline/bisection form.**
+
+Alternatives: (a) Frame stores class 0 — rejected: every chained
+walk would visit slot stores and link arithmetic would span
+allocator-internal traffic, defeating most chained proofs for
+no semantic gain; frame privacy is provable (non-escaped frame
+objects are disjoint from user accesses, and slot objects are
+never address-taken by user code). (b) Escaping known-object
+stores class 0 — rejected: it collapses every global component
+into class 0 although the dual walk already covers the escape
+channel.
+
+### 77. Store link truncation
+
+**Choice: a store's link points to the newest same-class
+dominating predecessor with no same-class store possibly between
+and STA distance 1–63; otherwise the link is 0 (truncated). A
+chained load may follow a truncated link only if its proof stops
+before needing it — static full coverage by the visited walk, or
+proven exhaustion (every may-alias may-precede store visited).
+The link field alone may therefore truncate where every admitted
+chained walk stops before following it; the contract checker
+re-walks dep/link arithmetic and the checked simulator validates
+each admitted walk's producer identity.**
+
+Alternatives: (a) Require untruncated chains to the class head —
+rejected: one distant or non-dominating store would poison every
+later chained load in the class although most walks stop at
+full coverage long before. (b) Link to nearest may-precede store
+without dominance — rejected: the frontier snapshot and link
+target must be path-invariant, or the walk visits a store that
+did not execute on this path.
+
+### 78. STA/LDA equalisation regions; conditional branch+PAD form
+
+**Choice: STA offsets are (region, value); dep/link distances are
+exact only within a region. At a join whose predecessor exits
+share a region with spread ≤ 64 and no fallback predecessor,
+shorter paths are equalised with PAD 14 nulls; otherwise the
+join starts a new region and cross-join proofs downgrade. Loop
+headers start a per-iteration region; multiple latches are
+equalised to the maximum per-iteration STA count. A call,
+unknown-count gap, or fallback segment starts a new region.
+Same-iteration producer/load distances are exact; loop-carried
+guaranteed/chained proofs largely downgrade unless same-iteration
+or full-coverage proof applies — a recorded 4d limitation.
+Conditional memory (O12) is the allocator form of branch+PAD:
+the existing CFG branch plus PAD 14 STA equalisation on the
+short path for conditional stores, and PAD 13 LDA equalisation
+on the non-load predecessor of a load-result phi for conditional
+loads. It is not a CFG transform to descriptor+PAD+select inside
+one block; the measured overhead is recorded in the stage 4c
+record for the O12 reopening.**
+
+Alternatives: (a) PAD 13 at every join — rejected: window values
+do not cross segments as window values, so only the
+conditional-load phi pattern needs LDA invariance. (b) Runtime
+versioning for loop-carried producers — rejected by D7 (static
+proof only in 4c).
+
+### 79. Reuse+offset restrictions; contract-off scope
+
+**Choice: reuse binds only the immediately preceding same-kind
+descriptor in final descriptor order within the same segment
+(restart at block boundaries and segment gaps; a slot/capture/
+publish descriptor breaks the chain), same base object, both
+static offsets known, difference −256..+255, neither volatile.
+The address computation still schedules; only the address phase
+is saved (dead address-computation elimination is not attempted
+after fiber formation). Reuse and phase relaxation remain enabled
+under `-dagger-alloc-contract=off`, because they are descriptor
+scheduling, not contract mode selection; contract-off is
+unknown-mode/class-0/no-equalisation-pads only, and
+`-dagger-alloc=off` is unchanged.**
+
+Alternatives: (a) Cross-segment reuse within a block — rejected:
+segment gaps contain descriptor traffic the ordinal proof would
+have to span, and the ISA restarts reuse at block boundaries
+regardless. (b) Contract-off also disables reuse/relaxation —
+rejected: bisection should isolate mode selection, the new
+soundness surface, not the scheduling form.
+
+### 80. Producer-identity restrictions: partial cover and walk exhaustion
+
+**Choice: guaranteed partial cover (producer covers some bytes,
+memory the rest) is admitted only for a non-escaped frame object
+with no older in-function may-alias producer and no gap clobber;
+for an accessible object a caller store may be the uncovered
+bytes' producer, which is unprovable in-function and would fail
+the checked simulator's producer-identity comparison even when
+the bytes coincide. Symmetrically, a chained walk that exhausts
+without static full coverage is admitted only for a non-escaped
+frame object; accessible-object chained loads require static
+full coverage by the visited walk. Any gap may-store preceding a
+load defeats chained regardless of accessibility, since the
+class-0 frontier may point at the gap store. None mode keeps the
+§5.2 proof standard in-function (no may-alias store, gap clobber,
+or call may precede an accessible load); none is not
+checked-simulator verified (ruling 73) and its bytes are the
+memory image, into which caller stores have committed by the
+call drain.**
+
+Alternatives: (a) Admit partial/exhausted forms on byte-equality
+reasoning — rejected: ruling 73 deliberately checks producer
+identity, and a proof that only establishes bytes is exactly
+the false sole-producer claim D7/D11 exist to catch. (b) Require
+full coverage for frame objects too — rejected: frame privacy
+plus in-function older-producer absence is a complete proof
+there; no caller store can name the object.
+
+### 81. Contract flag and corruption mode
+
+**Choice: `-dagger-alloc-contract=on|off` (default on) disables
+contract selection for bisection: unknown mode, class 0, no
+STA/LDA equalisation pads, frame stores class 0. A third
+corruption mode `-dagger-alloc-corrupt=contract` corrupts an
+LDOP.X dep or STOP.X link (else flips an LDOP16 unknown to
+guaranteed); the contract checker must reject it and execution
+succeeds via fallback, joining the distance/ordinal corruption
+tests.**

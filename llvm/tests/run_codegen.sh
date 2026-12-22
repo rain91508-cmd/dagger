@@ -27,7 +27,7 @@ for t in arith fib args varargs mem indirect libcalls; do
     $TMP/crt0.o $TMP/$t.o $TMP/libc.o -o $TMP/$t.elf
   if [ -x "$EMU" ]; then
     set +e
-    $EMU -e $TMP/$t.elf
+    DAGGER_CHECK_CONTRACT=1 $EMU -e $TMP/$t.elf
     rc=$?
     set -e
     if [ $rc -ne 0 ]; then

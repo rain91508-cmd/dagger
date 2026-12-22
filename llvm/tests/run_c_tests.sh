@@ -31,7 +31,7 @@ run_test() {
     -o $TMP/$1.elf
   if [ -x "$EMU" ]; then
     set +e
-    out=$($EMU -e $TMP/$1.elf)
+    out=$(DAGGER_CHECK_CONTRACT=1 $EMU -e $TMP/$1.elf)
     rc=$?
     set -e
     if [ $rc -ne 0 ]; then
@@ -58,6 +58,8 @@ for opt in -O2 -O0; do
   run_test mem $opt ""
   run_test fp $opt ""
   run_test abi $opt "abi ok -42 123456789 3.250 %"
+  # Stage 4c conditional-access kernel (O12 branch+PAD, both paths).
+  run_test condmem $opt ""
 done
 
 echo "ALL C TESTS PASS"

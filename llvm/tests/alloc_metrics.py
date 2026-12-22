@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DAGGER Phase 4 stage 4b density metrics (design section 7.3).
+"""DAGGER Phase 4 stage 4c density metrics (design section 7.3).
 
 Compiles the C/IR test corpus allocated and with -dagger-alloc=off
 (memory-home baseline, ruling D2), measures static text bytes,
@@ -68,7 +68,8 @@ def compile_corpus(tmp, alloc):
                     if "=" in kv:
                         k, v = kv.split("=", 1)
                         if v.lstrip("-").isdigit():
-                            if k.startswith("max_") or k == "fibers_max":
+                            if (k.startswith("max_") or k.endswith("_max")
+                                    or k == "classes_used"):
                                 stats[k] = max(stats.get(k, 0), int(v))
                             else:
                                 stats[k] = stats.get(k, 0) + int(v)
@@ -94,10 +95,50 @@ def compile_corpus(tmp, alloc):
     return results, stats
 
 
+def measure_functions(obj):
+    out = run(f"{BIN}/llvm-objdump -d {obj}").stdout
+    fns, cur = {}, None
+    for line in out.splitlines():
+        m = re.match(r"^[0-9a-f]+ <([^>]+)>:", line)
+        if m:
+            cur = m.group(1)
+            fns[cur] = [0, 0]
+            continue
+        m = re.match(r"\s*[0-9a-f]+:\s+((?:[0-9a-f]{2} )+)\s", line)
+        if m and cur:
+            fns[cur][0] += 1
+            fns[cur][1] += len(m.group(1).split())
+    return fns
+
+
+def condmem_overhead(tmp):
+    """O12: conditional vs unconditional access, allocated + baseline."""
+    lines = ["", "Conditional-access overhead (condmem.c, O12 branch+PAD):"]
+    for opt in ("-O2", "-O0"):
+        per = {}
+        for alloc in ("on", "off"):
+            obj = f"{tmp}/condmem-{alloc}{opt}.o"
+            run(f"{BIN}/clang -target {TRIPLE} -ffreestanding -nostdlib "
+                f"-Illvm/runtime {opt} -fno-builtin "
+                f"-mllvm -dagger-alloc={alloc} "
+                f"-c llvm/tests/condmem.c -o {obj}")
+            per[alloc] = measure_functions(obj)
+        for cond, uncond in (("cond_store", "uncond_store"),
+                             ("cond_load", "uncond_load")):
+            a, u = per["on"][cond], per["on"][uncond]
+            b, bu = per["off"][cond], per["off"][uncond]
+            lines.append(f"  {opt} {cond}: alloc {a[0]} insns/{a[1]} B "
+                  f"(overhead +{a[0]-u[0]} insns/+{a[1]-u[1]} B vs "
+                  f"{uncond}); baseline {b[0]} insns/{b[1]} B "
+                  f"(overhead +{b[0]-bu[0]} insns/+{b[1]-bu[1]} B)")
+    return lines
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         alloc, stats = compile_corpus(tmp, "on")
         base, _ = compile_corpus(tmp, "off")
+        condmem_lines = condmem_overhead(tmp)
     print("| corpus | insns alloc | insns base | bytes alloc | bytes base "
           "| B/insn alloc | B/insn base |")
     print("|---|---:|---:|---:|---:|---:|---:|")
@@ -160,12 +201,44 @@ def main():
           f"call_live_across_remat={stats.get('call_live_across_remat',0)}")
     fb = (stats.get("value_fallback", 0) + stats.get("block_fallback", 0)
           + stats.get("function_fallback", 0))
+    modes = {m: stats.get(f"mode_{m}", 0)
+             for m in ("none", "unknown", "guaranteed", "chained")}
+    loads = max(sum(modes.values()), 1)
+    print("  contract mode distribution (user loads): " + " ".join(
+        f"{m}={modes[m]} ({100*modes[m]/loads:.1f}%)" for m in modes)
+        + f" of {sum(modes.values())}")
+    print(f"  store classes: class0={stats.get('store_class0',0)} "
+          f"classn={stats.get('store_classn',0)} "
+          f"classes_used_max={stats.get('classes_used',0)} "
+          f"overflow={stats.get('class_overflow',0)}")
+    lead_n = max(stats.get("desc_lead_count", 0), 1)
+    print(f"  descriptor lead: avg={stats.get('desc_lead_sum',0)/lead_n:.2f} "
+          f"max={stats.get('desc_lead_max',0)} over {lead_n} phases; "
+          f"max_window_dist={stats.get('max_window_dist',0)}")
+    print(f"  reuse: loads={stats.get('reuse_loads',0)} "
+          f"stores={stats.get('reuse_stores',0)} "
+          f"chain_max={stats.get('reuse_chain_max',0)} "
+          f"dep_max={stats.get('dep_max',0)} "
+          f"walk_max={stats.get('walk_max',0)}")
+    print(f"  equalisation pads: sta={stats.get('sta_pad_amount',0)} "
+          f"lda={stats.get('lda_pad_amount',0)} "
+          f"cond_load={stats.get('cond_load_pads',0)} "
+          f"phase_relax_skipped={stats.get('phase_relax_skipped',0)}")
+    print(f"  downgrades to unknown: "
+          f"noproof={stats.get('downgrade_noproof',0)} "
+          f"dep={stats.get('downgrade_dep',0)} "
+          f"callgap={stats.get('downgrade_callgap',0)} "
+          f"link={stats.get('downgrade_link',0)} "
+          f"volatile={stats.get('downgrade_volatile',0)} "
+          f"class={stats.get('downgrade_class',0)}")
     print(f"  fallback_events={fb} "
           f"(reach={stats.get('fb_reach',0)} fiber={stats.get('fb_fiber',0)} "
           f"join={stats.get('fb_join',0)} "
           f"loopdrift={stats.get('fb_loopdrift',0)} "
           f"window={stats.get('fb_window',0)} "
           f"cursor={stats.get('fb_cursor',0)})")
+    for line in condmem_lines:
+        print(line)
 
 
 if __name__ == "__main__":

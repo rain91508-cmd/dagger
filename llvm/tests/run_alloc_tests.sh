@@ -1,5 +1,6 @@
 #!/bin/sh
-# DAGGER Phase 4 stage 4a directed allocator tests (design section 7.2):
+# DAGGER Phase 4 directed allocator tests (design section 7.2;
+# stage 4a/4b mechanisms plus stage 4c memory-contract tests):
 # reach exhaustion forcing relay, fiber exhaustion forcing false
 # chaining (-mattr=+fibersN, ruling D3), distance/ordinal checker
 # corruption tests, and the -dagger-alloc=off baseline. Run on whss5
@@ -22,7 +23,9 @@ run_elf() {
     $TMP/crt0.o "$1" $TMP/libc.o -o $TMP/test.elf
   if [ -x "$EMU" ]; then
     set +e
-    $EMU -e $TMP/test.elf
+    # Allocated output must satisfy the memory contract under the
+    # checked simulator (D11); baseline unknown-mode is unchecked.
+    DAGGER_CHECK_CONTRACT=1 $EMU -e $TMP/test.elf
     rc=$?
     set -e
     if [ $rc -ne 0 ]; then
@@ -374,5 +377,147 @@ fail:
 EOF
 echo "== 4b loop phis live across recursive call =="
 run_both $TMP/loopcall.ll loopcall 'call_live_across_homed=[1-9]'
+
+# --- Stage 4c memory-contract directed tests ---
+# Guaranteed forwarding (dep=1 past a disjoint store) + none-mode
+# load before any store; chained dual walk past an unknown-address
+# store (both aliasing outcomes); reuse+offset field access;
+# conditional store/load branch+PAD equalisation (both paths).
+cat > $TMP/guaranteed.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 0
+@h = global i64 0
+@z = global i64 42
+define i64 @main() {
+entry:
+  %z = load i64, ptr @z
+  store i64 11, ptr @g
+  store i64 22, ptr @h
+  %v = load i64, ptr @g
+  %s = add i64 %v, %z
+  %ok = icmp eq i64 %s, 53
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4c guaranteed forwarding + none =="
+run_both $TMP/guaranteed.ll guaranteed 'mode_guaranteed=[1-9].*mode_none=[1-9]|mode_none=[1-9].*mode_guaranteed=[1-9]'
+
+cat > $TMP/chained.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 0
+@h = global i64 0
+define i64 @f(ptr %q, i64 %v) {
+entry:
+  store i64 11, ptr @g
+  store i64 %v, ptr %q
+  %r = load i64, ptr @g
+  ret i64 %r
+}
+define i64 @main() {
+entry:
+  %a = call i64 @f(ptr @g, i64 99)
+  %b = call i64 @f(ptr @h, i64 55)
+  %ok1 = icmp eq i64 %a, 99
+  %ok2 = icmp eq i64 %b, 11
+  %ok = and i1 %ok1, %ok2
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4c chained alias class (dual walk) =="
+run_both $TMP/chained.ll chained 'mode_chained=[1-9]'
+
+cat > $TMP/reuse.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@s = global [4 x i64] zeroinitializer
+define i64 @main() {
+entry:
+  %p0 = getelementptr inbounds [4 x i64], ptr @s, i64 0, i64 0
+  %p1 = getelementptr inbounds [4 x i64], ptr @s, i64 0, i64 1
+  %p2 = getelementptr inbounds [4 x i64], ptr @s, i64 0, i64 2
+  store i64 10, ptr %p0
+  store i64 20, ptr %p1
+  store i64 30, ptr %p2
+  %a = load i64, ptr %p0
+  %b = load i64, ptr %p1
+  %c = load i64, ptr %p2
+  %s1 = add i64 %a, %b
+  %s2 = add i64 %s1, %c
+  %ok = icmp eq i64 %s2, 60
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4c reuse+offset field access =="
+run_both $TMP/reuse.ll reuse 'reuse_loads=[1-9].*reuse_stores=[1-9]|reuse_stores=[1-9].*reuse_loads=[1-9]'
+
+cat > $TMP/condmem.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 5
+@h = global i64 0
+define i64 @f(i64 %c) {
+entry:
+  %cond = icmp ne i64 %c, 0
+  br i1 %cond, label %then, label %else
+then:
+  store i64 7, ptr @h
+  %v = load i64, ptr @g
+  br label %join
+else:
+  br label %join
+join:
+  %p = phi i64 [%v, %then], [3, %else]
+  %w = load i64, ptr @h
+  %s = add i64 %p, %w
+  ret i64 %s
+}
+define i64 @main() {
+entry:
+  %a = call i64 @f(i64 1)
+  %b = call i64 @f(i64 0)
+  %ok1 = icmp eq i64 %a, 12
+  %ok2 = icmp eq i64 %b, 10
+  %ok = and i1 %ok1, %ok2
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4c conditional store/load branch+PAD =="
+run_both $TMP/condmem.ll condmem 'sta_pad_amount=[1-9].*lda_pad_amount=[1-9]|lda_pad_amount=[1-9].*sta_pad_amount=[1-9]'
+
+echo "== 4c contract-off bisection (unknown-only) =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc-contract=off \
+  -dagger-alloc-stats -filetype=obj $TMP/chained.ll \
+  -o $TMP/contractoff.o 2> $TMP/contractoff.stats
+cat $TMP/contractoff.stats
+grep -Eq 'mode_guaranteed=0' $TMP/contractoff.stats && \
+grep -Eq 'mode_chained=0' $TMP/contractoff.stats && \
+grep -Eq 'mode_none=0' $TMP/contractoff.stats && \
+grep -Eq 'store_classn=0' $TMP/contractoff.stats || {
+  echo "FAIL: contract-off not unknown-only"; exit 1; }
+run_elf $TMP/contractoff.o contract-off
+
+echo "== 4c checker corruption: contract =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs \
+  -dagger-alloc-corrupt=contract -dagger-alloc-stats \
+  -filetype=obj $TMP/guaranteed.ll -o $TMP/corrupt3.o \
+  2> $TMP/corrupt3.stats
+cat $TMP/corrupt3.stats
+grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt3.stats || {
+  echo "FAIL: contract corruption not rejected"; exit 1; }
+run_elf $TMP/corrupt3.o corrupt-contract
 
 echo "ALL ALLOC TESTS PASS"
