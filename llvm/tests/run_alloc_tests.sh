@@ -765,7 +765,7 @@ sed 's/call i64 @pure(i64 1)/call void @writer(ptr @h)/; s/%r = //' $TMP/summary
 echo "== 6.3 writer of other global (none) =="
 run_both $TMP/summary2.ll summary-other 'mode_none=[1-9]'
 
-sed 's/call i64 @pure(i64 1)/call void @writer(ptr @g)/; s/%r = //' $TMP/summary.ll > $TMP/summary3.ll
+sed 's/call i64 @pure(i64 1)/call void @writer(ptr @g)/; s/%r = //; s/icmp eq i64 %v, 42/icmp eq i64 %v, 7/' $TMP/summary.ll > $TMP/summary3.ll
 echo "== 6.3 writer of this global (downgrades) =="
 run_both $TMP/summary3.ll summary-this 'mode_unknown=[1-9]'
 
