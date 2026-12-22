@@ -1,11 +1,15 @@
-# LLVM backend — DAGGER MC layer (Phase 2)
+# LLVM backend — DAGGER MC layer (Phase 2) + codegen design (Phase 3)
 
-Status: MC layer complete, 2026-12-22 (chunks 1-5). The Sail model (`sail/`) is
-the semantic oracle; this note records the LLVM fork, build recipe,
-assembly syntax choices, and parity evidence. Encoding spec:
+Status: MC layer complete, 2026-12-22 (chunks 1-5); Phase 3 codegen
+design recorded 2026-12-22 (chunk 1, docs only — skeleton
+implementation follows). The Sail model (`sail/`) is the semantic
+oracle; this note records the LLVM fork, build recipe, assembly
+syntax choices, parity evidence, and the Phase 3 design including
+calling-convention ABI v1 and crt0 obligations. Encoding spec:
 `isa-encoding.md` (§8 MC notes). Ambiguity rulings 31–33 cover the
-choices this phase had to make (triple, ELF machine/relocations,
-syntax details §8.2 left open).
+Phase 2 choices (triple, ELF machine/relocations, syntax details
+§8.2 left open); rulings 34–39 cover Phase 3 (ISel framework,
+skeleton allocation, ABI v1, memory contract, crt0, data layout).
 
 ## Fork and build
 
@@ -123,3 +127,348 @@ syntax, never opcode arithmetic. The MC lexer keeps `.` inside
 identifiers, so `h<hand>.<dist>` arrives as one token and dotted
 mnemonics need no rejoining. Instruction size by length code is
 {2,4,6,8}, not a power-of-two shift.
+
+## Phase 3 — codegen design (skeleton)
+
+Status: design recorded 2026-12-22 (chunk 1, docs only; no LLVM
+code yet). Synthesized from three evaluations of ISel framework,
+allocation policy, and calling convention; the choices and the
+alternatives evaluated are rulings 34–39 in
+`ambiguity-rulings.md`. Phase 3 goal is a correct skeleton:
+C compiled through LLVM, linked with a hand-written crt0, running
+on the Sail model. Density (fibers, lanes, hands as storage,
+contract selection, prefetch streams) is Phase 4; nothing in the
+skeleton may paint Phase 4 into a corner, and nothing in Phase 4
+may require re-deciding the ABI pinned here.
+
+### Instruction selection: GlobalISel, stateful selector (ruling 34)
+
+GlobalISel with a hand-written, stateful C++ instruction selector
+that emits final-form instructions directly: placement, hand,
+distance, descriptor kind/mode/class fields are all packed
+immediates chosen by the selector, exactly as the MC layer already
+encodes them. No virtual register survives selection, so register
+allocation is a no-op and there is no post-RA fixup pass. The
+selector owns the only state that matters — cursor position,
+hand write counters within the current template, descriptor/phase
+ordinal pairing — because that state is precisely what no LLVM
+framework models.
+
+SelectionDAG, FastISel, and a custom IR-to-asm bypass were
+evaluated and rejected (ruling 34): SelectionDAG forces fictional
+physical registers with post-RA distance fixing, loop-invariant
+distance drift is unfixable post-RA, and its scheduler reorders
+hostile to descriptor/phase ordinal pairing; TableGen patterns
+are unusable under any framework because distance state is
+inexpressible in them.
+
+Consequences that are part of the design, not accidents:
+
+- TableGen patterns are not used for selection (distance state is
+  inexpressible in patterns under any framework); TableGen keeps
+  its Phase 2 role: opcode enumeration, sizes, operand counts.
+- No scheduling or reordering pass may run after selection.
+  Descriptor/phase ordinal pairing and distance binding are
+  program-order facts; a scheduler that moves an instruction
+  across a descriptor or a publication breaks semantics silently.
+  The pass pipeline is: IR → legalizer → selector (final form) →
+  asm printer. Machine-scheduler, post-RA scheduling, and
+  peephole passes that reorder are disabled/absent.
+- The legalizer, call lowering, frame lowering, and MC layer are
+  the durable parts. Phase 4 changes the selector's allocation
+  policy, not the framework around it.
+
+### Skeleton allocation: memory-home, lane 0 fiber 0 (ruling 35)
+
+Every virtual register gets a frame slot. Execution is pinned to
+lane 0, fiber 0 (`setf 0.0` at every block entry and after every
+call, so cursor state never needs reasoning about). Each operation
+is a fixed template:
+
+1. load each operand fresh from its frame slot (descriptor +
+   address phase; result read from the load-result window);
+2. compute into hand 1 (`DUAL &h1`);
+3. store the result to its frame slot (descriptor + address +
+   data phases).
+
+All distances inside a template are template-local constants —
+the template's own write sequence is fixed, so every distance is
+known when the template is written, not computed from context.
+There is no PAD, no cross-block hand state, and no value whose
+location depends on the path taken: joins and loops are trivially
+correct because every value's home is its slot, and a loop
+iteration is indistinguishable from straight-line code. Calls fit
+the same shape: live-across values are already in slots.
+
+This is deliberately the degenerate policy inside the GISel
+selector. It is slow and dense in memory traffic, and that is
+accepted: correctness of the whole pipeline (legalizer, call
+lowering, frame, MC, crt0, Sail execution) is what Phase 3
+proves. Phase 4 relaxes the policy — values resident in hands and
+fibers, distances by construction, PAD equalisation, contract
+selection — inside the same selector.
+
+### Memory contract: unknown mode, class 0 (ruling 37)
+
+Every load the skeleton emits is mode **unknown**; every store is
+alias class **0** (global). Descriptor and its phases are emitted
+atomically in program order — no other descriptor or phase
+interleaves inside a template's memory operation. Unknown mode
+waits for the store drain to its anchor, so a load always observes
+every older store regardless of address aliasing: correct for all
+pointer behaviour the IR allows, with no alias analysis in the
+selector. Guaranteed-mode forwarding and nonzero alias classes
+are Phase 4 contract selection, adopted only with the tracking
+that makes them provably exact.
+
+### Data layout (ruling 39)
+
+    e-m:e-p:64:64-i64:64-i128:128-n64-S128
+
+Little-endian, ELF name mangling, 64-bit pointers, i64/i128
+natural alignment, i64 the native integer width, 128-bit stack
+alignment (the ABI's 16-byte SP alignment below). To be verified
+against the backend as implemented; any correction is a new
+ruling, not a silent edit, once compiled objects exist.
+
+## Calling convention ABI v1 (ruling 36)
+
+This is the pinned ABI. It is a toolchain/platform convention in
+the same sense as rulings 31–33, but unlike them it is
+load-bearing for every compiled object: changing it after Phase 3
+invalidates crt0, libc, and every test binary, so it is specified
+in full here.
+
+### Boundary state
+
+- A call boundary is pinned to **lane 0, fiber 0**. The caller
+  executes `setf 0.0` before publishing arguments if there is any
+  chance the cursor is elsewhere (the skeleton is always there;
+  Phase 4 code must return to the boundary state to call).
+- The argument/return mailbox is **lane 0 hand 0**, read at the
+  callee entry / caller resume point by distance: slot *i* is
+  `h0.i`.
+- **No hand, fiber, or load-window value survives a call.** Every
+  hand of every lane, every fiber register, and the load-result
+  window are caller-saved in the strongest sense: dead at the
+  boundary. A caller that needs a value after the call keeps it in
+  memory (the skeleton: its frame slot). There are no callee-saved
+  hands and no callee-saved fiber registers.
+- The callee preserves: **SP** (returns with SP as at entry),
+  **LR** (see below), **pfsp balance** (descriptor-stack depth as
+  at entry; PUSH/POP inside the callee balance), **TLS** pointer,
+  **tvec**, and **frm** discipline (the callee does not change the
+  rounding mode, or restores it before returning). fflags are not
+  preserved. Anything else the callee uses, it may clobber.
+
+### Argument and return slots
+
+- LP64, little-endian. `long double` is `double` (64-bit).
+- Arguments are assigned **64-bit slots** in order, unified across
+  integer, pointer, and floating-point: there is no separate FP
+  slot sequence. A scalar ≤ 64 bits takes one slot. An aggregate
+  ≤ 8 bytes takes one slot, ≤ 16 bytes two slots (little-endian
+  byte order within/between slots, as if the aggregate's bytes
+  were loaded into the slot sequence). An aggregate > 16 bytes is
+  passed by pointer to a caller-made copy; the pointer takes one
+  slot.
+- Returns mirror arguments: ≤ 16 bytes in return slots (below);
+  > 16 bytes via a hidden **sret** pointer in slot 0 (shifting
+  the explicit arguments by one slot), and the callee returns
+  that same sret pointer in `h0.0`.
+- Sub-64-bit integer arguments are extended by the caller to the
+  full slot (sign- or zero-extension per the argument type's
+  signedness, as the IR states it); the callee may assume the
+  whole slot. A `float` argument occupies the low 32 bits of its
+  slot with the high 32 bits zero. `double` occupies the whole
+  slot bit pattern.
+
+### Mailbox publication: descending, slot 0 is the anchor
+
+Slots 0–7 travel in the mailbox. The caller publishes them in
+**descending slot order — slot 7 first, slot 0 last** — so at the
+call instruction slot *i* sits at hand-0 distance *i* (`h0.0` is
+slot 0, `h0.7` is slot 7), regardless of how many slots the call
+actually uses: a 3-slot call publishes slot 2, then slot 1, then
+slot 0, and they land at distances 2, 1, 0. This mirrors the
+ECALL ABI's fixed-distance principle (§7.12: number last at
+distance 0, arguments at fixed distances) without ECALL's dummy
+number slot — slot 0 itself is the anchor publication.
+
+- Publication is **atomic with respect to hand 0**: no other
+  hand-0 write (no other DUAL &h0, no mailbox publication, no
+  ECALL sequence) may interleave between the first descending
+  publication and the call. The distances are only the ABI
+  distances if nothing else writes hand 0 in between.
+- The callee executes `setf 0.0` at entry and **captures its
+  mailbox arguments before writing hand 0** for any purpose
+  (capturing into frame slots in the skeleton). The first hand-0
+  write shifts every slot's distance; arguments not yet captured
+  are lost.
+- Returns publish the same way, descending: return slot 1 (if
+  any) first, return slot 0 last, so the caller reads `h0.0` /
+  `h0.1` at the resume point. A void return publishes nothing;
+  the caller must not read the mailbox.
+- Slots ≥ 8 travel on the stack: slot *i* (i ≥ 8) is at
+  `[SP_entry + (i−8)×8]`, where SP_entry is SP at the call /
+  callee entry. The caller stores them there before the call
+  (they are part of the caller's outgoing area, below).
+
+### Stack and frame
+
+- SP grows down. SP is **16-byte aligned at every call and at
+  function entry**. No red zone: memory below SP is not the
+  callee's to use until it moves SP. No frame pointer.
+- Frame layout, from SP_entry downward:
+
+      [SP_entry + …]   incoming stack arguments (slots ≥ 8)
+      SP_entry − 64    vararg save area (64 bytes, variadic fns)
+                       saved LR (non-leaf functions)
+                       spills + locals (skeleton: every vreg slot)
+      SP (after adj.)  outgoing area: stack slots for calls made
+                       from this frame, sret/aggregate copies
+
+  The outgoing area is sized for the largest call the function
+  makes and is part of the fixed frame; SP moves once in the
+  prologue and once in the epilogue.
+- **LR**: a non-leaf function saves LR in its frame in the
+  prologue and restores it with SETLR in the epilogue (LR is
+  restored by SETLR, never by a destination field, §7.12). A leaf
+  function need not save it. The call instruction writes LR; the
+  return jumps through it.
+- **Fixed frames only.** VLA and dynamic `alloca` are rejected by
+  the skeleton with a diagnostic, not miscompiled. (The ABI does
+  not forbid them forever; a future dynamic-SP discipline needs
+  its own ruling because it interacts with the outgoing area and
+  stack-argument addressing.)
+
+### Varargs
+
+- Variadic arguments use the same unified slot assignment; there
+  is no FP-specific vararg handling (FP arguments are ordinary
+  slots, defined here and implemented in the skeleton transport —
+  not deferred).
+- `va_list` is a plain `void*` pointing at the next argument
+  slot. A variadic callee copies mailbox slots 0–7 into its
+  64-byte save area at `[SP_entry−64, SP_entry)`, which is
+  contiguous with the incoming stack arguments at
+  `[SP_entry, …)`: the save area plus stack arguments form one
+  contiguous slot array. `va_start` therefore yields
+  `SP_entry − 64 + named×8` for any number of named slots —
+  inside the save area when named ≤ 8, inside the stack
+  arguments when named > 8, by the same formula.
+- `va_arg` reads the slot at the pointer and advances by 8,
+  interpreting the slot per the requested type (sub-64 and float
+  readings follow the extension rules above). Aggregates > 16
+  bytes arrive as pointers, as in fixed calls.
+
+### Tail calls
+
+The ABI permits tail calls: the mailbox/stack layout is reusable
+when the tail call's slot count fits the incoming layout, and
+nothing in the boundary state forbids it. The skeleton does not
+implement them (a tail call compiles to an ordinary call +
+return); `musttail` is rejected with a diagnostic rather than
+silently de-optimised.
+
+## crt0 obligations (ruling 38)
+
+crt0 is hand-written assembly plus a linker script, assembled and
+linked with the Phase 2 MC layer/lld. Before calling `main` it
+must establish every piece of state the ABI and ISA assume,
+because reset state (§7.9: SP = LR = TLS = 0, pfsp = pflimit = 0)
+satisfies none of it:
+
+1. `setf 0.0` — cursor at lane 0, fiber 0.
+2. SP := `__stack_top` (LI + SETSP), 16-byte aligned.
+3. Zero `.bss` (`__bss_start`..`__bss_end`).
+4. TLS: copy the `.tdata` template to the TLS block, SETTLS to
+   its base; TP (the TLS pointer) is the segment base and
+   thread-local offsets are positive from it. If the program has
+   no TLS, still install a dummy block so SETTLS state is defined.
+5. Descriptor stack: WRCSR pflimit := region bottom, then WRCSR
+   pfsp := region top − 112 (the 7 window descriptors occupy
+   pfsp..pfsp+112, §7.10). Order matters: pfsp first would refill
+   the window from an unconfigured region. Until this is done,
+   PUSH/LDESC trap overflow (ruling 29) — crt0 itself must not
+   use descriptors before this step, or must sequence around it.
+6. fcsr := 0 (frm = RNE, flags clear).
+7. tvec: untouched. ECALL is the Sail syscall path (platform,
+   ruling 11); crt0 installs no trap handler.
+8. Walk `.init_array` (`__init_array_start`..`__init_array_end`),
+   calling each entry under the ABI above.
+9. Call `main(argc, argv, envp)` with envp = 0, publishing
+   mailbox slots descending (envp, argv, argc last) so argc is
+   `h0.0` at the call. argc/argv come from the platform entry
+   convention (Sail loader / future runtime); where the platform
+   supplies none, argc = 0, argv = 0.
+10. Exit: publish main's return value, then the syscall number
+    93 last (ECALL ABI, §7.12: number at `h0.0`, argument at
+    `h0.1`), ECALL. No return from exit.
+
+Linker symbols crt0 and the script agree on: `__stack_top`,
+`__bss_start`, `__bss_end`, `__init_array_start`,
+`__init_array_end`, `__heap_start` (for a future sbrk-style
+allocator). Suggested region sizes, overridable in the script:
+stack 1 MiB, descriptor stack 4 KiB. These are platform defaults,
+not ABI.
+
+## Implementation plan (Phase 3 chunks after this one)
+
+LLVM fork (`dagger` branch; user approved processing/building the
+LLVM tree 2026-12-22), under `llvm/lib/Target/DAGGER/`:
+
+- `DAGGER.td` / `DAGGERRegisterInfo.td`: minimal — no allocatable
+  register classes for the skeleton (hands/fibers stay encoded
+  fields, as in Phase 2); whatever TableGen requires to register
+  the target for codegen.
+- `DAGGERTargetMachine.{h,cpp}`, `DAGGERSubtarget.{h,cpp}`:
+  data layout (ruling 39), GISel pass pipeline with post-selection
+  reordering absent, regalloc no-op.
+- `DAGGERLegalizerInfo.{h,cpp}`: legal types/actions for the
+  skeleton (s64/s32/f32/f64 core; wider/narrower legalized or
+  libcall, each case explicit).
+- `DAGGERRegisterBankInfo.{h,cpp}`: trivial single-bank mapping;
+  banks carry no allocation meaning in the skeleton.
+- `DAGGERInstructionSelector.{h,cpp}`: the stateful selector —
+  memory-home templates, descriptor/phase emission, mailbox
+  publication/capture, `setf 0.0` discipline.
+- `DAGGERCallLowering.{h,cpp}`: ABI v1 slot assignment,
+  sret/aggregate/vararg handling, musttail/VLA rejection.
+- `DAGGERFrameLowering.{h,cpp}`: fixed frame layout above,
+  prologue/epilogue, LR save/restore via SETLR.
+- `DAGGERMCInstLower.{h,cpp}` / asm printer glue: selector output
+  to the Phase 2 MC layer unchanged.
+- CMake wiring in `llvm/lib/Target/DAGGER/CMakeLists.txt`.
+
+This repo:
+
+- `llvm/crt0/crt0.s` + `llvm/crt0/dagger.ld`: crt0 and linker
+  script per the obligations above.
+- `llvm/tests/`: extend the parity harness — compile C to asm
+  with llc, assemble/link, run on Sail, check exit code/output.
+  Directed cases per ABI feature: >8 slots, aggregates both
+  sides of 16 bytes, sret, varargs (named ≤ 8 and > 8), FP
+  slots, recursion (LR discipline), loops/joins (memory-home
+  correctness), unknown-mode aliasing (store then aliased load).
+
+## Skeleton limitations (explicit, not silent)
+
+- Single lane, single fiber, memory-home: correct, slow, no PAD,
+  no streams/prefetch, no guaranteed-mode forwarding, alias
+  class 0 only. All Phase 4 policy, none of it ABI.
+- No tail-call emission (ABI permits; `musttail` rejected), no
+  VLA/dynamic alloca (rejected), fixed frames only.
+- No exceptions/unwinding story in the skeleton (no frame
+  pointer, no CFI contract yet); setjmp/longjmp remain possible
+  via the §7.12 inventory but are libc work, not skeleton work.
+- No atomics, no FENCE emission (reserved encodings trap,
+  ruling 30; O4/O5 own ordering).
+- TLS is the crt0-installed static block with positive offsets;
+  dynamic TLS models (general-dynamic etc.) are unsupported until
+  a runtime exists to support them.
+- llc is the Phase 3 driver (`-mtriple=dagger64-unknown-elf`);
+  clang is not yet in the build, so C input goes through a host
+  clang emitting DAGGER-triple IR only once clang target support
+  exists — until then, hand-written IR / host-clang IR retargeted
+  by llc, with the data layout checked against ruling 39.

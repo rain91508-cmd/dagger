@@ -26,6 +26,11 @@ instruction.
 Rulings 31-33 were added 2026-12-22 during the LLVM MC layer
 (compiler Phase 2), under the same instruction; they are toolchain
 conventions, not ISA.
+Rulings 34–39 were added 2026-12-22 during LLVM Phase 3 chunk 1
+(codegen design + calling convention), synthesized from three
+evaluations under the same instruction; they are toolchain/platform
+conventions, not ISA, with ruling 36 (ABI v1) load-bearing for
+every compiled object.
 
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
@@ -69,6 +74,12 @@ cost; reversibility.
 | 31 | LLVM triple / target registration | dagger64-unknown-elf, experimental target on branch dagger from llvmorg-23.1.8; MC lane validation assumes 8 lanes unless -mattr=+lanesN | platform |
 | 32 | ELF e_machine / relocations | EM_DAGGER 0xDA66 provisional private value; R_DAGGER_* 0-12 RELA; lld elf64ldagger; Sail loader vendored elf.c accepts 0xDA66 | platform |
 | 33 | Assembler syntax details | Placement first operand, width by operands + .32/.48/.64 force suffixes, descriptor kind/mode names, bracket fields, .pfdesc directive; printed asm re-assembles identical | platform |
+| 34 | ISel framework | GlobalISel, stateful C++ selector emitting final-form packed-immediate instructions; no vreg survives selection, regalloc no-op, no post-selection reordering | platform |
+| 35 | Skeleton allocation | Memory-home, single lane 0 fiber 0: every vreg a frame slot, operands loaded fresh, compute into hand 1, store result; template-local distances, no PAD | platform, temporary policy |
+| 36 | Calling convention ABI v1 | Boundary lane 0 fiber 0, mailbox hand 0, no hand/fiber/window survivors; unified 64-bit slots, slots 0-7 descending publication (slot 0 anchor), slots >=8 stack, sret >16B, varargs save area, 16B-aligned SP, fixed frames | platform, pinned for compiled objects |
+| 37 | Skeleton memory contract | All loads mode unknown, all stores alias class 0, descriptor+phases atomic in program order | platform, temporary policy |
+| 38 | crt0 obligations | setf 0.0, SP=__stack_top, .bss zero, TLS copy+SETTLS (TP=base, positive offsets), pflimit then pfsp=top-112, fcsr=0, tvec untouched, init_array, main descending mailbox, exit ECALL 93 | platform |
+| 39 | Data layout | e-m:e-p:64:64-i64:64-i128:128-n64-S128, verify against backend as implemented | platform |
 
 ## Entries
 
@@ -808,3 +819,204 @@ assembler owns it. Linker relaxation for `call` — deferred, not
 rejected: it needs a reserved scratch hand convention the ABI
 has not pinned. Toolchain convention, recorded in
 `llvm-backend.md`; not ISA.
+
+### 34. ISel framework: GlobalISel with a stateful selector
+
+**Choice: GlobalISel, with a hand-written stateful C++
+instruction selector emitting final-form instructions directly**
+— placement, hand, distance, and descriptor fields packed as
+immediates by the selector, reusing the Phase 2 MC encoding. No
+virtual register survives selection; register allocation is a
+no-op; no post-RA fixup pass exists. No scheduling/reordering
+pass runs after selection, because descriptor/phase ordinal
+pairing and distance binding are program-order facts. The
+legalizer, call lowering, frame lowering, and MC layer are the
+durable framework; Phase 4 changes selector policy inside it.
+Recorded in `llvm-backend.md` (Phase 3 section).
+
+Alternatives: SelectionDAG — rejected: it forces fictional
+physical registers whose distances are only fixable after RA,
+loop-invariant distance drift is unfixable post-RA (the distance
+at a use inside a loop depends on iteration count, which no
+post-RA pass can patch), its scheduler reorders hostile to
+descriptor/phase ordinal pairing, and TableGen patterns are
+unusable either way because distance state is inexpressible in
+them — so SelectionDAG pays the fiction cost and buys nothing.
+FastISel — rejected: tied to the same register fiction, with
+fallback paths that would need the real selector anyway. Custom
+IR→asm bypass outside LLVM's frameworks — rejected: it discards
+the legalizer, call lowering, and frame machinery that are
+exactly the parts worth keeping, and Phase 4 would inherit a
+private compiler instead of a selector policy. Toolchain
+convention, not ISA; reopens only if GlobalISel proves unable to
+express a Phase 4 policy, which would be a selector-internal
+problem first.
+
+### 35. Skeleton allocation: memory-home, lane 0 fiber 0
+
+**Choice: every virtual register gets a frame slot; execution is
+pinned to lane 0, fiber 0.** Each operation loads its operands
+fresh from their slots (descriptor + phase), computes into
+hand 1 (DUAL &h1), and stores the result to its slot. Distances
+are template-local constants fixed by the template's own write
+sequence. No PAD, no cross-block hand state; `setf 0.0` at block
+entries and after calls. Joins, loops, and calls are correct by
+construction because every value's home is memory and no location
+depends on the path taken. This is the degenerate allocation
+policy inside the ruling-34 selector; Phase 4 relaxes the policy
+(hands/fibers as storage, PAD equalisation, contract selection)
+and keeps the legalizer, call lowering, frame, and MC layer.
+
+Alternatives evaluated: (a) single-fiber chain + one hand,
+distances by construction — incomplete alone: reach-32
+exhaustion and joins/loops/calls need PAD, republish, and spill
+machinery, which is precisely Phase 4 work; adopting it now
+front-loads the hardest part before the pipeline is proven.
+(b) register-class fiction + post-RA distance fixing — rejected:
+strictly more work than (d), loop drift unfixable post-RA
+(ruling 34), and Phase 4 discards the fiction entirely.
+(c) full vreg→hand-slot custom allocation — the right
+architecture, at Phase 4 size; building it as the skeleton
+conflates proving the pipeline with proving the allocator.
+(d) stack-slot-everything — chosen. A hand-1 cache variant
+(keep the last result resident, skip one reload) was also
+evaluated: it adds distance tracking across templates for
+density only, and is deferred to Phase 4 policy where the
+tracking machinery exists anyway. Toolchain convention, not
+ISA, and explicitly temporary: the ABI (ruling 36) is written so
+no skeleton policy leaks into it.
+
+### 36. Calling convention ABI v1
+
+**Choice: the ABI specified in full in `llvm-backend.md`** —
+call boundary pinned lane 0 fiber 0, mailbox lane 0 hand 0, no
+hand/fiber/load-window value survives a call (caller keeps
+live-across values in memory; callee preserves SP, LR, pfsp
+balance, TLS, tvec, frm discipline); LP64 little-endian, long
+double = double; unified 64-bit argument slots for int/FP/ptr
+(aggregate ≤ 8 B one slot, ≤ 16 B two slots, > 16 B pointer to
+caller copy; sret hidden slot 0 for > 16 B return, sret pointer
+returned in h0.0); slots 0–7 in the mailbox at hand-0 distance
+equal to slot index, published **descending** (slot 7 first,
+slot 0 last as anchor), atomically with respect to hand 0;
+callee `setf 0.0` at entry and captures arguments before writing
+hand 0; slots ≥ 8 on the stack at [SP_entry+(i−8)×8]; sub-64
+extended by caller, float in low 32 with high 32 zero; returns
+published descending (ret0 at h0.0, ret1 at h0.1); SP down,
+16-byte aligned at calls and entry, no red zone, no frame
+pointer; frame = incoming stack args / 64 B vararg save / saved
+LR / spills+locals / outgoing area; LR saved by non-leaf
+functions, restored via SETLR; varargs unified slots, va_list a
+plain void*, 64 B save area contiguous with stack arguments,
+va_start = SP_entry−64+named×8; FP arguments ordinary slots,
+defined and implemented in the skeleton transport; tail calls
+ABI-permitted, not implemented in the skeleton, musttail
+rejected; fixed frames only, VLA/alloca rejected in the
+skeleton. Descending publication mirrors the ECALL fixed-distance
+principle (§7.12: anchor last at distance 0, arguments at fixed
+distances) without ECALL's dummy number slot — slot 0 is itself
+the anchor, so a call's slot distances do not depend on its
+arity.
+
+Alternatives: ECALL-identical transport capped at 6 arguments —
+rejected: it wastes two mailbox slots to a dummy number the call
+does not need and pushes common 7–8-argument calls onto the
+stack for no semantic gain. Forward publication (slot 0 first) —
+rejected: slot distances become arity-dependent, so callee
+capture code and any hand-written assembly must know the arity
+to read slot 0, and the anchor property is lost. All-stack
+arguments — rejected: it makes the mailbox pointless at exactly
+the boundary it exists for, and every call pays store/load
+traffic the ISA provides a transport to avoid. Hand-per-argument
+(slot i in hand i) — rejected: it spends the hand space on the
+boundary, collides with the load-result window hands, and
+Phase 4 allocation would have to treat argument hands as
+reserved. Callee-saved hands/fiber registers — rejected: a
+distance-addressed rotating hand has no stable slot to preserve
+across a call whose own writes rotate it; preservation would
+mean spill/republish machinery at every boundary, which is the
+memory-home policy with extra steps. The no-survivors rule is
+the honest form: memory is the only call-surviving storage, and
+Phase 4 optimises within functions, not across this boundary.
+Platform/toolchain convention, but load-bearing: it is pinned
+for every compiled object from Phase 3 on, and changing it
+requires a new ruling plus crt0/libc/test-binary migration.
+
+### 37. Skeleton memory contract: unknown mode, class 0
+
+**Choice: every skeleton load is mode unknown, every store is
+alias class 0 (global), descriptor+phases emitted atomically in
+program order.** Unknown mode waits for the store drain to its
+anchor, so loads observe all older stores under any aliasing the
+IR permits; the selector needs no alias analysis and no
+store-tracking state.
+
+Alternatives: mode none — rejected: a none-mode load reads
+memory without waiting for older stores, so any aliased
+store→load pair through pointers is a silent miscompile; the
+skeleton would be wrong on ordinary C. Guaranteed mode where
+trivially provable (same-slot store→load in a template) —
+deferred, not rejected: it needs exactness tracking of which
+store a load names, the failure mode of getting it wrong is a
+silent wrong value, and the correctness benefit over unknown is
+zero — Sail tests already exercise guaranteed forwarding through
+hand-written code, so the mechanism is covered without the
+compiler depending on it. Guaranteed naming and nonzero alias
+classes are Phase 4 contract selection, adopted with the
+tracking that makes them provably exact. Toolchain policy, not
+ISA; the ISA contract (§7.5) is unchanged.
+
+### 38. crt0 obligations
+
+**Choice: crt0 (hand-written asm + linker script) establishes
+all runtime state before main**, in the order `llvm-backend.md`
+specifies: `setf 0.0`; SP := __stack_top via LI+SETSP; .bss
+zeroed; TLS template copied and SETTLS to the block base (TP =
+segment base, positive offsets; dummy block if no TLS);
+descriptor stack configured WRCSR pflimit := bottom then WRCSR
+pfsp := top−112; fcsr := 0; tvec untouched (ECALL remains the
+Sail syscall path); .init_array walked; main(argc, argv, envp=0)
+called with descending mailbox publication; exit via ECALL 93.
+Linker symbols __stack_top, __bss_start, __bss_end,
+__init_array_start, __init_array_end, __heap_start; suggested
+stack 1 MiB, descriptor stack 4 KiB, overridable in the script.
+
+Alternatives: rely on the Sail loader to pre-initialise state —
+rejected: reset state (§7.9) is the ISA contract, and a crt0
+that only works because the simulator set up SP/TLS/pfsp for it
+proves nothing about the platform contract and breaks on any
+other loader. Install a trap handler / take over tvec in crt0 —
+rejected for v1: ECALL-as-syscall is the platform definition
+(ruling 11), and a crt0 handler would need the full §7.11
+save/restore discipline before any C runs. Configure pfsp
+before pflimit — rejected: WRCSR pfsp refills the window from
+the region (ruling 27), so the limit must be valid first, and
+pfsp = top−112 is what makes the 7 window descriptors land
+inside the region (§7.10). TP at segment end with negative
+offsets (x86-style variant II) — rejected: positive offsets from
+the base keep TLS addressing identical in shape to ordinary
+base+offset descriptor addressing, with no bias constant for
+every access to carry. Platform convention, not ISA.
+
+### 39. Data layout
+
+**Choice: `e-m:e-p:64:64-i64:64-i128:128-n64-S128`** —
+little-endian, ELF mangling, 64-bit pointers with 64-bit
+alignment, i64/i128 natural alignment, i64 native width,
+128-bit stack alignment matching ABI v1's 16-byte SP alignment
+(ruling 36). Recorded as the proposed layout, to be verified
+against the backend as implemented in Phase 3; once compiled
+objects exist, a correction is a new ruling, not a silent edit.
+
+Alternatives: declare smaller native widths (n32/n64 variants
+with i32 promotion hints) — rejected: the datapath is 64-bit,
+sub-64 values are extended at the ABI boundary by the caller
+(ruling 36), and advertising a 32-bit native width invites
+legalizer choices the templates do not implement. S64 stack
+alignment — rejected: it contradicts the ABI's 16-byte SP
+alignment and would let the frame lowerer place 16-byte
+aggregates at 8-byte-aligned slots. Omitting i128 alignment —
+rejected: i128 aggregates/returns cross the ABI as two slots and
+their in-memory alignment must be stated for the legalizer and
+for aggregate slot packing to agree. Toolchain convention, not
+ISA.
