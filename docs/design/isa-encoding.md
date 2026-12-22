@@ -84,7 +84,8 @@ left open, the pin is marked **[pin]**.
   hardware binds the absolute slot at dispatch and the scoreboard
   waits on that slot, so producer exports dispatched after the
   consumer cannot shift its meaning. There is no per-fiber anchor
-  snapshot and no fork event in the ISA. **[Ambiguity ruling 1.]**
+  snapshot and no fork event in the ISA. **[Ambiguity ruling 1,
+  user-confirmed 2026-12-22.]**
 - Hand 0, distance 28–31, names the specials: 28 = LR, 29 = SP,
   30 = current fiber register, 31 = const 0. The special test is
   `hand == 0 && distance ≥ 28`, local operands only.

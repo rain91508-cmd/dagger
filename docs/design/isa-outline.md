@@ -36,7 +36,8 @@ Distance 0 names the most recent write, counting back from the RP.
   counter as of the consuming instruction's program point;
   hardware binds the absolute slot at dispatch (no per-fiber
   anchor snapshot, no fork event in the ISA —
-  ambiguity-rulings.md ruling 1). Lane count is an implementation
+  ambiguity-rulings.md ruling 1, user-confirmed 2026-12-22).
+  Lane count is an implementation
   parameter (1–8); naming a lane beyond it traps illegal
   (ruling 3). A fiber-less form's local source reads in the
   cursor lane/fiber (ruling 5).

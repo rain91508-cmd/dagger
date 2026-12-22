@@ -23,7 +23,7 @@ cost; reversibility.
 
 | # | Question | Choice | Status |
 |---|---|---|---|
-| 1 | Remote-read anchor | Bind absolute slot at dispatch/program point; no fork snapshot state | pinned |
+| 1 | Remote-read anchor | Bind absolute slot at dispatch/program point; no fork snapshot state | pinned, user-confirmed 2026-12-22 |
 | 2 | Null values | Zero (PAD13 result, PAD rotating slots) | pinned |
 | 3 | Lane fields ≥ implemented lanes | Illegal-instruction trap; lane count is an implementation parameter 1–8 | pinned |
 | 4 | FIBER destination payload | MBZ; nonzero illegal | pinned |
@@ -70,6 +70,11 @@ costs one slot tag per remote operand at dispatch, and is exactly
 what the sequential model already computes. Pinned in
 isa-encoding.md §1.1/§9.3 and isa-outline.md; the model's unused
 anchor registers are removed.
+
+**User-confirmed 2026-12-22.** This ruling superseded the earlier
+fork-snapshot ruling; the supersession was flagged for review and
+the user confirmed dispatch binding ("absolute slot bound at
+dispatch").
 
 ### 2. Null values
 
