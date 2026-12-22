@@ -247,7 +247,7 @@ the implicit source).
 | Bits | Field | Notes |
 |---|---|---|
 | [15:11] | rsv 5 | MBZ |
-| [10:8] | spec 3 | 0 = RDTLS, 1 = RDLANE, 2 = RDPC, 3–7 reserved |
+| [10:8] | spec 3 | 0 = RDTLS, 1 = RDLANE, 2 = RDPC, 3 = RDCURSOR, 4–7 reserved |
 | [7] | delta 1 | |
 | [6:2] | op5 = 0x07 | |
 | [1:0] | 00 | |
@@ -257,6 +257,12 @@ to the placement fiber's register. For RDPC the value written
 is the address of the RDPC instruction itself (the AUIPC/ADR
 convention — its own address, not the next instruction's).
 RDPC is a special-read move, not a PC operand (§11, O3).
+RDCURSOR writes the fiber-select cursor value (lane 3 +
+fiber 5, zero-extended) naming its own placement fiber —
+i.e. the cursor after this instruction's delta is applied,
+so a delta-0 RDCURSOR reads the current cursor. It exists
+so context save can capture the cursor (§7.12); SETF
+restores it. **[O17 ruled (a), 2026-12-22.]**
 
 ### 2.8 SYS16
 
@@ -275,7 +281,7 @@ Sum: 9 + 5 + 2 = 16 ✓. Fiber-less.
 | 6–13 | PUSH n | n = sysop − 5 (1–8): shift the stream-descriptor window (§7.10). |
 | 14–21 | POP n | n = sysop − 13 (1–8): shift the window back (§7.10). |
 | 22 | TRET | Trap return: PC := tepc, cursor := tcursor (§7.11). |
-| rest | — | Reserved (2–5 are SYS64-only sysops, §5.4; illegal here). |
+| rest | — | Reserved (2–5, 23, 24 are SYS64-only sysops, §5.4; illegal here). |
 
 PUSH/POP live in the 16-bit SYS form because they sit at
 region boundaries and call sites, where density matters, and
@@ -385,7 +391,8 @@ ruled — §11).
 
 SYS32: op5 = 0x1D at [6:2]; sysop 9 at [15:7] (same space as
 SYS16, §2.8: 0 = ECALL, 1 = EBREAK, 6–13 = PUSH n,
-14–21 = POP n, 22 = TRET); bits [31:16] MBZ. Fiber-less.
+14–21 = POP n, 22 = TRET; 2–5, 23, 24 are SYS64-only and
+illegal here); bits [31:16] MBZ. Fiber-less.
 **[corrected: sysop 0/1 were swapped between the 16/32-bit
 forms and SYS64; unified to the SYS64 assignment (0 = ECALL,
 1 = EBREAK) in all three.]**
@@ -577,7 +584,7 @@ src value + offset. Fiber-bearing (absolute form).
 |---|---|---|
 | [63:46] | rsv 18 | MBZ |
 | [45:34] | csr 12 | RDCSR/WRCSR only; MBZ otherwise |
-| [33:24] | src1 10 | WRCSR and SETTLS only; MBZ otherwise |
+| [33:24] | src1 10 | WRCSR, SETTLS, SETSP, SETLR only; MBZ otherwise |
 | [23:16] | sysop 8 | table below |
 | [15:8] | abs fiber 8 | RDCSR/WRCSR only; MBZ otherwise |
 | [7:2] | op6 = 0x03 | |
@@ -612,16 +619,24 @@ rare or can pay 8 bytes. **[O8 ruled (d), 2026-12-21.]**
 | 4 | RDCSR | Placement fiber register := CSR[csr] (zero-extended). §7.9. |
 | 5 | WRCSR | CSR[csr] := src1 value. Chain value unchanged. §7.9. |
 | 22 | TRET | Trap return: PC := tepc, cursor := tcursor (§7.11). csr/src1/abs-fiber fields MBZ. |
-| 6–21, 23–255 | — | Reserved (6–21 are the SYS16/SYS32 PUSH/POP sysops, illegal here). |
+| 23 | SETSP | SP := src1 value. Designated arbitrary-SP writer (§7.12). csr/abs-fiber fields MBZ. |
+| 24 | SETLR | LR := src1 value. Designated arbitrary-LR writer (§7.12). csr/abs-fiber fields MBZ. |
+| 6–21, 25–255 | — | Reserved (6–21 are the SYS16/SYS32 PUSH/POP sysops, illegal here). |
 
-Sysop values 4 and 5 exist only in SYS64; in SYS16/SYS32 they
-are reserved and illegal (§10, item 13). Conversely the
+Sysop values 4, 5, 23, and 24 exist only in SYS64; in
+SYS16/SYS32 they are reserved and illegal (§10, item 13).
+SETSP/SETLR sit with SETTLS in SYS64 because they take the
+same src1 operand at [33:24] and are fiber-less (abs-fiber
+field MBZ, cursor unmoved), like SETTLS; stack switching
+and context restore are rare enough to pay 8 bytes. Conversely the
 PUSH/POP sysops (6–21, §2.8) exist only in SYS16/SYS32 and
 are illegal in SYS64. ECALL, EBREAK, and TRET (sysops 0, 1,
 22) exist at all three SYS widths with the same sysop value;
 TRET is fiber-less at every width and its csr/src1/abs-fiber
 fields (SYS64) are MBZ. Trap causes, trap-entry state, and
 TRET semantics are pinned in §7.11 (**O16 ruled (a),
+2026-12-22**); SETSP/SETLR semantics, the context-switch
+inventory, and the ECALL ABI are §7.12 (**O17 ruled (a),
 2026-12-22**).
 
 ### 5.5 LDESC — inline literal descriptor load
@@ -839,7 +854,11 @@ SPEC with payload = SP (index 1); src1 is the SP special
 operand (hand 0, distance 29, local). The assembler pseudo is
 `addsp imm`. Every other SPEC encoding is illegal (§10). CALL
 writes LR as a side effect; no instruction writes LR, TLS, the
-fiber register, or const 0 through a destination field.
+fiber register, or const 0 through a destination field. The
+stack-adjust class is the *incremental* SP writer; arbitrary
+SP (and LR) values are written only by the designated SYS64
+forms SETSP/SETLR (§5.4, §7.12), under the same special-write
+policy as SETTLS for the TLS pointer.
 
 ### 7.3 Compares and branches
 
@@ -1291,7 +1310,7 @@ Rules:
   §9.2): FP operations in any lane use the one frm and
   accumulate into the one fflags. Save/restore across a
   context switch is the runtime's job, via RDCSR/WRCSR
-  (§8.3) — for the descriptor stack that is pfsp + pflimit
+  (§7.12 inventory) — for the descriptor stack that is pfsp + pflimit
   plus the window-writeback protocol of §7.10 (the window
   is dirty cached state; the two CSRs alone do not save
   it), and writing pfsp refills the window from stack
@@ -1466,10 +1485,9 @@ are abandoned without POP: pfsp must be saved/restored
 alongside SP by setjmp/longjmp, exception unwinding, and
 coroutine switching, or the window depth leaks. Trap
 entry/return is pinned in §7.11 (O16 ruled (a)); context
-save/restore in general remains open item O17 (arbitrary
-SP set, context save/restore), and this paragraph pins
-only the descriptor-stack part of whatever protocol O17
-rules. Writing pfsp or pflimit with a
+save/restore in general — inventory, SETSP/SETLR, ECALL
+ABI — is §7.12 (O17 ruled (a)), and this paragraph pins
+the descriptor-stack part of that protocol. Writing pfsp or pflimit with a
 non-16-byte-aligned value traps (§10).
 Stream use before the runtime configures the stack is a
 contract violation, except that PUSH/LDESC overflow traps
@@ -1554,7 +1572,9 @@ indistinguishable):
   to younger FP issue (mode sampled at issue, §7.9) and
   undone by squash.
 - LR, SP, and the TLS pointer (in-place specials written
-  by CALL, the stack-adjust class, and SETTLS).
+  by CALL/SETLR, the stack-adjust class/SETSP, and SETTLS;
+  §7.12). A speculative SETSP/SETLR is undone by the
+  squash restore like any checkpointed write.
 
 **Commit-point-only state** includes: `fflags`
 accumulation (precise under flush, §7.9 — flags from
@@ -1625,6 +1645,115 @@ CSRs. Executing TRET outside a handler is not illegal;
 it transfers to whatever tepc/tcursor hold (reset: PC 0,
 cursor 0) — keeping them meaningful is the runtime's
 contract, as with tvec.
+
+### 7.12 Stack switching, context-switch inventory, ECALL ABI **[O17 ruled (a), 2026-12-22]**
+
+**SETSP / SETLR.** Arbitrary SP and LR values are written
+only by the designated SYS64 forms SETSP (sysop 23) and
+SETLR (sysop 24), §5.4: SP/LR := src1 value, fiber-less,
+cursor unmoved. This is the special-write policy applied
+uniformly — each special has designated writers, never the
+destination field: SP by the stack-adjust class
+(incremental, §7.2) and SETSP (arbitrary); LR by CALL
+(side effect) and SETLR (arbitrary); TLS by SETTLS. A
+SETSP/SETLR write is program-ordered against reads of the
+special (operand reads of `sp`/`lr`, stack-adjusts, CALL
+link writes): older instructions see the old value,
+younger see the new one; an implementation may serialise
+around them (they sit at switch points, not in hot code).
+Both are branch-checkpointed state (§7.11 inventory), so
+a speculative SETSP/SETLR is undone by squash. Descriptor
+allocation does not read SP — stack-relative addresses are
+computed by ordinary instructions reading the `sp` operand
+into address phases — so no descriptor-ordering rule is
+needed beyond program order of the operand reads
+themselves. SETLR exists because the inventory below is
+otherwise not restorable: LR is readable as an operand but
+CALL is its only other writer and writes a fixed
+PC-relative value, so a saved LR (longjmp, coroutine
+resume) could never be put back.
+
+**Context-switch state inventory.** The complete
+per-thread architectural state a context switch must
+account for, and the mechanism for each item. Save/restore
+is the runtime's job with existing instructions; there is
+no dedicated save/restore instruction. At a cooperative
+switch point (call boundary) the *live subset* is the
+ABI's choice — the inventory is what may be live, not
+what must be moved.
+
+- **Hand windows** (hands 0–12, all lanes): the live
+  values, read as ordinary distance operands in each lane
+  (SETF to the lane first) and stored with ordinary
+  descriptor + phase writes; restored by republishing the
+  saved values in their original write order (DUAL/HAND
+  destinations), with PAD filling unwritten positions, so
+  distance relations — not absolute counter values — are
+  re-established. Which hands/distances are live is the
+  ABI's callee-saved decision.
+- **Fiber chain values / head state**: chain value per
+  live fiber, read via the `fib` special operand with the
+  cursor on that fiber, restored by an ordinary
+  fiber-register write. At a cooperative switch point
+  fibers are quiescent and head position is the resume-PC
+  convention below; a switch that must capture in-flight
+  fiber progress is a trap-handler save, not a cooperative
+  switch.
+- **Fiber-select cursor**: read by RDCURSOR (spec 3,
+  §2.7), restored by SETF (or a long absolute form).
+- **SP / LR / TLS pointer**: read as the `sp`/`lr`
+  operands and RDTLS; restored by SETSP / SETLR / SETTLS.
+- **Resume PC**: not architectural state to read — the
+  runtime saves the return address it will resume at
+  (conventionally the saved LR or an explicit slot) and
+  resumes with an indirect jump (JMP48/CALL.X link = 0).
+- **`frm` / `fflags`**: RDCSR/WRCSR `fcsr` (§7.9).
+- **`pfsp` / `pflimit` + descriptor window**: the §7.10
+  writeback protocol (runtime PUSH 8, save shifted
+  pfsp + pflimit, restore by WRCSR + POP 8). Skipping the
+  writeback loses the top window only (hint loss).
+- **Trap CSRs**: `tvec` is per-thread handler state and
+  is saved/restored (RDCSR/WRCSR) whenever the handler
+  differs per thread; `tcause`/`tfaddr`/`tepc`/`tcursor`
+  are handler state, saved only if the switch can happen
+  inside a handler (§7.11 nesting rule).
+- **Counters** (`cycle`/`time`/`instret`): monotonic,
+  never saved or restored (§7.9).
+
+Consequences, as conventions the runtime can now write:
+**longjmp** is SETSP to the saved stack pointer, SETLR to
+the saved link register, pfsp restore (§7.10 obligation),
+and an indirect jump to the saved return address — LR is
+restored by SETLR, never by a destination field.
+**Coroutine / green-thread switch** is the inventory's
+live subset saved at a call boundary, SETSP to the other
+stack, and an indirect jump to its resume point.
+**Preemptive switch** enters through the trap path
+(§7.11): the handler saves the inventory (trap CSRs
+included) and TRETs into the next thread's restored
+state.
+
+**ECALL ABI (minimal).** ECALL traps with tcause = 3
+(§7.11); the handler is runtime/OS-interface code at
+`tvec`. Arguments travel in the mailbox hand (hand 0) of
+the cursor lane at the ECALL point. The caller publishes
+arguments first and the syscall number last, so at the
+ECALL instruction the most recent hand-0 rotating writes
+are, by distance: **0 = syscall number, 1 = arg0,
+2 = arg1, …, 6 = arg5** (at most six arguments; wider
+interfaces pass a pointer argument). The handler reads
+them as `h0.0`–`h0.6` after establishing the cursor lane
+from `tcursor`. The handler publishes exactly one return
+value to the same hand 0 before TRET; on resume the
+caller reads it at **distance 0** (the number/argument
+slots shift to distances 1–7 and are dead). Error
+convention is negative-errno style: a return value in
+[−4095, −1] is −errno; any other value is a successful
+result. Syscall numbers are runtime-defined; this ABI
+pins only the transport. The handler preserves all other
+architectural state it does not deliberately change (it
+saves what it uses, per the inventory above); the
+mailbox publication itself is the one defined clobber.
 
 ## 8. LLVM MC-layer notes
 
@@ -1699,6 +1828,11 @@ contract, as with tvec.
 - Trap return: `tret` (sysop 22, §7.11); `ecall` / `ebreak`
   are sysops 0 / 1. The assembler emits the 16-bit SYS form
   unless a wider form is forced.
+- Special writes/reads: `setsp <src>` / `setlr <src>`
+  (SYS64 sysops 23/24, §7.12), `settls <src>` (sysop 3);
+  `rdtls` / `rdlane` / `rdpc` / `rdcursor` are the RDSPEC
+  spec values 0–3 (§2.7), writing the placement fiber
+  register with the usual placement prefix.
 - Descriptor stack: `push <n>` / `pop <n>` (n = 1–8). LDESC:
   `ldesc <src>, <n>` followed by n template lines
   `.pfdesc form=<f>, stride=<s>, count=<c>, off=<o>[, intent=rfo]`
@@ -1736,7 +1870,8 @@ rm is emitted only under rounding-math assumptions that permit
 it. FMA and FCVT always read frm, so they honour
 `fesetround` unconditionally. Saving and restoring fcsr
 across a context switch is the runtime's job, via RDCSR/WRCSR
-alongside the TLS pointer and the fiber-select cursor.
+alongside the TLS pointer and the fiber-select cursor
+(full inventory §7.12).
 
 Stream-descriptor allocation is local to a region (§7.10):
 the entering region owns the push — the backend assigns
@@ -1999,6 +2134,15 @@ the LQ/STA/STD allocation pointers above.
   implement all of this by serialising around CSR accesses
   and FP retire; the architectural rules are the contract.
 
+- **Designated special writes (O17 ruled — §7.12).**
+  SETTLS/SETSP/SETLR (SYS64 sysops 3/23/24) write the TLS
+  pointer / SP / LR from src1, fiber-less, cursor unmoved,
+  program-ordered against reads of the special; all three
+  are branch-checkpointed (§7.11), so a flushed write is
+  undone by squash. RDCURSOR (RDSPEC spec 3) writes the
+  cursor naming its placement fiber to that fiber's
+  register, scoreboarded as any fiber-register write.
+
 ## 10. Illegal encodings (consolidated)
 
 An implementation must trap (illegal instruction) on:
@@ -2021,14 +2165,15 @@ An implementation must trap (illegal instruction) on:
 7. Any descriptor with reuse = 0 and offset ≠ 0.
 8. STOP16 with link = 3.
 9. PFCONF with stream = 0, or form ≥ 2.
-10. RDSPEC with spec ≥ 3.
+10. RDSPEC with spec ≥ 4 (§2.7; spec 3 = RDCURSOR, O17).
 11. RI32/RI48 shift forms with the MBZ immediate bits set
     (§1.5).
 12. FP-ARITH FSQRT or FP-MISC FMV.D with a nonzero src2 field.
 13. SYS opcodes outside the assigned tables (§5.4, §2.8,
     §3.6 — ECALL/EBREAK/TRET are sysops 0/1/22 at all SYS
     widths; PUSH/POP sysops 6–21 are illegal in SYS64 and
-    RDCSR/WRCSR sysops 4/5 are illegal in SYS16/SYS32),
+    RDCSR/WRCSR/SETSP/SETLR sysops 4/5/23/24 are illegal
+    in SYS16/SYS32),
     and any opcode in a reserved range of §6.
 14. SETF and PAD exist only in their 16-bit forms; the same
     operations in wider frames are reserved (no 32-bit
@@ -2065,8 +2210,9 @@ before the runtime configures pfsp/pflimit.
 ## 11. Open items
 
 Each item: the question, the options, and this note's
-recommendation. The current encoding stands as written until
-an item is ruled.
+recommendation. **All items O1–O17 are ruled
+(2026-12-21/22)**; the entries below are retained as the
+ruling record, and the encoding above stands as ruled.
 
 - **O1 — RR32 fiber delta width — RULED 2026-12-21:
   option B.** RR32's fiber delta is 2 bits (steps 0..+3),
@@ -2433,17 +2579,29 @@ an item is ruled.
   runtime/OS-interface design (fault delivery at
   descriptor retire already commits the design to traps
   existing, so their state is defined now; the ECALL ABI
-  itself remains O17).
-- **O17 — No arbitrary SP set; no context save/restore.**
-  SP is writable only through the stack-adjust class
-  (§7.2: RI ADDI with an immediate, src1 = SP) — an
-  immediate adjustment of the current SP. There is no
-  encoding to set SP to an arbitrary value, so stack
-  switching, longjmp, coroutines, and context restore have
-  no path; and there is no save/restore mechanism for hand
-  contents, fiber registers, RPs/counters, the cursor, or
-  stream descriptors, and no ECALL ABI is defined. This
-  needs either a mechanism (e.g. a SPEC-destination
-  widening or a SYS form) or an explicit ABI restriction
-  stating that these operations are runtime conventions
-  outside the ISA.
+  itself was O17, since ruled).
+- **O17 — No arbitrary SP set; no context save/restore —
+  RULED 2026-12-22: option (a), SETSP + context-switch
+  state inventory + minimal ECALL ABI (§7.12).** SETSP
+  (SYS64 sysop 23, with SETTLS in the SYS64 group) is the
+  designated arbitrary-SP writer under the special-write
+  policy; the stack-adjust class remains the incremental
+  writer. SETLR (sysop 24) was added alongside it: the
+  inventory is otherwise not restorable, since LR's only
+  other writer (CALL) writes a fixed PC-relative value.
+  RDCURSOR (RDSPEC spec 3) reads the fiber-select cursor
+  for context save; SETF restores it. The §7.12 inventory
+  lists the complete per-thread state (hand windows' live
+  subset, fiber chain values, cursor, SP/LR/TLS, resume
+  PC convention, fcsr, pfsp/pflimit + window writeback,
+  trap CSRs; counters excluded) with save/restore as the
+  runtime's job via existing instructions — no dedicated
+  save/restore instruction. ECALL ABI pinned: number and
+  up to six arguments in cursor-lane hand-0 distances
+  0–6 (number published last), one return value published
+  to hand 0 before TRET and read at distance 0 on resume,
+  negative-errno error convention, syscall numbers
+  runtime-defined. Options (b) SETSP only and (c) defer
+  all were considered and not taken (the inventory/ABI
+  pins are cheap now, expensive to retrofit under a
+  runtime). This closes the O1–O17 queue.

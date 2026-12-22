@@ -88,7 +88,9 @@ all hands with no offset for hand 0.
 
 Demoted out of the operand space: the TLS pointer and the lane id
 are read via 16-bit special-read move instructions (RDTLS/RDLANE
-family). RDPC belongs to the same family: it writes the address
+family). RDCURSOR belongs to the same family: it reads the
+fiber-select cursor for context save (SETF restores it).
+RDPC belongs to the same family: it writes the address
 of the RDPC instruction itself into the fiber register, and is
 the code-model primitive — PIC addressing is RDPC plus the
 ordinary immediate forms. The frame pointer is not architectural — the ABI is
@@ -99,10 +101,14 @@ Special write policy: a special is written as the side effect of
 its owning instruction, or by one designated instruction class —
 never freely through the destination field.
 
-- LR: written only by CALL, as a side effect.
-- SP: written only by the stack-adjust opcode class.
+- LR: written by CALL, as a side effect, and by the
+  designated SETLR form (arbitrary value, for context
+  restore / longjmp).
+- SP: written by the stack-adjust opcode class
+  (incremental) and by the designated SETSP form
+  (arbitrary value, for stack switching).
 - TLS pointer: written only by the designated thread-setup
-  instruction.
+  instruction (SETTLS).
 - Const 0: never written.
 - Fiber register: never a SPEC destination (it is the default
   destination; see below).
@@ -128,7 +134,8 @@ privileged control state — the OS interface remains a call.
 RDCSR writes the value to its placement fiber's register;
 WRCSR takes its value from a source operand. CSR state is per
 thread, and saving/restoring fcsr across a context switch is
-the runtime's job via these instructions.
+the runtime's job via these instructions (full inventory
+below, isa-encoding.md §7.12).
 
 The rounding model mirrors RISC-V's two halves. FP arithmetic
 forms carry a static rounding-mode field (RNE/RTZ/RDN/RUP/RMM),
@@ -204,7 +211,7 @@ in the totals in parentheses).
 | PAD | op 4 · hand 4 · n 5 · rsv 1 |
 | BR.S | op 5 · delta 1 · offset 8 — tests the chain value |
 | TAP.S | op 5 · delta 1 · dst hand 4 · rsv 4 |
-| RDSPEC | special-read moves (RDTLS / RDLANE / RDPC family) |
+| RDSPEC | special-read moves (RDTLS / RDLANE / RDPC / RDCURSOR family) |
 | LDOP / STOP | memory descriptors (see Memory) |
 
 ### 32-bit (30 usable)
@@ -499,8 +506,36 @@ CSRs, sets PC := `tvec` and cursor := 0; the handler
 establishes its own cursor. There is one save set and no
 nesting protection — a handler that may trap saves the trap
 CSRs first. TRET (a SYS form) returns: PC := `tepc`,
-cursor := `tcursor`, resuming mid-block. The ECALL ABI and
-context save/restore in general remain open (O17).
+cursor := `tcursor`, resuming mid-block.
+
+## Context switch and ECALL ABI
+
+Stack switching and context save/restore are runtime
+conventions over existing instructions — no dedicated
+save/restore instruction (isa-encoding.md §7.12, O17
+ruled). SETSP/SETLR (designated SYS forms, SETTLS-style)
+write arbitrary SP/LR; RDCURSOR reads the fiber-select
+cursor and SETF restores it. The per-thread inventory a
+switch accounts for: hand windows' live subset (ABI's
+callee-saved choice; restored by republishing values in
+write order so distances match), fiber chain values,
+cursor, SP/LR/TLS, resume PC (saved return address +
+indirect jump), `fcsr`, `pfsp`/`pflimit` plus the
+descriptor-window writeback, and the trap CSRs (`tvec`
+per thread; the rest only for a switch inside a handler).
+Counters are monotonic and never restored. longjmp is
+SETSP + SETLR + pfsp restore + indirect jump; a coroutine
+switch is the live subset saved at a call boundary plus
+SETSP to the other stack.
+
+ECALL (tcause = 3) transport is pinned: the caller
+publishes up to six arguments then the syscall number
+last into the cursor lane's mailbox hand, so at ECALL
+distance 0 is the number and distances 1–6 are arg0–arg5;
+the handler publishes one return value to hand 0 before
+TRET, read at distance 0 on resume; errors are
+negative-errno style ([−4095, −1] = −errno). Syscall
+numbers are runtime-defined.
 
 ## Design notes
 
