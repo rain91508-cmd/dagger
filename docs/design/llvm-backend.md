@@ -24,8 +24,22 @@ skeleton allocation, ABI v1, memory contract, crt0, data layout).
   `/Local/chenpeng/dagger-upstream/llvm-project` on whss5 (sparse:
   llvm, lld, clang, cmake, third-party, libc, libunwind; clang added
   in chunk 3). Dedicated branch **`dagger`**
-  from the tag, per the external-repo branch policy. The fork is
-  local only — no fork remote exists, nothing is pushed.
+  from the tag, per the external-repo branch policy.
+- Remote (created 2026-12-22): public GitHub fork
+  https://github.com/rain91508-cmd/dagger-llvm of llvm/llvm-project,
+  branch **`dagger`**, first pushed at ab51444 (Phase 4 stage 4a;
+  78 files, +10626/-1 vs llvmorg-23.1.8). Route chosen: GitHub-side
+  fork + delta push, not a fresh repo — the local clone is
+  blobless/sparse/depth-1, so pushing full history into an empty
+  repo would promote the entire upstream object set; the fork
+  already holds every upstream object server-side, the push
+  transferred only the DAGGER commits, and the remote tree is the
+  complete llvm-project tree (buildable with the recipe below,
+  sparse profile optional). The clone carries it as remote
+  `dagger-llvm` (git@github.com:rain91508-cmd/dagger-llvm.git);
+  future LLVM work pushes with `git push dagger-llvm dagger`.
+  Upstream stays remote `origin` (fetch-only in practice); rebases
+  onto a newer stable tag land as a new base on branch `dagger`.
 - Build dir: `/Local/chenpeng/dagger-upstream/llvm-build-dagger`.
   Configure (Release, assertions on, host compiler GCC 13.3,
   CMake 3.28.3, Ninja):
@@ -101,7 +115,7 @@ Chunk 1 (bring-up): stock build green — llvm-mc/ld.lld report 23.1.8, X86 regi
 
 Chunks 2-5 (skeleton, MC definitions, parity, ELF+link), fork
 commit b385f07c9 on branch `dagger` (38 files, +3339 lines vs
-llvmorg-23.1.8; local only). `llvm-mc --version` registers
+llvmorg-23.1.8). `llvm-mc --version` registers
 `dagger64 [experimental]`. Parity suite `llvm/tests/run_parity.sh`
 (all checks pass, 2026-12-22):
 
