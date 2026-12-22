@@ -2406,3 +2406,22 @@ facts are imported, the proof stays in the allocator. (b) Claiming
 noalias disjointness against loaded pointers -- rejected as
 unsound: the loaded value could have been based on the argument
 through memory.
+
+### 103. Callee summary claim scope (section 6.3 attack 4)
+
+**Choice: summaries claim only (a) no-write callees clobber
+nothing, (b) a global load survives a call whose summary writes
+neither that global nor an argument publish-proven to be another
+object, and (c) va_start gaps do not clobber global/restrict loads.
+Frame and unknown-pointer loads keep the blanket downgrade after
+any writing callee; chained mode keeps treating all gap stores as
+frontier pollution; guaranteed dep across a call is never claimed.
+Aggregate returns over 16 bytes count as an argument-0 write (the
+hidden sret pointer), even though no IR store exists.**
+
+Alternatives: (a) Frame-load survival when the frame address was
+published only in known slots -- rejected for now: escape accounting
+through globals and prior calls is not complete enough to price
+against the corpus gain (zero loads). (b) Chained across a no-write
+callee -- rejected: callee slot/template stores still snapshot into
+frontier[0], so the walk head is not the caller's.

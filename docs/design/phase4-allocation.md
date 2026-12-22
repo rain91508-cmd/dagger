@@ -1069,6 +1069,29 @@ movement: **2 loads** (both memcpy loop loads to none; memmove
 stays unknown), non-volatile unknown 38/57 (66.7%) -> 36/57
 (63.2%), all-loads unknown 75/94 -> 73/94.
 
+Attack 4 (interprocedural summaries and gap refinement) landed:
+per-function memory-effect summaries (written argument indices,
+written globals, unknown-write flag; fixpoint over the module,
+declared callees from memory-effect attributes then C library name
+semantics for memcpy/memmove/memset/memcmp/strlen/strcmp), with the
+ABI-implicit sret write for aggregate returns over 16 bytes counted
+as a write through argument 0. A single-direct-call gap clobbers a
+global load only when the summary can reach that global, with
+publish provenance deciding written-argument identity on simple
+signatures (sret/byval/aggregate arguments bail to clobber). A
+va_start-only gap writes frame save area and the va_list alloca, so
+it does not clobber global or restrict loads. Chained mode still
+treats every gap store as frontier pollution; guaranteed dep across
+a call remains unnameable. Directed tests: pure callee none,
+write-through-other-global none, write-through-this-global and
+unknown callee downgrade, global load after va_start none. Corpus
+movement: **2 loads** (mini_printf global byte loads after
+va_start), non-volatile unknown 36/57 (63.2%) -> 34/57 (59.6%),
+all-loads unknown 73/94 -> 71/94. The mem.c post-memcpy data load
+does not move: its in-function producer dominates across a region
+boundary, so none is blocked by the producer and guaranteed dep
+across the call is unnameable.
+
 ### 6.4 TODO: 4-lane configuration needs investigation (logged 2026-12-22)
 
 TODO (user, 2026-12-22): the 4-lane configuration needs

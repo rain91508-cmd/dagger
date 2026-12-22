@@ -731,6 +731,71 @@ EOF
 echo "== 6.3 alias-scope-disjoint load (none) =="
 run_both $TMP/scope.ll scope 'mode_none=[1-9]'
 
+# --- Section 6.3 attack 4: interprocedural summaries / gap refinement ---
+# Pure callee and write-through-other-argument callee stop the
+# post-call blanket downgrade (none); unknown callee and
+# write-through-this-global callee still downgrade. A va_start gap
+# writes frame save area only, so a global load after it is none.
+cat > $TMP/summary.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 42
+@h = global i64 0
+define i64 @pure(i64 %a) {
+  %b = add i64 %a, 1
+  ret i64 %b
+}
+define void @writer(ptr %p) {
+  store i64 7, ptr %p
+  ret void
+}
+declare i64 @ext(i64)
+define i64 @main() {
+  %r = call i64 @pure(i64 1)
+  %v = load i64, ptr @g
+  %ok = icmp eq i64 %v, 42
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 pure callee, global load after (none) =="
+run_both $TMP/summary.ll summary-pure 'mode_none=[1-9] mode_unknown=0|mode_unknown=0 mode_none=[1-9]'
+
+sed 's/call i64 @pure(i64 1)/call void @writer(ptr @h)/; s/%r = //' $TMP/summary.ll > $TMP/summary2.ll
+echo "== 6.3 writer of other global (none) =="
+run_both $TMP/summary2.ll summary-other 'mode_none=[1-9]'
+
+sed 's/call i64 @pure(i64 1)/call void @writer(ptr @g)/; s/%r = //' $TMP/summary.ll > $TMP/summary3.ll
+echo "== 6.3 writer of this global (downgrades) =="
+run_both $TMP/summary3.ll summary-this 'mode_unknown=[1-9]'
+
+sed 's/call i64 @pure(i64 1)/call i64 @ext(i64 1)/' $TMP/summary.ll > $TMP/summary4.ll
+echo "== 6.3 unknown callee (downgrades) =="
+run_both $TMP/summary4.ll summary-ext 'mode_unknown=[1-9]'
+
+cat > $TMP/vastart.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 42
+declare void @llvm.va_start(ptr)
+declare void @llvm.va_end(ptr)
+define i64 @f(i64 %a, ...) {
+  %ap = alloca [8 x i64], align 8
+  call void @llvm.va_start(ptr %ap)
+  %v = load i64, ptr @g
+  call void @llvm.va_end(ptr %ap)
+  ret i64 %v
+}
+define i64 @main() {
+  %r = call i64 @f(i64 1, i64 2)
+  %ok = icmp eq i64 %r, 42
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 global load after va_start (none) =="
+run_both $TMP/vastart.ll vastart 'mode_none=[1-9]'
+
 
 # ---- Stage 4d directed multi-lane tests ----
 # Wide DAG: four independent chains fork/join; partition must split
