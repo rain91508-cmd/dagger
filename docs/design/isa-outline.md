@@ -60,9 +60,13 @@ distance
 
     (h − 13) × 32 + d,    range 0–95,
 
-counting load descriptors allocated since the target load's
-descriptor. A load's address is short-lived (hand 13, reach 32)
-while its result is long-lived (the window, reach 96); the
+counting result-allocating load descriptors allocated since
+the target load's descriptor. Prefetch-only descriptors
+(kind = 3, below) allocate no result slot and are not
+counted, so hand-13 phase ordinals and load-result distance
+diverge by exactly the kind = 3 population. A load's address
+is short-lived (hand 13, reach 32) while its result is
+long-lived (the window, reach 96); the
 asymmetry is deliberate, and it is why the window spans three hand
 numbers while each address hand spans one.
 
@@ -269,7 +273,9 @@ fills the tagged entry at completion, in any order across lanes.
 Exceptions are recorded in the LSQ entry and delivered at the
 descriptor's retire — precise, at the load/store instruction,
 never at the reader. Readers of a faulting load's result are
-younger instructions and are flushed as usual.
+younger instructions and are flushed as usual. The one
+carve-out is the prefetch-only descriptor (kind = 3, below),
+which drops silently on any fault.
 
 Descriptor encodings:
 
@@ -278,10 +284,27 @@ Descriptor encodings:
 | LDOP / STOP (16) | op 4 · size 2 · kind 2 · mode 2 · stream 3 · rsv 1 |
 | LDOP.X / STOP.X (32) | op 5 · dep 6 · mode 2 · size 2 · kind 2 · stream 3 · reuse 1 · offset 9 |
 
-(size = B/H/W/D; kind = sign-extend / zero-extend / FP / reserved.
-For stores, kind is unused and stream is 0 in v1; the store
-descriptor's class field occupies the stream/kind positions — see
-Alias-class chains.)
+(size = B/H/W/D; kind = sign-extend / zero-extend / FP /
+prefetch-only. For stores, kind is unused and stream is 0 in
+v1; the store descriptor's class field occupies the
+stream/kind positions — see Alias-class chains.)
+
+Kind = 3 is the **prefetch-only descriptor** (O15 ruled
+2026-12-21 — isa-encoding.md §7.5): a software-prefetch
+access that allocates an LSQ/LDA entry (its address phase
+binds by ordinal as usual) but no result slot and no value,
+so it is excluded from load-result distance counting. Its
+stream field is live — stream = 0 is a one-off prefetch,
+stream ≠ 0 is one-off plus a stream trigger (binding and
+granularity latching as for load descriptors). It takes no
+anchor or class-frontier snapshot, requires mode = none
+(dep MBZ; size is the fill-granularity hint and, when
+triggering, the stream element size), drops silently on any
+fault, fills only from cacheable pages (non-cacheable/MMIO
+drops, RFO intent included), and retires on fill-issue, not
+fill-return. Its reuse form binds positionally to the
+preceding load descriptor's address plus offset and awaits
+no address phase.
 
 Reuse (extended form only): with the reuse bit set, the
 descriptor binds to the preceding load/store address entry plus a
@@ -289,9 +312,11 @@ signed 9-bit offset instead of awaiting a new address write. This
 is base reuse for field access: one hand-13 write, then a run of
 descriptors walking a struct's fields. Reuse chains restart at
 block boundaries, like the fiber-select cursor, and exceptions
-stay per-descriptor. Because a reuse descriptor allocates a load
-result with no address write, load-result distance (above) counts
-descriptors, not address writes.
+stay per-descriptor (kind = 3 excepted: it drops on fault).
+Because a reuse descriptor allocates a load result with no
+address write, load-result distance (above) counts
+result-allocating descriptors, not address writes — and not
+kind = 3 descriptors, reuse or otherwise.
 
 Hands 13–15 are global, so descriptor allocation order across all
 lanes is the thread's single memory order, and a load's contract
@@ -407,8 +432,10 @@ v1), the descriptor carries a 3-bit stream id, and hardware owns
 timing and degree. Count fields are value−1 encodings (1D:
 1–4096 elements; 2D: tiles to 64×64, larger tiles split across
 the 7 stream descriptors), and element granularity comes from
-the triggering load's size field, not from PFCONF (O9 ruled —
-isa-encoding.md §7.7). Prefetches are non-binding fills only.
+the triggering descriptor's size field (a kind = 3 descriptor
+with stream ≠ 0 triggers like a load), not from PFCONF
+(O9 ruled — isa-encoding.md §7.7). Prefetches are
+non-binding fills only.
 
 Descriptors live on a memory-backed stack (accepted
 2026-12-21): the stream id indexes a window of 7 descriptors

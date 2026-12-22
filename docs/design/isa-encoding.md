@@ -74,6 +74,11 @@ left open, the pin is marked **[pin]**.
   load-result window: combined distance = (hand − 13) × 32 +
   distance (0–95), counting result-allocating load descriptors
   since the target load's descriptor (isa-outline.md).
+  Prefetch-only descriptors (kind = 3, §7.5) allocate no result
+  slot and are not counted: the hand-13 phase-ordinal count
+  (which includes non-reuse kind = 3 descriptors) and the
+  load-result distance count diverge by exactly the kind = 3
+  population between the two points counted over.
 
 ### 1.2 Short source operand (7 bits, RR32 only)
 
@@ -929,7 +934,7 @@ kind 2 (LDOP only; STOP repurposes these bits, below):
 | 0 | Sign-extend the loaded value to 64 bits (for D: no extension). |
 | 1 | Zero-extend. |
 | 2 | FP load: no extension; the value is a bit pattern for FP consumers. |
-| 3 | **Prefetch-only** **[provisional — this value was invented by the encoding pass; isa-outline.md reserves kind 3. Pending ruling, open item O15]**: the descriptor allocates an LSQ entry and consumes an address phase, triggers fills (stream field applies), but allocates **no result slot** and does not advance the load-result count. Requires mode = none; any other mode with kind = 3 is illegal. |
+| 3 | **Prefetch-only** (O15 ruled (a′) — §11): allocates an LSQ/LDA entry and consumes an address phase (unless reuse, below), but allocates **no result slot** and does not advance the load-result count. The stream field is live (below). Requires mode = none; any other mode with kind = 3 is illegal. |
 
 mode 2 (LDOP contract mode; numeric assignment **[pin]**):
 
@@ -946,6 +951,37 @@ lsq-hands.md.
 stream 3 (LDOP): 0 = no stream; 1–7 = the PFCONF stream this
 access triggers (§7.7). STOP: stream is 0 in v1 — the field
 positions carry class instead (below).
+
+**Prefetch-only descriptor (kind = 3, O15 ruled (a′) — §11).**
+A kind = 3 descriptor is a software-prefetch access: it
+allocates an LSQ/LDA entry so its address phase binds by
+ordinal exactly as a load's does, but allocates **no result
+slot**, produces no value, and is excluded from load-result
+distance counting (§1.1) — phase-ordinal and result-distance
+counts diverge by exactly the kind = 3 population. The
+**stream field is live**: stream = 0 is a one-off prefetch of
+the descriptor's own address; stream ≠ 0 is that one-off
+prefetch plus a trigger of the named stream, with trigger
+binding to the absolute stack slot at dispatch and element
+granularity latching exactly as for a load descriptor
+(§7.7, §7.10). Field readings: mode must be none (any other
+mode is illegal, §10 item 5) and the dep field is therefore
+MBZ (LDOP.X; §10 item 6); size is meaningful — it is the
+fill-granularity hint for the one-off fill and, when a stream
+is triggered, the element size that latches/agrees per §7.7.
+Lifecycle: a kind = 3 descriptor takes **no anchor and no
+class-frontier snapshot** (there is no contract to resolve),
+is carved out of the fault-at-retire rule — it drops silently
+on any fault, fills only from cacheable pages, and a
+non-cacheable/MMIO address drops silently, RFO intent
+included, exactly as a stream prefetch (§7.7, §7.10) — and
+it **retires on fill-issue, not fill-return**: once its
+address is known (phase arrived, or reuse-bound below) and
+the fill request has been issued or dropped, the descriptor
+may retire; a slow fill never blocks the ROB head. A reuse
+kind = 3 descriptor binds positionally to the preceding load
+descriptor's address plus offset and awaits no address phase,
+consuming no phase ordinal.
 
 **Store class field.** In STOP16 and STOP.X the bits that are
 stream [11:9] + kind [8:7] in a load descriptor are instead:
@@ -1018,17 +1054,23 @@ the signed byte offset9. Rules:
 - A reuse load allocates a result slot exactly like a normal
   load; load-result distance counts it (§1.1). A reuse
   descriptor's own dependence resolution (mode/dep) applies to
-  the reused address unchanged.
+  the reused address unchanged. A reuse kind = 3 descriptor
+  is the exception: it allocates no result slot, is not
+  counted in load-result distance, and awaits no address
+  phase (above).
 - Exceptions are per-descriptor: a fault on a reused address
-  traps at the reusing descriptor, not the original.
+  traps at the reusing descriptor, not the original — except
+  kind = 3, which drops silently on any fault (above).
 
 **Phases and pairing.** A non-reuse load descriptor awaits
 exactly one hand-13 write; a store descriptor awaits one
 hand-14 write (address) and one hand-15 write (data), in either
 arrival order (dispatch-tag binding, §9.3). A store's entry is
-complete when both phases have arrived. Prefetch-only loads
-(kind 3) await one hand-13 write and no result is ever
-produced.
+complete when both phases have arrived. A non-reuse
+prefetch-only descriptor (kind 3) likewise awaits one
+hand-13 write — consuming a phase ordinal — and no result
+is ever produced; a reuse kind = 3 descriptor awaits no
+phase write.
 
 **Conditional memory operations (O12, ruled — §11).**
 Predicated allocation is deferred: no descriptor form
@@ -1114,7 +1156,9 @@ granularity field.
 **Element granularity** comes from the triggering load, not
 from PFCONF: a stream's element size is the size field
 (§7.5: B/H/W/D) of the load descriptor that carries its
-stream id. Row length and the 1D element count are in those
+stream id — a kind = 3 descriptor with stream ≠ 0 triggers
+and latches/agrees on granularity exactly as a result-
+allocating load does (O15, §7.5). Row length and the 1D element count are in those
 elements; stride remains a signed byte stride (per element
 in the 1D form, per row in the 2D form), so the 2D address
 set is base + r·stride + j·(element size) for r < rows and
@@ -1127,9 +1171,9 @@ compiler contract violation with unspecified hardware
 behaviour, not a trap — the compiler must not share one
 stream between loads of different element sizes.
 
-Stream ids are 1–7 in both PFCONF and load descriptors and
-index the current descriptor window (§7.10); descriptor
-stream 0 = none. PFCONF with stream = 0 is illegal. PFCONF
+Stream ids are 1–7 in PFCONF and in load descriptors
+(kind = 3 included) and index the current descriptor
+window (§7.10); descriptor stream 0 = none. PFCONF with stream = 0 is illegal. PFCONF
 configures the named window descriptor, resets its watermark,
 and clears its latched granularity.
 The intent bit (PFCONF bit [59]): 0 = demand fills, 1 =
@@ -1577,13 +1621,16 @@ Global:
   PAD 14 null pairs carry no class and update no frontier
   (§7.6).
 - LSQ entries (one per live descriptor): {kind load/store,
-  size, mode/kind or class, anchor (loads: STA frontier at
-  allocation), class-frontier snapshot pair (chained loads:
+  size, mode/kind or class, anchor (result-allocating loads:
+  STA frontier at allocation; kind = 3 takes no anchor),
+  class-frontier snapshot pair (chained loads:
   frontier[k] and frontier[0] at allocation; a class-0 load
-  holds frontier[0] only — O14, §7.5), dep,
+  holds frontier[0] only — O14, §7.5; kind = 3 takes no
+  snapshot), dep,
   reuse source, address-phase {arrived, value}, data-phase
   {arrived, value} (stores), link (stores), result slot index
-  (loads, kind ≠ 3), fault record, descriptor PC}. PAD-minted
+  (loads, kind ≠ 3), fault record (kind = 3: none — faults
+  drop, §7.5), descriptor PC}. PAD-minted
   null entries are the degenerate case: a null store pair has
   no class, no link, and no phases to await; a null load
   entry has no anchor, no class-frontier snapshot pair, no
@@ -1620,11 +1667,14 @@ the LQ/STA/STD allocation pointers above.
 ### 9.3 Semantic hooks
 
 - **Descriptor dispatch (allocation).** On LDOP/STOP dispatch,
-  in program order: allocate the LSQ entry; for a load,
-  snapshot the STA frontier as its anchor and (chained) both
-  frontier[k] and frontier[0] at the same allocation point
-  (class-0 chained: frontier[0] only — O14, §7.5); allocate
-  a result slot unless kind = 3;
+  in program order: allocate the LSQ entry; for a
+  result-allocating load, snapshot the STA frontier as its
+  anchor and (chained) both frontier[k] and frontier[0] at
+  the same allocation point (class-0 chained: frontier[0]
+  only — O14, §7.5) and allocate a result slot; a kind = 3
+  descriptor takes no anchor, no frontier snapshot, and no
+  result slot (O15, §7.5), but a non-reuse kind = 3 still
+  consumes a hand-13 phase ordinal;
   record the descriptor's ROB tag. Descriptors do not issue to
   a lane and do not move the cursor.
 - **PAD dispatch.** PAD takes effect in program order at
@@ -1643,8 +1693,9 @@ the LQ/STA/STD allocation pointers above.
   unfilled entry awaiting that phase (per kind, in allocation
   order); at completion the value fills the tagged entry,
   regardless of completion order across lanes. A reuse
-  descriptor performs no phase wait: its address is its
-  predecessor's address + offset, available at allocation.
+  descriptor (kind = 3 included) performs no phase wait: its
+  address is its predecessor's address + offset, available at
+  allocation, and it consumes no phase ordinal.
 - **Load execution.** When a load's address has arrived (or was
   reused): resolve the contract — none: read memory; unknown:
   wait until the STA drain reaches the anchor; guaranteed:
@@ -1654,7 +1705,15 @@ the LQ/STA/STD allocation pointers above.
   speculative-ready was set at issue on the assumed L1 hit
   (fiber-issue.md); confirmed-ready sets on arrival. A fault
   is recorded in the entry and raised at the descriptor's
-  retire, never at a reader.
+  retire, never at a reader. **Kind = 3 is carved out of
+  this hook** (O15, §7.5): no contract resolution, no result
+  slot, no fault record — when its address is known (phase
+  arrived or reuse-bound), issue the one-off fill (and the
+  stream trigger, if stream ≠ 0) subject to the
+  cacheable-pages-only rule, dropping silently on any fault
+  or non-cacheable/MMIO address, RFO intent included; the
+  descriptor then retires on fill-issue, never awaiting
+  fill-return.
 - **Store execution.** A store applies to memory when its
   descriptor retires and both phases have arrived. A store
   whose phases never arrive blocks retire (contract breach by
@@ -1715,8 +1774,9 @@ the LQ/STA/STD allocation pointers above.
   commit-ordered: a PUSH/LDESC writes stack memory only
   when it commits, in program order — a flushed PUSH
   writes nothing. Stream ids bind to absolute stack slots
-  at dispatch: a triggering load captures pfsp + (id−1)×16
-  at allocation and a PFCONF captures its target slot at
+  at dispatch: a triggering descriptor (load or kind = 3)
+  captures pfsp + (id−1)×16 at allocation and a PFCONF
+  captures its target slot at
   dispatch, so later window shifts (or flush + re-dispatch)
   do not retarget either. PUSH/LDESC overflow traps
   precisely at the instruction with no state change. On
@@ -1751,7 +1811,8 @@ An implementation must trap (illegal instruction) on:
 4. A SPEC destination other than §7.2's stack-adjust pattern;
    SPEC with payload[3:2] ≠ 0; SPEC naming LR, the fiber
    register, or const 0 (any class).
-5. LDOP with kind = 3 (prefetch-only) and mode ≠ none.
+5. LDOP with kind = 3 (prefetch-only) and mode ≠ none
+   (§7.5, O15 ruled; its dep field is MBZ under item 6).
 6. LDOP.X with dep ≠ 0 in modes none/unknown; LDOP.X chained
    with dep [5:4] ≠ 0.
 7. Any descriptor with reuse = 0 and offset ≠ 0.
@@ -2098,19 +2159,33 @@ an item is ruled.
   class-0 aliasing — unsound across the ABI boundary, since
   escaped stores are class 0 by rule and may alias
   anything).
-- **O15 — kind = 3 (prefetch-only) is provisional.** The
-  prefetch-only descriptor (§7.5, kind 3) was invented by
-  the encoding pass; isa-outline.md reserves kind 3. It
-  also conflicts with the outline on two points: it
-  allocates no result slot and does not advance the
-  load-result count, where the outline counts
-  result-allocating descriptors; and its fault treatment
-  (an address phase is consumed, §7.5/§9.3) does not state
-  the fault suppression a prefetch requires. The encoding
-  stands marked provisional in §7.5 pending a ruling:
-  adopt kind 3 as specified, adopt it with the counting /
-  fault rules repaired, or return kind 3 to reserved and
-  express prefetch-only accesses another way.
+- **O15 — kind = 3 (prefetch-only): RULED 2026-12-21,
+  option (a′), kept with the stream field live.** The
+  [provisional] mark is removed; §7.5 pins the semantics
+  and isa-outline.md no longer reserves kind 3. A kind = 3
+  descriptor allocates an LSQ/LDA entry (address phase binds
+  by ordinal as usual) but no result slot, so load-result
+  distance counts result-allocating descriptors only and
+  phase-ordinal vs result-distance counts diverge by exactly
+  the kind = 3 population (§1.1). Stream = 0 is a one-off
+  prefetch; stream ≠ 0 is one-off plus stream trigger, with
+  trigger binding and granularity latching as for load
+  descriptors. Lifecycle pinned: no anchor/class-frontier
+  snapshot; carved out of fault-at-retire (drop on fault,
+  cacheable pages only, non-cacheable/MMIO drops silently,
+  RFO intent included); retires on fill-issue, not
+  fill-return; reuse form binds positionally and awaits no
+  address phase. Mode must be none and dep is MBZ; size is
+  the fill-granularity hint and the stream element size
+  when triggering. Option (b), reverting kind = 3 to
+  reserved and expressing one-off prefetch as
+  load-and-discard, was considered and not taken — a load
+  can fault, so it cannot cover speculative pointer-chase
+  prefetch. Note the originally posed (a)/(c) split
+  (stream field must-be-0 vs stream-trigger-only) was
+  false: the standing text already applied the stream field
+  to kind = 3, so keeping both readings is one option, (a′),
+  not two.
 - **O16 — Trap return/cause and flush value state are
   unpinned.** No encoding exists for a trap return, a trap
   cause, or a fault address; §9.3's trap hook assumes a

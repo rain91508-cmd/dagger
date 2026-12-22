@@ -23,6 +23,18 @@ PFCONF (isa-encoding.md §5.2) is the configuration
 instruction; stream ids are 1–7 and index the current
 descriptor window (below).
 
+Reconciliation (2026-12-21, O15 ruled (a′) —
+isa-encoding.md §7.5, §11): the kind = 3 prefetch-only
+descriptor is kept with its stream field live. Stream = 0
+is a one-off software prefetch for irregular accesses the
+stream mechanism does not cover; stream ≠ 0 is that one-off
+plus a trigger of the named stream, with the same trigger
+binding and granularity latching as a triggering load. It
+allocates an LSQ/LDA entry but no result slot (excluded
+from load-result distance counting), takes no anchor or
+frontier snapshot, drops on fault, fills only from
+cacheable pages, and retires on fill-issue.
+
 ## Motivation
 
 Conventional data prefetchers spend most of their area and power on
@@ -61,7 +73,9 @@ boundary:
      access.
 2. **Triggering loads carry a stream id.** A few bits on the load
    encoding name the stream this access belongs to ("none" is one
-   value). When a triggering load is allocated, its stream's pattern
+   value); a kind = 3 prefetch-only descriptor with stream ≠ 0
+   triggers likewise, in addition to its own one-off fill
+   (O15, above). When a triggering load is allocated, its stream's pattern
    engine generates prefetch addresses ahead of the load's address
    along the configured pattern.
 3. **Hardware decides when and how far.** Per stream, hardware keeps
@@ -71,9 +85,12 @@ boundary:
    bandwidth headroom, and a per-stream **usefulness counter**
    (demand hits on prefetched lines vs unused prefetches). The
    compiler does not encode a prefetch distance anywhere.
-4. **Prefetches are non-binding fills.** No LQ entry, no destination
-   PRF, no interaction with the LSQ dependence contract
-   (`lsq-hands.md`). A prefetch drops silently on a translation
+4. **Prefetches are non-binding fills.** Stream-generated
+   prefetches take no LQ entry, no destination PRF, and no
+   interaction with the LSQ dependence contract
+   (`lsq-hands.md`); a kind = 3 descriptor's one-off fill
+   rides its own LSQ/LDA entry but likewise has no result
+   slot and no contract interaction. A prefetch drops silently on a translation
    fault, stops at a page boundary without a known next-page
    translation, and never raises an exception. Fills come
    **only from cacheable pages** (TLB attribute check): a
