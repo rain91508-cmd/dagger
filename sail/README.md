@@ -1,11 +1,12 @@
 # DAGGER Sail model
 
 Executable Sail specification of the DAGGER ISA, following
-`docs/design/isa-encoding.md`. The full encoding space decodes, the
-integer/control core, the FP48/RR3 floating-point semantics and
-the memory descriptor/phase/contract semantics execute end-to-end,
-and everything else is an explicit not-implemented stub (distinct
-from an illegal-encoding trap). The
+`docs/design/isa-encoding.md`. The full encoding space decodes, and
+the integer/control core, the FP48/RR3 floating-point semantics,
+the memory descriptor/phase/contract semantics, and the prefetch
+stream / descriptor-stack semantics execute end-to-end; FENCE is
+the only remaining not-implemented stub (semantics deferred, O5),
+distinct from an illegal-encoding trap. The
 model is the semantics oracle for the future assembler/LLVM work.
 Behaviours the encoding doc originally left ambiguous were ruled
 2026-12-22 in `docs/design/ambiguity-rulings.md` (the review
@@ -65,7 +66,7 @@ test ELFs) are git-ignored.
 | `types.sail` | parameters (`nlanes`, default 4, encoding max 8), LSQ/stream entry types, model exceptions |
 | `state.sail` | architectural state inventory and operand read semantics |
 | `platform.sail` | memory interface, trap entry, ECALL simulator syscalls |
-| `memory.sail` | descriptor allocation, phase binding, contract resolution, store commit, descriptor retire/fault delivery, destination writes |
+| `memory.sail` | descriptor allocation, phase binding, contract resolution, store commit, descriptor retire/fault delivery, destination writes, stream descriptors + descriptor stack (PFCONF/LDESC/PUSH/POP, trigger, spill/refill) |
 | `decode.sail` | parcel-length decode, AST, field extraction, illegal-encoding checks |
 | `fp.sail` | FP48/RR3 semantics over Berkeley SoftFloat foreign calls |
 | `execute.sail` | execute semantics; stubs raise `Error_not_implemented` |
@@ -90,7 +91,14 @@ load descriptor entries in a 96-deep ring, store entries in the
 64-deep STA ring, with a unified 160-entry descriptor queue giving
 allocation (retire) order across loads and stores. Positions,
 anchors and frontiers are monotonic counters; ring slots are
-derived modulo depth.
+derived modulo depth. The stream-descriptor window (ids 1-7) is
+a cached view of the 16-byte descriptor slots at `pfsp` in thread
+memory: PFCONF/LDESC configuration and trigger updates (latched
+granularity, watermark) dirty the cache, and the whole window
+image is written back to stack memory at PUSH/POP/LDESC commit,
+so window/watermark state is observable in the spill image.
+WRCSR `pfsp` refills the window from stack memory with no
+writeback. See "Streams and the descriptor stack" below.
 
 ## Memory semantics and resolution point
 
@@ -103,7 +111,8 @@ also snapshots `frontier[k]` and `frontier[0]` at the same point
 alias class + chain link and updates its per-class frontier at
 allocation. Kind = 3 (prefetch-only, O15) allocates an LDA entry
 only: no result slot, no anchor, no frontier snapshot, mode must be
-none; the stream field is recorded. Reuse descriptors bind to the
+none; its stream field triggers at allocation like a load's
+(below). Reuse descriptors bind to the
 preceding same-kind descriptor's address plus the signed offset
 and await no address phase; a reuse store still awaits its STD
 data phase. PAD 13 mints born-ready null load entries (null value
@@ -156,6 +165,52 @@ ECALL, where hardware would stall. Sizes B/H/W/D and kinds
 sign-extend / zero-extend / FP bit pattern are implemented; store
 data truncates to the access size, little-endian.
 
+## Streams and the descriptor stack
+
+PFCONF configures a window descriptor (base/stride/count/form/
+intent; stream 0 and form >= 2 are decode-illegal), resetting its
+watermark and latched granularity. LDESC is PUSH n plus bulk
+template load: n 64-bit literal templates follow the header
+(PC skips the literal block), each base = src1 + signed offset32,
+valid = 0 templates are sparse invalid slots, and template
+validation (ruling 8) precedes the overflow trap. PUSH n / POP n
+(SYS16/SYS32 sysops) shift the sliding window over the
+memory-backed descriptor stack: `pfsp` is the byte address of
+window descriptor 1, PUSH moves it down n*16 (entering ids 1-n
+fresh invalid, caller low ids renumber +n and stay triggerable,
+high ids spill to stack memory with watermarks), POP refills
+from stack memory so spilled descriptors resume where they left
+off. Spill/refill uses the doc's 16-byte descriptor image; in
+this sequential model the commit-ordered writeback happens at
+PUSH/POP/LDESC execution. Overflow (attempted pfsp below
+`pflimit`, including unsigned underflow at the pfsp = pflimit = 0
+reset state) traps cause 5 with `tfaddr` = attempted pfsp and
+no state change. POP has no underflow trap or top bound: an
+unbalanced POP is a contract violation whose window contents are
+unspecified hint garbage; the model flags only POP in the reset
+state and otherwise executes the mechanical refill (rulings
+25-26, 29).
+
+A load descriptor with stream id 1-7 (kind = 3 included) triggers
+its stream at descriptor allocation, the dispatch binding point;
+stream 0 is no trigger. The first trigger after configuration
+latches the element granularity from the load size (B/H/W/D);
+a mismatched later size, a trigger on an invalid or
+reserved-form descriptor, and PFCONF/trigger/POP before the
+stack is configured are contract breaches the checked model
+flags (ruling 25). Watermark advance is the hardware degree
+policy, implementation-defined architecturally (monotonic,
+capped at the pattern total: 1D count + 1, 2D rows x row
+length); this model uses degree 1, one element per trigger
+(ruling 24). Intent/RFO is recorded descriptor state. Prefetch
+fills are hint-only: there is no cache model and no
+architectural memory effect, and functional memory is
+all-cacheable (ruling 12), so the cacheable-pages-only fill rule
+never drops a fill here and intent has no observable fill
+effect. The observable stream state is the window and its spill
+image contents, plus PFCONF/trigger behaviour after renumbering,
+spill/refill, and WRCSR-`pfsp` refill.
+
 ## Implemented
 
 - Decode: all 16/32/48/64-bit forms, field extraction and the doc's
@@ -177,8 +232,10 @@ data truncates to the access size, little-endian.
   null loads, PAD14 null store pairs),
   BR.S (BRS.Z/BRS.NZ), BR32 (BRZ/BRNZ), CALL32, JMP48, LI48, LI64,
   RDSPEC (RDTLS/RDLANE/RDPC/RDCURSOR), TAP.S (incl. phase writes),
-  SYS16/SYS32/SYS64 ECALL/EBREAK/TRET, SETTLS/SETSP/SETLR,
-  RDCSR/WRCSR over the doc's CSR map. Full operand semantics:
+  SYS16/SYS32/SYS64 ECALL/EBREAK/TRET, PUSH/POP window shifts,
+  SETTLS/SETSP/SETLR, PFCONF, LDESC,
+  RDCSR/WRCSR over the doc's CSR map (WRCSR pfsp refills the
+  descriptor window). Full operand semantics:
   locality/hand/distance, remote hand-0 window, specials,
   load-result window reads, FIBER/DUAL/HAND/SPEC destination modes.
 - Memory: LDOP16/LDOP.X/STOP16/STOP.X descriptor allocation
@@ -188,13 +245,20 @@ data truncates to the access size, little-endian.
   the O14 dual merge-walk), store commit in STA order, load/store
   faults recorded on the descriptor and delivered at descriptor
   retire, ECALL drain. See "Memory semantics" above.
+- Streams: PFCONF configuration, LDESC bulk load (sparse
+  templates, base = src1 + offset32, literal skip), PUSH/POP
+  sliding window with spill/refill through stack memory,
+  trigger-on-allocation with granularity latching and degree-1
+  watermark advance, intent recorded. See "Streams and the
+  descriptor stack" above.
 - Traps: precise entry per S7.11 (tcause/tfaddr/tepc/tcursor, cursor = 0,
   PC = tvec), TRET return, including instruction-fetch fault
-  cause 6 for odd/unmapped PC (ambiguity ruling 7). With no handler
-  installed (tvec = 0) the platform reports the trap and halts with
-  exit code 128 + cause instead of transferring to PC 0 (platform
-  convention, ruling 11). LDESC template validation (ruling 8)
-  runs before the stubbed descriptor-stack execution.
+  cause 6 for odd/unmapped PC (ambiguity ruling 7) and
+  descriptor-stack overflow cause 5 (tfaddr = attempted pfsp).
+  With no handler installed (tvec = 0) the platform reports the
+  trap and halts with exit code 128 + cause instead of
+  transferring to PC 0 (platform convention, ruling 11). LDESC
+  template validation (ruling 8) precedes the overflow trap.
 - ECALL with no handler installed is a simulator syscall using the O17
   mailbox ABI (number at hand-0 distance 0, args at distances 1-6, return
   published to hand 0): `write` = 64 (fd, buf, len), `exit` = 93 (code).
@@ -203,12 +267,12 @@ data truncates to the access size, little-endian.
 
 ## Stubbed (decode + illegal checks done, execute raises not-implemented)
 
-- PFCONF, LDESC, PUSH/POP, FENCE32.
-- Stream-descriptor window refill on pfsp writes; stream watermark
-  engine and PFCONF configuration. Descriptor stream fields are
-  recorded and kind = 3 fills issue, but stream state is hint state
-  with no architectural effect in the functional model, and element
-  granularity latching is not modelled.
+- FENCE32 / SYS64 FENCE (semantics deferred to the memory model, O5).
+- Prefetch fill timing/degree beyond the degree-1 watermark
+  policy, usefulness counters, and any cache model: fills are
+  hint-only with no architectural effect, and functional memory
+  is all-cacheable (ruling 12), so cacheable-only dropping and
+  RFO intent have no observable effect here.
 - Speculation/checkpoint-or-commit squash (S7.11): the sequential
   model delivers faults at descriptor retire in allocation order
   but does not roll back younger program-order state, so a handler
@@ -256,9 +320,32 @@ and exact output where a program prints.
   conditional load on both paths (null value vs real value at the
   same result distance), multi-entry PAD 13/14.
 - `mem_prefetch.elf`: kind = 3 fault drop with no result slot
-  (result distance unshifted), stream field, LDA phase ordinal
-  consumption, reuse kind = 3 with no phase/result, reuse load
-  binding to a prefetch address, reuse kind = 3 fault drop.
+  (result distance unshifted), configured-stream trigger, LDA
+  phase ordinal consumption, reuse kind = 3 with no phase/result,
+  reuse load binding to a prefetch address, reuse kind = 3 fault
+  drop.
+- `stream_basic.elf`: PFCONF + demand/kind = 3 triggers (stream 0
+  no trigger), granularity latch, watermark/intent observable in
+  the spill image, PUSH renumbering with the caller stream still
+  triggerable at its renumbered id, POP round-trip watermark
+  survival, PFCONF watermark/granularity reset, 1D and 2D
+  watermark caps, SYS32 PUSH form.
+- `stream_stack.elf`: LDESC sparse templates, base = src1 +
+  offset32, literal skip, nested PUSH/POP spill/refill with
+  watermark survival, entering-slot invalidation, PUSH 8/POP 8
+  context writeback protocol, WRCSR-pfsp refill, unbalanced POP
+  mechanical refill of a forged image.
+- `stream_trap.elf`: handler-observed PUSH and LDESC overflow
+  (cause 5, tfaddr = attempted pfsp, pfsp/window unchanged,
+  skip-and-TRET resume; LDESC traps whole, no template loaded).
+- `stream_breach_gran.elf` / `stream_breach_invalid.elf` /
+  `stream_breach_unconf.elf` / `stream_breach_pop.elf`: contract
+  breaches (granularity mismatch, trigger on invalid descriptor,
+  PFCONF before stack configuration, POP in the reset state),
+  exit 4.
+- `stream_overflow_reset.elf` / `stream_overflow_limit.elf`:
+  descriptor-stack overflow cause 5 with no handler (reset state
+  with wrapped tfaddr; PUSH below pflimit), exit 133.
 - `mem_loop.elf`: 100 store/load iterations; descriptor/STA/result
   rings wrap and retire in order.
 - `mem_fault_load.elf` / `mem_fault_store.elf`: fault trap cause
@@ -328,16 +415,22 @@ use a second PT_LOAD data segment at 0x20000 for initial patterns.
 
 The 20 ambiguities found while modelling were ruled 2026-12-22,
 with ruling 21 (read-before-write operand order) added during
-the RR48/RI48/M/BR.CMP/CALL.X execute completion and rulings
+the RR48/RI48/M/BR.CMP/CALL.X execute completion, rulings
 22-23 (canonical NaN / RISC-V conversion saturation; FCVT.D.S
 high bits and the FP select predicate) during the FP48/RR3
-execute completion;
+execute completion, and rulings 24-29 (trigger point and
+degree-1 watermark policy; invalid/unconfigured stream use and
+granularity mismatch as flagged contract violations; POP
+underflow; boundary coherence; spill/refill faults and forged
+images; overflow underflow and LDESC trap state) during the
+streams + descriptor-stack execute completion;
 see `docs/design/ambiguity-rulings.md` for alternatives, choice,
 and rationale per item, and `isa-encoding.md` for the pins. The
 model is aligned to every ruling (behaviour flips: FIBER payload
 nonzero now illegal, odd/unmapped PC traps fetch-fault cause 6,
-LDESC templates validated before the stub). No ambiguity
-markers remain in the source.
+LDESC templates validated before execution, and
+`mem_prefetch.elf` now configures the stream it triggers). No
+ambiguity markers remain in the source.
 
 **Platform conventions (not ISA, ruling 11).** ECALL with no
 handler: simulator syscalls write = 64, exit = 93, unknown

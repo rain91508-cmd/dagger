@@ -7,10 +7,11 @@
    (fp.sail), BR.CMP, CALL.X, SETF, PAD (incl. PAD 13/14 null
    entries), BR.S, BR32, CALL32, JMP48, LI48, LI64, TAP.S
    (incl. phase writes), RDSPEC, ECALL/EBREAK, TRET,
-   RDCSR/WRCSR, SETTLS/SETSP/SETLR, and memory descriptors
+   RDCSR/WRCSR, SETTLS/SETSP/SETLR, memory descriptors
    LDOP16/LDOP.X/STOP16/STOP.X with phase writes and contract
-   resolution (memory.sail). Stubbed: PFCONF/stream engine,
-   LDESC, PUSH/POP, FENCE. */
+   resolution, and PFCONF/LDESC/PUSH/POP stream-descriptor
+   stack semantics (memory.sail). Stubbed: FENCE only
+   (semantics deferred, O5). */
 
 function place_delta(delta : int) -> (int, int) = {
   let lane = cursor_lane();
@@ -137,11 +138,13 @@ function csr_write(addr : int, value : xlenbits) -> bool =
     3 => if unsigned(value[7 .. 5]) <= 4
              then { fflags = value[4 .. 0]; frm = value[7 .. 5]; true }
              else false,
+    /* Writing pfsp refills the descriptor window from stack
+       memory at the new pfsp (S7.10), with no writeback of the
+       old window and even when the value is unchanged: the
+       context-restore half of the writeback protocol. */
     1984 => if value[3 .. 0] == 0b0000
-             then { pfsp = value; true } else false,
-    /* NOTE: writing pfsp refills the descriptor window from stack
-       memory (S7.10); window refill is stubbed with the rest of
-       descriptor-stack execution, so the window is left as-is. */
+             then { pfsp = value; refill_window(); true }
+             else false,
     1985 => if value[3 .. 0] == 0b0000
              then { pflimit = value; true } else false,
     1986 => { tcause = zero_extend(value[7 .. 0]); true },
@@ -152,6 +155,12 @@ function csr_write(addr : int, value : xlenbits) -> bool =
     _     => false   /* read-only counters and undefined CSRs */
   }
 
+/* SYS16/SYS32 sysops (S2.8/S3.6): ECALL/EBREAK/TRET plus
+   PUSH n (sysop 6-13, n = sysop - 5) and POP n (sysop 14-21,
+   n = sysop - 13) shifting the stream-descriptor window
+   (S7.10). PUSH/POP are fiber-less and do not move the cursor;
+   PUSH overflow traps cause 5 with no state change. Decode has
+   already rejected every other sysop here. */
 function execute_sys(sysop : int) -> unit = {
   if sysop == 0 then {
     if drain_memory() then () else handle_ecall()
@@ -160,7 +169,12 @@ function execute_sys(sysop : int) -> unit = {
   else if sysop == 22 then {
     nextPC = tepc;
     cursor = tcursor[7 .. 0]
-  } else not_implemented("PUSH/POP descriptor-stack window shift")
+  }
+  else if 6 <= sysop & sysop <= 13 then {
+    let _ = push_window(sysop - 5);
+    ()
+  }
+  else pop_window(sysop - 13)
 }
 
 function execute(instr : ast) -> unit = {
@@ -391,12 +405,34 @@ function execute(instr : ast) -> unit = {
                    else if a != 0x0000000000000000 then b else c;
       write_dst(lane, fiber, dst, result)
     },
-    PFCONF(_, _, _, _, _, _, _) => not_implemented("PFCONF stream configuration"),
-    LDESC(_, cnt, _) => {
-      /* Template validation before any state change (ruling 8):
-         valid = 1 with form >= 2 is illegal; valid = 0 templates
-         are sparse placeholders, other bits ignored. Descriptor-
-         stack execution itself remains stubbed. */
+    PFCONF(absfiber, stream_id, src, stride, form, count, intent) => {
+      /* Fiber-bearing long form (S5.2): re-bases the cursor,
+         reads the base source in the placement fiber, and
+         configures the named window descriptor, resetting its
+         watermark and latched granularity (S7.7). Stream 0 and
+         form >= 2 are decode-illegal. The chain value is
+         unchanged; there is no destination write. */
+      check_pf_configured("PFCONF");
+      let (lane, fiber) = place_abs(absfiber);
+      let base = read_src(lane, fiber, src);
+      configure_stream(stream_id, base, stride, form, count,
+                       intent == 0b1)
+    },
+    LDESC(absfiber, cnt, src1) => {
+      /* PUSH n plus bulk template load (S5.5/S7.10). Template
+         validation runs before any state change (ruling 8):
+         valid = 1 with form >= 2 is illegal, valid = 0 is a
+         sparse placeholder with other bits ignored, and
+         illegal-encoding checks precede the overflow trap.
+         Overflow traps whole (cause 5, attempted pfsp in
+         tfaddr): no window shift, no template loaded, cursor
+         unmoved, so TRET re-executes the LDESC. On success the
+         cursor re-bases to the absolute fiber, src1 is read in
+         that placement, the window pushes n, and templates
+         load into ids 1-n with base = src1 + signed offset32,
+         watermark reset and granularity cleared; sparse slots
+         are left invalid. Sequential fetch skips the literal
+         block via cur_len (8 + 8n, set at decode). */
       let n = unsigned(cnt) + 1;
       var bad : bool = false;
       var i : int = 0;
@@ -407,7 +443,32 @@ function execute(instr : ast) -> unit = {
         i = i + 1
       };
       if bad then raise_trap(0, 0x0000000000000000, cur_pc)
-      else not_implemented("LDESC descriptor-stack load")
+      else if desc_stack_overflow(n)
+      then raise_trap(5, sub_bits(pfsp, to_bits64(n * 16)), cur_pc)
+      else {
+        let (lane, fiber) = place_abs(absfiber);
+        let group_base = read_src(lane, fiber, src1);
+        let _ = push_window(n);   /* overflow checked above */
+        var j : int = 0;
+        while j < n {
+          let idx = j;
+          assert (0 <= idx & idx < 7);
+          let t = mem_read64(cur_pc + to_bits64(8 + 8 * j));
+          if t[0] == 0b1 then {
+            let off : xlenbits = sign_extend(t[63 .. 32]);
+            stream_window[idx] = struct {
+              valid = true, form = t[3 .. 2],
+              base = group_base + off, stride = t[19 .. 4],
+              count = t[31 .. 20], intent = t[1] == 0b1,
+              gran = 0b00, gran_valid = false, watermark = 0
+            }
+          } else stream_window[idx] = default_stream_desc();
+          j = j + 1
+        };
+        /* Boundary coherence: template/sparse images are in
+           stack memory at LDESC commit (ruling 27). */
+        writeback_window()
+      }
     },
     _ => not_implemented("future ast clause")
   }

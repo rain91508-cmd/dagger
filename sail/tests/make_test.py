@@ -518,6 +518,10 @@ def build_mem_prefetch():
     pat16 = 0xB0B0B0B0B0B0B0B0
     pat32 = 0xC0C0C0C0C0C0C0C0
     p = Prog().setf0()
+    # Stream 1 is configured before it is triggered (S7.7/S7.10):
+    # descriptor stack window at DATA+0x700, bound DATA+0x400.
+    _setup_stack(p, DATA + 0x700, DATA + 0x400)
+    _pfconf(p, 1, DATA, 4, 0, 15, 0)
     # Kind=3 to a faulting address drops silently and allocates no
     # result slot: the next load is still at result distance 0.
     p.ldop(D, NONE, kind=PREFETCH).lda(0)
@@ -1587,6 +1591,357 @@ def build_fp_chain():
     return p.build(), make_data({})
 
 
+
+# --- Stream / descriptor-stack tests (S7.7/S7.10) -------------------
+# Descriptor stack window at STACK = DATA+0x700, bound DATA+0x400
+# unless a program says otherwise. Watermark/window state is
+# observed through the spill image in stack memory after a
+# PUSH/POP/LDESC boundary writeback (ordinary loads of the stack
+# region are test-only observability; architecturally the region
+# is runtime-owned and program accesses aliasing it are a
+# contract violation, S7.10). Model watermark policy is degree 1:
+# one element per trigger, capped at the pattern total (ruling 24).
+
+PFSP, PFLIMIT, TCAUSE, TFADDR, TEPC, TVEC = 1984, 1985, 1986, 1987, 1988, 1989
+STACK = 0x20700            # DATA + 0x700
+STACK_LIMIT = 0x20400      # DATA + 0x400
+
+
+def pfconf_enc(stream, base_src, stride, form, count, intent):
+    v = ((intent << 59) | ((count & 0xFFF) << 47) | (form << 45)
+         | ((stride & 0xFFFF) << 29) | (base_src << 19)
+         | (stream << 16) | (0 << 8) | (0x01 << 2) | 0b11)
+    return struct.pack("<Q", v)
+
+
+def sys16_enc(sysop):
+    return struct.pack("<H", (sysop << 7) | (0x1F << 2))
+
+
+def sys32_enc(sysop):
+    return struct.pack("<I", (sysop << 7) | (0x1D << 2) | 0b01)
+
+
+def push_enc(n):
+    return sys16_enc(5 + n)          # PUSH n, sysop 6-13
+
+
+def pop_enc(n):
+    return sys16_enc(13 + n)         # POP n, sysop 14-21
+
+
+def ldesc_enc(cnt, src1):
+    v = (src1 << 19) | ((cnt - 1) << 16) | (0 << 8) | (0x04 << 2) | 0b11
+    return struct.pack("<Q", v)
+
+
+def template_enc(offset, count, stride, form, intent, valid):
+    v = (((offset & 0xFFFFFFFF) << 32) | ((count & 0xFFF) << 20)
+         | ((stride & 0xFFFF) << 4) | (form << 2) | (intent << 1) | valid)
+    return struct.pack("<Q", v)
+
+
+def _setup_stack(p, pfsp, pflimit):
+    _wrcsr(p, PFLIMIT, pflimit)
+    return _wrcsr(p, PFSP, pfsp)
+
+
+def _pfconf(p, stream, base, stride, form, count, intent):
+    _load_hand(p, 1, base)
+    return p.fixed(pfconf_enc(stream, H1_SRC, stride, form, count, intent))
+
+
+def _trigger(p, size, stream, kind=ZEXT, addr=None):
+    p.ldop(size, NONE, kind=kind, stream=stream)
+    return p.lda(DATA if addr is None else addr)
+
+
+def _check_mem(p, addr, expected, fail):
+    p.ldop(D, NONE).lda(addr)
+    p.fixed(ri32(0x0B, 0, DUAL_H1, result_src(0), 0))
+    return _check_h1(p, expected, fail)
+
+
+def _desc_hi(stride, count, form, intent, valid, gran, gran_valid, wm):
+    return ((stride & 0xFFFF) | (count << 16) | (form << 28)
+            | (intent << 30) | (valid << 31) | (gran << 32)
+            | (gran_valid << 34) | (wm << 35))
+
+
+def _check_desc(p, addr, base, stride, count, form, intent,
+                gran, gran_valid, wm, f):
+    _check_mem(p, addr, base, f())
+    return _check_mem(p, addr + 8,
+                      _desc_hi(stride, count, form, intent, 1,
+                               gran, gran_valid, wm), f())
+
+
+def _check_desc_invalid(p, addr, f):
+    _check_mem(p, addr, 0, f())
+    return _check_mem(p, addr + 8, 0, f())
+
+
+def build_stream_basic():
+    f = FailCodes(20)
+    p = Prog().setf0()
+    _setup_stack(p, STACK, STACK_LIMIT)
+    # PFCONF + demand/kind=3 triggers latch granularity D and
+    # advance the watermark; stream 0 triggers nothing.
+    _pfconf(p, 1, DATA, 8, 0, 15, 1)
+    _trigger(p, D, 1)
+    _trigger(p, D, 1, addr=DATA + 8)
+    _trigger(p, D, 1, kind=PREFETCH)
+    _trigger(p, D, 0)
+    _pfconf(p, 7, DATA + 0x100, -8, 0, 3, 0)
+    _trigger(p, W, 7)
+    # PUSH 1 spills id 7 (watermark in the image), id 1 renumbers
+    # to id 2, entering id 1 is invalid.
+    p.fixed(push_enc(1))
+    _check_csr(p, PFSP, STACK - 16, f())
+    _check_desc(p, STACK + 96, DATA + 0x100, -8, 3, 0, 0, W, 1, 1, f)
+    _check_desc_invalid(p, STACK - 16, f)
+    # Fresh id 1 configures independently; caller stream stays
+    # triggerable at renumbered id 2 (watermark 3 -> 4).
+    _pfconf(p, 1, DATA + 0x200, 4, 0, 7, 0)
+    _trigger(p, W, 1)
+    _trigger(p, D, 2)
+    p.fixed(push_enc(6))
+    _check_csr(p, PFSP, STACK - 112, f())
+    _check_desc(p, STACK, DATA, 8, 15, 0, 1, D, 1, 4, f)
+    _check_desc(p, STACK - 16, DATA + 0x200, 4, 7, 0, 0, W, 1, 1, f)
+    # POP round-trip: both descriptors resume with watermarks.
+    p.fixed(pop_enc(6))
+    _trigger(p, D, 2)
+    p.fixed(pop_enc(1))
+    _check_csr(p, PFSP, STACK, f())
+    _trigger(p, D, 1)
+    _trigger(p, W, 7)
+    p.fixed(push_enc(7))
+    _check_desc(p, STACK, DATA, 8, 15, 0, 1, D, 1, 6, f)
+    _check_desc(p, STACK + 96, DATA + 0x100, -8, 3, 0, 0, W, 1, 2, f)
+    p.fixed(pop_enc(7))
+    # PFCONF resets watermark and granularity: a different size
+    # latches, and the watermark caps at the 2-element total.
+    _pfconf(p, 1, DATA + 0x80, 2, 0, 1, 0)
+    _trigger(p, H, 1)
+    _trigger(p, H, 1)
+    _trigger(p, H, 1)
+    p.fixed(push_enc(7))
+    _check_desc(p, STACK, DATA + 0x80, 2, 1, 0, 0, H, 1, 2, f)
+    p.fixed(pop_enc(7))
+    # 2D form: 2 rows x 4 elements, watermark caps at 8.
+    _pfconf(p, 2, DATA + 0x300, 64, 1, (1 << 6) | 3, 1)
+    for _ in range(9):
+        _trigger(p, B, 2)
+    p.fixed(sys32_enc(6))            # PUSH 1 in the SYS32 form
+    _check_desc(p, STACK + 16, DATA + 0x300, 64, (1 << 6) | 3,
+                1, 1, B, 1, 8, f)
+    _check_desc_invalid(p, STACK - 16, f)
+    p.fixed(pop_enc(1))
+    p.exit_code(0)
+    return p.build(), make_data({}, size=0x1000)
+
+
+def build_stream_stack():
+    f = FailCodes(30)
+    p = Prog().setf0()
+    _setup_stack(p, STACK, STACK_LIMIT)
+    _pfconf(p, 1, DATA, 8, 0, 31, 0)
+    _trigger(p, D, 1)
+    _trigger(p, D, 1)
+    # LDESC 2: template 1 base = src1 + (-64), template 2 sparse
+    # (valid = 0, garbage bits ignored). Execution continuing at
+    # the checks proves the literal block is skipped.
+    _load_hand(p, 1, DATA + 0x100)
+    p.fixed(ldesc_enc(2, H1_SRC)
+            + template_enc(-64, 7, 4, 0, 1, 1)
+            + template_enc(12345, 0xABC, -123, 3, 1, 0))
+    _check_csr(p, PFSP, STACK - 32, f())
+    _check_desc(p, STACK - 32, DATA + 0xC0, 4, 7, 0, 1, 0, 0, 0, f)
+    _check_desc_invalid(p, STACK - 16, f)
+    _trigger(p, W, 1)                # template stream, id 1
+    _trigger(p, D, 3)                # caller renumbered to id 3
+    _pfconf(p, 2, DATA + 0x180, 16, 0, 3, 0)
+    _trigger(p, D, 2)
+    # Nested pushes: PUSH 2, configure inner id 1, PUSH 5 spills
+    # template/stream-2/caller with watermarks.
+    p.fixed(push_enc(2))
+    _pfconf(p, 1, DATA + 0x280, 1, 0, 0, 0)
+    _trigger(p, B, 1)
+    p.fixed(push_enc(5))
+    _check_csr(p, PFSP, STACK - 144, f())
+    _check_desc(p, STACK - 32, DATA + 0xC0, 4, 7, 0, 1, W, 1, 1, f)
+    _check_desc(p, STACK - 16, DATA + 0x180, 16, 3, 0, 0, D, 1, 1, f)
+    _check_desc(p, STACK, DATA, 8, 31, 0, 0, D, 1, 3, f)
+    # Nested pops refill in order; watermarks keep advancing.
+    p.fixed(pop_enc(5))
+    _trigger(p, D, 5)                # caller at id 5
+    p.fixed(pop_enc(2))
+    _trigger(p, W, 1)                # template back at id 1
+    _trigger(p, D, 3)
+    p.fixed(pop_enc(2))
+    _check_csr(p, PFSP, STACK, f())
+    _trigger(p, D, 1)
+    p.fixed(push_enc(7))
+    _check_desc(p, STACK, DATA, 8, 31, 0, 0, D, 1, 6, f)
+    # Entering slots reuse the popped template/stream-2 slots
+    # below the window and are invalidated there.
+    _check_desc_invalid(p, STACK - 32, f)
+    p.fixed(pop_enc(7))
+    # Context-switch writeback protocol: PUSH 8 spills the whole
+    # window; restore writes pfsp back (refill) and POPs 8.
+    p.fixed(push_enc(8))
+    _check_csr(p, PFSP, STACK - 128, f())
+    _check_desc(p, STACK, DATA, 8, 31, 0, 0, D, 1, 6, f)
+    _wrcsr(p, PFSP, STACK - 128)
+    p.fixed(pop_enc(8))
+    _check_csr(p, PFSP, STACK, f())
+    _trigger(p, D, 1)
+    # WRCSR pfsp alone refills the window from stack memory.
+    p.fixed(push_enc(8))
+    _wrcsr(p, PFSP, STACK)
+    _check_csr(p, PFSP, STACK, f())
+    _trigger(p, D, 1)
+    # Unbalanced POP after configuration: mechanical refill from
+    # stack memory above the window (ruling 26). A forged image
+    # above the window refills into id 7 and triggers as hint
+    # state only.
+    forged_hi = _desc_hi(8, 7, 0, 1, 1, 0, 0, 3)
+    p.stop(D, 1).sta(STACK + 112).std(DATA + 0x380)
+    p.stop(D, 1, link=1).sta(STACK + 120).std(forged_hi)
+    p.fixed(pop_enc(1))
+    _check_csr(p, PFSP, STACK + 16, f())
+    _trigger(p, D, 7)
+    p.fixed(push_enc(7))
+    _check_desc(p, STACK + 112, DATA + 0x380, 8, 7, 0, 1, D, 1, 4, f)
+    p.exit_code(0)
+    return p.build(), make_data({}, size=0x1000)
+
+
+def _check_csr_handler(p, csr, expected, fail):
+    """CSR check inside a trap handler: on failure clear tvec
+    first so the exit ECALL is a simulator syscall again."""
+    ok = "hok_%d_%d" % (len(p.items), fail)
+    p.fixed(sys64_enc(4, 0, 0, csr))                 # RDCSR -> fiber
+    p.fixed(ri32(0x0B, 0, DUAL_H1, FIB_SRC, 0))      # fiber -> hand1
+    _load_hand(p, 2, expected)
+    p.fixed(rr32(1, 0, FIBER, H1_SRC, short(2, 0)))  # SUB
+    p.brs(False, ok)
+    p.li48(DUAL_H1, 0)
+    p.fixed(sys64_enc(5, 0, H1_SRC, TVEC))           # WRCSR tvec = 0
+    p.exit_code(fail)
+    return p.label(ok)
+
+
+def _tret_skip(p, skip):
+    p.fixed(sys64_enc(4, 0, 0, TEPC))                # RDCSR tepc
+    p.fixed(ri32(0x0B, 0, FIBER, FIB_SRC, skip))     # tepc += skip
+    p.fixed(sys64_enc(5, 0, FIB_SRC, TEPC))          # WRCSR tepc
+    return p.fixed(sys16_enc(22))                    # TRET
+
+
+def build_stream_trap():
+    f = FailCodes(40)
+    p = Prog().setf0()
+    _setup_stack(p, STACK, STACK - 32)
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["handler1"]))
+    p.fixed(sys64_enc(5, 0, H1_SRC, TVEC))
+    _pfconf(p, 1, DATA, 8, 0, 15, 0)
+    _trigger(p, D, 1)
+    p.fixed(push_enc(2))             # pfsp = pflimit, still legal
+    p.fixed(push_enc(1))             # overflow: cause 5 to handler1
+    p.fixed(pop_enc(2))
+    _trigger(p, D, 1)                # window unchanged by overflow
+    # LDESC overflow traps whole: no shift, no template loaded.
+    _wrcsr(p, PFLIMIT, STACK)
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["handler2"]))
+    p.fixed(sys64_enc(5, 0, H1_SRC, TVEC))
+    _load_hand(p, 1, DATA)
+    p.fixed(ldesc_enc(1, H1_SRC)
+            + template_enc(0x999, 7, 4, 0, 1, 1))
+    _wrcsr(p, PFLIMIT, STACK_LIMIT)
+    _trigger(p, D, 1)
+    p.fixed(push_enc(7))
+    _check_desc(p, STACK, DATA, 8, 15, 0, 0, D, 1, 3, f)
+    p.fixed(pop_enc(7))
+    _wrcsr(p, TVEC, 0)
+    p.exit_code(0)
+    # Handler 1: PUSH overflow at pfsp = STACK-32, attempted
+    # STACK-48; pfsp unchanged; skip the 2-byte PUSH and return.
+    p.label("handler1")
+    _check_csr_handler(p, TCAUSE, 5, f())
+    _check_csr_handler(p, TFADDR, STACK - 48, f())
+    _check_csr_handler(p, PFSP, STACK - 32, f())
+    _tret_skip(p, 2)
+    # Handler 2: LDESC overflow at pfsp = STACK, attempted
+    # STACK-16; skip header + literal template (16 bytes).
+    p.label("handler2")
+    _check_csr_handler(p, TCAUSE, 5, f())
+    _check_csr_handler(p, TFADDR, STACK - 16, f())
+    _check_csr_handler(p, PFSP, STACK, f())
+    _tret_skip(p, 16)
+    return p.build(), make_data({}, size=0x1000)
+
+
+def build_stream_breach_gran():
+    # Granularity mismatch: latch D, then trigger with W.
+    p = Prog().setf0()
+    _setup_stack(p, STACK, STACK_LIMIT)
+    _pfconf(p, 1, DATA, 8, 0, 15, 0)
+    _trigger(p, D, 1)
+    _trigger(p, W, 1)                # contract breach
+    p.exit_code(0)                   # unreachable
+    return p.build()
+
+
+def build_stream_breach_invalid():
+    # Trigger on an invalid (never configured) descriptor.
+    p = Prog().setf0()
+    _setup_stack(p, STACK, STACK_LIMIT)
+    _trigger(p, D, 1)                # contract breach
+    p.exit_code(0)                   # unreachable
+    return p.build()
+
+
+def build_stream_breach_unconf():
+    # PFCONF before the runtime configures pfsp/pflimit.
+    p = Prog().setf0()
+    _pfconf(p, 1, DATA, 8, 0, 15, 0)  # contract breach
+    p.exit_code(0)                   # unreachable
+    return p.build()
+
+
+def build_stream_breach_pop():
+    # POP in the reset state: depth is known to be zero.
+    p = Prog().setf0()
+    p.fixed(pop_enc(1))              # contract breach
+    p.exit_code(0)                   # unreachable
+    return p.build()
+
+
+def build_stream_overflow_reset():
+    # PUSH with pfsp = pflimit = 0 traps overflow, tfaddr wraps.
+    p = Prog().setf0()
+    p.fixed(push_enc(1))
+    p.exit_code(0)                   # unreachable
+    return p.build()
+
+
+def build_stream_overflow_limit():
+    # PUSH below pflimit traps overflow, tfaddr = attempted pfsp.
+    p = Prog().setf0()
+    _setup_stack(p, STACK, STACK)
+    p.fixed(push_enc(1))
+    p.exit_code(0)                   # unreachable
+    return p.build()
+
+
+STREAM_TESTS = [
+    ("stream_basic", build_stream_basic),
+    ("stream_stack", build_stream_stack),
+    ("stream_trap", build_stream_trap),
+]
+
 def build_illegal_fp_rm():
     # FP-ARITH rm = 5 is reserved (S7.4/S10).
     return setf(0, 0) + fp48_enc(0x02, 0, FIBER, ZERO, ZERO,
@@ -1710,8 +2065,16 @@ def main():
               build_illegal_fp_chain())
     write_elf(os.path.join(here, "illegal_frm.elf"),
               build_illegal_frm())
+    for name, builder in [
+            ("stream_breach_gran", build_stream_breach_gran),
+            ("stream_breach_invalid", build_stream_breach_invalid),
+            ("stream_breach_unconf", build_stream_breach_unconf),
+            ("stream_breach_pop", build_stream_breach_pop),
+            ("stream_overflow_reset", build_stream_overflow_reset),
+            ("stream_overflow_limit", build_stream_overflow_limit)]:
+        write_elf(os.path.join(here, name + ".elf"), builder())
     names = []
-    for name, builder in MEM_TESTS + CORE_TESTS + FP_TESTS:
+    for name, builder in MEM_TESTS + CORE_TESTS + FP_TESTS + STREAM_TESTS:
         code, data = builder()
         write_elf(os.path.join(here, name + ".elf"), code, data)
         names.append(name + ".elf")

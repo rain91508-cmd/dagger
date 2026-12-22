@@ -18,6 +18,8 @@ Ruling 21 was added 2026-12-22 during the RR48/RI48/M/BR.CMP/
 CALL.X execute completion, under the same instruction.
 Rulings 22–23 were added 2026-12-22 during the FP48/RR3
 execute completion, under the same instruction.
+Rulings 24–29 were added 2026-12-22 during the streams +
+descriptor-stack execute completion, under the same instruction.
 
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
@@ -51,6 +53,12 @@ cost; reversibility.
 | 21 | Operand read vs write order | All sources and the chain value read pre-instruction state; destination/link writes after | pinned |
 | 22 | FP NaN results, tininess, conversion saturation | Canonical quiet NaN, no payload propagation; tininess after rounding; RISC-V saturation incl. NaN → maximum | pinned |
 | 23 | FCVT.D.S high bits; FP select predicate | High 32 bits ignored; FSEL.C/RR3 SEL predicate is the bit pattern (nonzero incl. −0.0/NaN) | pinned |
+| 24 | Stream trigger point; watermark advance | Trigger at descriptor allocation; advance is implementation degree policy, monotonic and capped at pattern total; Sail model degree 1 | pinned + model policy |
+| 25 | Invalid/unconfigured stream use; granularity mismatch | Contract violations, flagged by checked simulator (PFCONF/trigger/POP at pfsp = pflimit = 0; trigger on invalid/reserved-form descriptor; size mismatch) | pinned |
+| 26 | POP underflow / unbalanced POP | No trap and no top bound; contract violation with unspecified hint contents; model flags only pre-configuration POP, otherwise mechanical refill | pinned + model limitation |
+| 27 | Descriptor-stack boundary coherence | Whole-window writeback at PUSH/POP/LDESC commit; entering slots invalidated in image; WRCSR pfsp refills with no writeback, even unchanged | pinned |
+| 28 | Spill/refill faults; forged descriptor image | No fault cause for spill/refill traffic (runtime region assumed mapped); forged fields preserved, reserved-form descriptor inert, watermark saturates | pinned |
+| 29 | Overflow underflow; LDESC trap state | pfsp < n×16 is overflow with tfaddr the wrapped attempted pfsp; overflow/illegal LDESC changes no state incl. cursor | pinned |
 
 ## Entries
 
@@ -487,3 +495,182 @@ NaN chain value, a flag side effect no other select has).
 Pinned in §7.4. Directed tests: FCVT.D.S with garbage high
 bits, FSEL.C/RR3 SEL with −0.0 and NaN-payload predicates and
 payload preservation.
+
+### 24. Stream trigger point and watermark advance
+
+**Choice: the trigger fires at load-descriptor allocation**
+(dispatch), for result-allocating loads and kind = 3 alike,
+binding the stream id to its absolute stack slot and latching
+granularity there; **watermark advance is the hardware degree
+policy — implementation-defined architecturally, monotonic
+within a configuration and capped at the pattern total**
+(1D count + 1 elements, 2D rows × row length). The Sail model
+uses the deterministic degree-1 policy: one element per
+trigger, saturating at the total. Fills are hint-only with no
+architectural memory effect; intent/RFO is recorded state and,
+functional memory being all-cacheable (ruling 12), has no
+observable fill effect in the model.
+
+Alternatives: trigger when the address phase arrives (the
+§9.3 kind = 3 fill-issue point) — rejected as the trigger
+point: the stream id and size are known at allocation, §7.10
+already binds ids to absolute slots at dispatch, and an
+address-time trigger would have to find the descriptor wherever
+a later PUSH/POP moved it for no semantic gain; the kind = 3
+one-off fill still issues at address-known. Position-derived
+watermark (invert base/stride from the trigger address) —
+rejected: stride inversion is a division the pattern engine
+does not otherwise need, is ill-defined off-pattern and for
+stride 0, and the address is not known at the trigger point.
+Fill-the-whole-pattern on first trigger and never-advance were
+rejected as model policies: the first saturates the watermark
+immediately so spill/resume state carries no progress
+information, the second makes the saved watermark meaningless.
+Degree 1 tracks trigger count, which is the loop-iteration
+progress the resume-after-call story needs, and any other
+degree is a legal implementation choice under the pin. Pinned
+in §7.7/§9.3; model policy in `sail/README.md`. Directed
+tests: demand + kind = 3 triggers advance, stream 0 does not,
+1D and 2D caps, watermark observable in the spill image.
+
+### 25. Invalid/unconfigured stream use and granularity mismatch
+
+**Choice: contract violations, flagged as breaches by the
+checked simulator, never traps.** PFCONF, a stream trigger, or
+POP while pfsp = pflimit = 0 (the reset/unconfigured sentinel;
+writing both back to zero returns to that state), a trigger
+naming an invalid descriptor or one refilled with a reserved
+form (≥ 2), and a trigger whose size differs from the latched
+granularity are all compiler/runtime contract violations with
+unspecified hardware behaviour. PUSH/LDESC in the reset state
+remain the exception: they trap as overflow (ruling 29).
+
+Alternatives: silently ignore an invalid/unconfigured trigger
+(hint state, so harmless) — rejected: §7.10/§10 already list
+stream use before configuration and unbalanced POP as contract
+violations, granularity mismatch is explicitly a contract
+violation in §7.7, and the checked-simulator breach family
+(rulings 16, 20) exists to catch exactly these compiler bugs;
+ignoring would also make a renumbering mistake (triggering the
+fresh entering slot instead of the renumbered caller stream)
+invisible. Trap as illegal instruction — rejected: no cause is
+pinned for it, the descriptor contents are hint state that may
+be stale or forged, and precise delivery at descriptor retire
+would buy machinery solely for compiler bugs (the ruling-20
+argument). **Model/test flip:** `mem_prefetch.elf` previously
+triggered stream 1 with no configuration (stream execution was
+stubbed); it now sets up the descriptor stack and PFCONFs the
+stream first, preserving its kind = 3 checks. Pinned in
+§7.7/§7.10/§10. Directed breach tests for mismatch, invalid
+trigger, unconfigured PFCONF, and reset POP.
+
+### 26. POP underflow and unbalanced POP
+
+**Choice: there is no POP underflow trap and no upper bound.**
+POP n always moves pfsp up n×16 and refills the window from
+stack memory at the new pfsp. Popping more than was pushed is
+a compiler contract violation (§7.10/§10) whose window
+contents are unspecified hint garbage — never wrong execution.
+The checked model flags only the detectable case, POP in the
+reset state where the depth is known to be zero (ruling 25);
+after WRCSR pfsp/pflimit it executes the mechanical refill.
+
+Alternatives: extend cause 5 to POP with tfaddr the attempted
+pfsp — rejected: the cause table pins cause 5 to PUSH/LDESC
+overflow, there is no top-of-stack CSR for hardware to check
+against, and a forged/garbage window is harmless by design.
+Track push depth in the model and flag any excess POP —
+rejected: after a context restore (WRCSR pfsp, then POP 8 per
+the §7.10 writeback protocol) the legitimate depth is
+runtime-owned and indistinguishable from an unbalanced POP, so
+a depth counter either false-positives on the restore protocol
+or needs an arbitrary credit that misses real bugs; flagging
+only the known-zero reset depth is the sound subset. Pinned in
+§7.10/§10. Directed tests: reset POP breach; unbalanced POP
+after configuration refills a forged image above the window,
+which then triggers as ordinary hint state.
+
+### 27. Descriptor-stack boundary coherence
+
+**Choice: the whole window image is coherent at every
+PUSH/POP/LDESC commit.** The model writes back all 7 window
+descriptors to their stack slots at the boundary, invalidates
+PUSH entering slots in both window and stack image (including
+the eighth slot of a PUSH 8, below the window), and writes
+LDESC template/sparse slot images at LDESC commit. Between
+boundaries PFCONF/trigger updates dirty the cached window
+only, so a direct read of stack memory may see stale contents
+as §7.10 allows. **WRCSR pfsp refills the window from stack
+memory with no writeback of the old window, even when the
+written value equals the current pfsp.**
+
+Alternatives: write through on every PFCONF/trigger — legal
+(coherence between boundaries is unspecified) but rejected for
+the model: it makes PFCONF write stack memory at configuration
+time, which the caching design does not require, and hides the
+boundary-coherence obligation the tests should pin. Spill only
+the leaving descriptors at PUSH and refill at POP without
+writeback — rejected as unsound: a renumbered survivor updated
+while visible (watermark advance, PFCONF at its renumbered id)
+would lose those updates when POP refills it from its stale
+stack slot; whole-window writeback at the boundary is the
+simplest sound coherence point. Writeback on WRCSR pfsp —
+rejected: it would defeat the pinned skipped-writeback
+behaviour (top window lost) and write the outgoing context's
+dirty window into whatever stack pfsp still named. Pinned in
+§7.10/§9.3. Directed tests: spill images after PUSH/POP/LDESC,
+entering-slot invalidation, PUSH 8/POP 8 writeback protocol,
+WRCSR-pfsp refill both after restore and directly.
+
+### 28. Spill/refill faults and forged descriptor images
+
+**Choice: spill/refill traffic has no fault cause.** The
+descriptor-stack region is runtime-owned and assumed mapped;
+PUSH/POP/LDESC/WRCSR-pfsp accesses to it never trap in the
+model, which reads/writes functional memory directly. A
+refilled image keeps its fields as stored: rsv bits are
+ignored, a valid descriptor with form ≥ 2 is inert until
+PFCONF/LDESC overwrites it or PUSH invalidates the slot
+(triggering it is a contract violation, ruling 25), and a
+watermark above the pattern total is preserved in the image
+and simply never advances.
+
+Alternatives: deliver load/store faults (causes 1/2) or
+overflow (cause 5) for an unmapped stack region — rejected:
+no cause, tepc, or tfaddr reading is pinned for spill traffic,
+the region's mapping is the runtime's obligation like its
+allocation, and hint state must never become a correctness
+fault path. Sanitise the image on refill (clear reserved
+forms, clamp the watermark) — rejected: it invents state the
+image does not carry and breaks image round-trip identity for
+slots that are spilled and refilled without being triggered;
+preservation plus inertness is the smaller rule. Pinned in
+§7.10. The forged-image refill path is directed-tested
+(ruling 26); spill-fault behaviour is untestable in the
+simulator map (only address 0 faults, ruling 12) and is
+recorded here as the pin.
+
+### 29. Overflow underflow and LDESC trap state
+
+**Choice: pfsp < n×16 is descriptor-stack overflow**, not
+only pfsp − n×16 < pflimit in unsigned arithmetic without
+wrap: at the reset state pfsp = pflimit = 0 every PUSH/LDESC
+traps cause 5 with tfaddr the wrapped attempted pfsp
+(pfsp − n×16 modulo 2^64), as §7.9's reset pin requires. An
+overflowing or illegal-template LDESC changes no state at all
+— no window shift, no template loaded, and the fiber-select
+cursor unmoved — so TRET re-executes it from the pre-instruction
+state (§7.11 precision); template validation still precedes
+the overflow trap (ruling 8).
+
+Alternatives: compare only the wrapped attempted pfsp against
+pflimit — rejected: 0 − 16 wraps to a huge address that is not
+below pflimit = 0, so the reset-state trap §7.9 pins would
+never fire. Re-base the cursor before the LDESC checks (the
+§9.1 decode-order reading) — rejected for the trapping cases:
+§7.11 pins the trapping instruction as not having taken
+effect, and a moved cursor would make TRET resume in the
+LDESC's placement fiber instead of the caller's. Pinned in
+§5.5/§7.10. Directed tests: reset PUSH overflow with wrapped
+tfaddr, PUSH below pflimit, handler-observed PUSH and LDESC
+overflow with pfsp/window unchanged and skip-and-TRET resume.

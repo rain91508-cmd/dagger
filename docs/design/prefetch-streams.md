@@ -35,6 +35,23 @@ from load-result distance counting), takes no anchor or
 frontier snapshot, drops on fault, fills only from
 cacheable pages, and retires on fill-issue.
 
+Reconciliation (2026-12-22, ambiguity rulings 24–29 —
+isa-encoding.md §7.7/§7.10): the trigger fires at descriptor
+allocation, latching granularity there (the kind = 3 one-off
+fill still issues when its address is known); watermark
+advance is the implementation degree policy, monotonic and
+capped at the pattern total, with the Sail model using degree
+1 (one element per trigger). Triggering an invalid or
+reserved-form descriptor, a granularity mismatch, and stream
+use before pfsp/pflimit are configured are contract
+violations a checked simulator flags, not traps. POP has no
+underflow trap or top bound; an unbalanced POP refills
+unspecified hint contents. The whole window image is coherent
+at PUSH/POP/LDESC commit, WRCSR pfsp refills with no
+writeback, spill/refill traffic has no fault cause, and
+PUSH/LDESC overflow includes unsigned underflow at the reset
+state with tfaddr the wrapped attempted pfsp.
+
 ## Motivation
 
 Conventional data prefetchers spend most of their area and power on

@@ -456,7 +456,13 @@ timing and degree. Count fields are value−1 encodings (1D:
 the 7 stream descriptors), and element granularity comes from
 the triggering descriptor's size field (a kind = 3 descriptor
 with stream ≠ 0 triggers like a load), not from PFCONF
-(O9 ruled — isa-encoding.md §7.7). Prefetches are
+(O9 ruled — isa-encoding.md §7.7). The trigger fires at
+descriptor allocation, latching granularity there; watermark
+advance is the implementation degree policy, monotonic and
+capped at the pattern total (ambiguity ruling 24).
+Triggering an invalid descriptor, a mismatched element size,
+or any stream before pfsp/pflimit are configured is a
+contract violation, not a trap (ruling 25). Prefetches are
 non-binding fills only.
 
 Descriptors live on a memory-backed stack (accepted
@@ -470,8 +476,13 @@ descriptors pushed out of the window are preserved in stack
 memory with their watermarks and resume on POP, so streams
 survive calls and — via a runtime window writeback (PUSH 8)
 plus pfsp/pflimit save/restore — context switches. Spill
-writeback is commit-ordered and stream ids bind to absolute
-stack slots at dispatch. LDESC bulk-loads n descriptors from
+writeback is commit-ordered (whole window image coherent at
+PUSH/POP/LDESC commit; WRCSR pfsp refills with no writeback)
+and stream ids bind to absolute stack slots at dispatch.
+PUSH/LDESC overflow traps cause 5 with no state change; POP
+has no underflow trap or top bound — an unbalanced POP is a
+contract violation with unspecified hint contents (rulings
+26–29). LDESC bulk-loads n descriptors from
 literal templates in the instruction stream (one runtime
 base plus per-template offsets) in a single dispatch slot.
 Descriptor state remains hint state: stale or forged

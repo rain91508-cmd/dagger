@@ -1,6 +1,10 @@
 /* Memory execution: descriptor allocation, phase binding, contract
    resolution, store commit and descriptor retire/fault delivery
    (encoding doc S7.5-S7.7, S9.3; lsq-hands.md contract semantics).
+   Stream descriptors and the descriptor stack (S7.7/S7.10) are
+   also here: PFCONF/LDESC configuration, trigger-on-allocation
+   with granularity latching and watermark advance, and the
+   PUSH/POP sliding window with spill/refill through stack memory.
 
    Resolution point (functional model choice): a progress cascade
    runs after every descriptor allocation, phase write and PAD, and
@@ -38,8 +42,11 @@
    Platform memory map (ambiguity ruling 12): this simulator
    faults only address 0, allows unaligned accesses
    (byte-addressed functional memory, as the ISA requires), and
-   treats every address as cacheable, so kind = 3 fills are never
-   dropped for non-cacheability here. */
+   treats every address as cacheable, so kind = 3 and stream
+   fills are never dropped for non-cacheability here. Prefetch
+   fills are hint-only: there is no cache model and no
+   architectural memory effect; the observable stream state is
+   the descriptor window and its spill image in stack memory. */
 
 function load_slot(pos : int) -> int = {
   let i = fmod_int(pos, 96);
@@ -137,6 +144,224 @@ function extend_load(raw : xlenbits, nbytes : int, kind : bits(2)) -> xlenbits =
 /* Platform fault predicate (ruling 12), see file header. */
 function mem_access_fault(addr : xlenbits) -> bool =
   addr == 0x0000000000000000
+
+/* Stream descriptors and the descriptor stack (S7.7/S7.10,
+   ambiguity rulings 24-28). The window (stream_window, ids 1-7)
+   is a cached view of the 16-byte descriptor slots at pfsp in
+   thread memory. PFCONF/LDESC configuration and trigger updates
+   (granularity latch, watermark) dirty the cache only; the
+   memory image is made coherent for the whole window at
+   PUSH/POP/LDESC commit (boundary writeback), which is what
+   makes watermark/window state observable in the spill image.
+   WRCSR pfsp refills the window from stack memory with no
+   writeback, so a skipped window writeback loses the dirty top
+   window exactly as S7.10 pins. Spill/refill traffic accesses
+   functional memory directly: the stack region is runtime-owned
+   and assumed mapped, and no fault cause is defined for it
+   (ruling 28). */
+
+/* Reset pfsp = pflimit = 0 is the unconfigured sentinel (S7.9):
+   PUSH/LDESC trap as overflow in that state, and PFCONF, a
+   stream trigger, or POP before the runtime configures the
+   stack is a contract violation the checked model flags
+   (ruling 25). Writing both CSRs back to zero returns to the
+   unconfigured state. */
+function pf_stack_configured() -> bool =
+  pfsp != 0x0000000000000000 | pflimit != 0x0000000000000000
+
+function check_pf_configured(what : string) -> unit =
+  if pf_stack_configured() then ()
+  else contract_breach(concat_str(what,
+    " before descriptor stack configured (pfsp/pflimit reset)"))
+
+/* Total elements in the configured pattern: 1D count + 1, 2D
+   rows x row length from the packed value-1 subfields (S7.7).
+   The watermark is a linearised element position in
+   [0, total] for a configured descriptor. */
+function stream_total(d : stream_desc) -> int =
+  if d.form == 0b00 then unsigned(d.count) + 1
+  else (unsigned(d.count[11 .. 6]) + 1)
+       * (unsigned(d.count[5 .. 0]) + 1)
+
+/* Descriptor stack image, 16 bytes little-endian (S7.10):
+   base [63:0], stride [79:64], count [91:80], form [93:92],
+   intent [94], valid [95], granularity [97:96],
+   gran-valid [98], watermark [111:99], rsv [127:112] zero. */
+function desc_image_hi(d : stream_desc) -> xlenbits = {
+  var hi : xlenbits = zero_extend(d.stride);
+  hi = hi | sail_shiftleft(zero_extend(d.count), 16);
+  hi = hi | sail_shiftleft(zero_extend(d.form), 28);
+  if d.intent then hi = hi | sail_shiftleft(to_bits64(1), 30)
+  else ();
+  if d.valid then hi = hi | sail_shiftleft(to_bits64(1), 31)
+  else ();
+  hi = hi | sail_shiftleft(zero_extend(d.gran), 32);
+  if d.gran_valid then hi = hi | sail_shiftleft(to_bits64(1), 34)
+  else ();
+  hi = hi | sail_shiftleft(to_bits64(d.watermark), 35);
+  hi
+}
+
+function write_desc_image(addr : xlenbits, d : stream_desc) -> unit = {
+  mem_write_raw(addr, 8, d.base);
+  mem_write_raw(addr + 0x0000000000000008, 8, desc_image_hi(d))
+}
+
+/* Refill decode: rsv bits are ignored; a forged image keeps its
+   fields as stored (form >= 2 stays inert until reconfigured,
+   a watermark above the pattern total is preserved and simply
+   never advances -- ruling 28). */
+function read_desc_image(addr : xlenbits) -> stream_desc = {
+  let lo = mem_read_raw(addr, 8);
+  let hi = mem_read_raw(addr + 0x0000000000000008, 8);
+  struct {
+    valid = hi[31] == 0b1,
+    form = hi[29 .. 28],
+    base = lo,
+    stride = hi[15 .. 0],
+    count = hi[27 .. 16],
+    intent = hi[30] == 0b1,
+    gran = hi[33 .. 32],
+    gran_valid = hi[34] == 0b1,
+    watermark = unsigned(hi[47 .. 35])
+  }
+}
+
+/* Boundary writeback: the whole window image at pfsp is made
+   coherent at PUSH/POP/LDESC commit (ruling 27). Writing only
+   the leaving descriptors would lose renumbered survivors'
+   updates when POP refills them from their stack slots. */
+function writeback_window() -> unit = {
+  foreach (i from 0 to 6) {
+    write_desc_image(pfsp + to_bits64(i * 16), stream_window[i])
+  }
+}
+
+function refill_window() -> unit = {
+  foreach (i from 0 to 6) {
+    stream_window[i] = read_desc_image(pfsp + to_bits64(i * 16))
+  }
+}
+
+/* Configure one window descriptor (PFCONF, and LDESC templates
+   via the same field set): resets the watermark and clears the
+   latched granularity (S7.7/S7.10). Intent (demand vs
+   read-for-ownership) is recorded state only here: fills are
+   hint-only and functional memory is all-cacheable (ruling 12),
+   so intent has no observable fill effect in this model. */
+function configure_stream(stream_id : bits(3), base : xlenbits,
+                          stride : bits(16), form : bits(2),
+                          count : bits(12), intent : bool) -> unit = {
+  check_pf_configured("PFCONF");
+  let idx = unsigned(stream_id) - 1;
+  assert (0 <= idx & idx < 7);
+  stream_window[idx] = struct {
+    valid = true, form = form, base = base, stride = stride,
+    count = count, intent = intent,
+    gran = 0b00, gran_valid = false, watermark = 0
+  }
+}
+
+/* Stream trigger (S7.7): fires at load-descriptor allocation,
+   the dispatch point where the stream id binds to its absolute
+   stack slot, for result-allocating loads and kind = 3 alike
+   (ruling 24). Stream 0 is no trigger. The first trigger after
+   configuration latches the element granularity from the load
+   size; a later trigger with a different size, a trigger on an
+   invalid or reserved-form descriptor, and a trigger before
+   the stack is configured are contract violations the checked
+   model flags (ruling 25). Watermark advance is the hardware
+   degree policy, implementation-defined architecturally
+   (monotonic, capped at the pattern total); this sequential
+   model uses degree 1: one element per trigger. The fill
+   itself is hint-only with no architectural effect. */
+function trigger_stream(stream_id : bits(3), size : bits(2)) -> unit =
+  if stream_id == 0b000 then ()
+  else {
+    check_pf_configured("stream trigger");
+    let idx = unsigned(stream_id) - 1;
+    assert (0 <= idx & idx < 7);
+    let d = stream_window[idx];
+    if not_bool(d.valid)
+    then contract_breach("stream trigger on invalid descriptor")
+    else if unsigned(d.form) >= 2
+    then contract_breach(
+           "stream trigger on descriptor with reserved form")
+    else if d.gran_valid & d.gran != size
+    then contract_breach(
+           "stream granularity mismatch (trigger size differs from latched element size)")
+    else {
+      let wm = if d.watermark < stream_total(d)
+               then d.watermark + 1 else d.watermark;
+      stream_window[idx] = {d with gran = size, gran_valid = true,
+                                   watermark = wm}
+    }
+  }
+
+/* PUSH overflow (S7.10/S7.11 cause 5): the attempted pfsp
+   pfsp - n*16 would go below pflimit, including unsigned
+   underflow at the reset state (pfsp = pflimit = 0 traps, with
+   tfaddr the wrapped attempted pfsp -- ruling 29). */
+function desc_stack_overflow(n : int) -> bool =
+  unsigned(pfsp) < n * 16
+  | unsigned(pfsp) - n * 16 < unsigned(pflimit)
+
+/* PUSH n (n = 1-8): pfsp moves down n*16; entering ids 1-n are
+   fresh invalid slots (window and stack image), former ids
+   1-(7-n) stay visible renumbered +n with full state, former
+   ids (8-n)-7 leave the window preserved in stack memory
+   above it, watermark included. In this sequential model the
+   commit-ordered spill writeback happens at PUSH execution.
+   Returns true iff the overflow trap was delivered (no state
+   change in that case). */
+function push_window(n : int) -> bool =
+  if desc_stack_overflow(n) then {
+    raise_trap(5, sub_bits(pfsp, to_bits64(n * 16)), cur_pc);
+    true
+  } else {
+    writeback_window();
+    /* Descending, so each survivor source slot is read before
+       it is overwritten. */
+    var i : int = 6;
+    while i >= 0 {
+      let idx = i;
+      assert (0 <= idx & idx < 7);
+      if idx < n then stream_window[idx] = default_stream_desc()
+      else {
+        let src_idx = idx - n;
+        assert (0 <= src_idx & src_idx < 7);
+        stream_window[idx] = stream_window[src_idx]
+      };
+      i = i - 1
+    };
+    pfsp = sub_bits(pfsp, to_bits64(n * 16));
+    var j : int = 0;
+    while j < n {
+      write_desc_image(pfsp + to_bits64(j * 16),
+                       default_stream_desc());
+      j = j + 1
+    };
+    false
+  }
+
+/* POP n (n = 1-8): pfsp moves up n*16, discarding ids 1-n and
+   refilling the window from stack memory; descriptors that
+   left at the matching PUSH resume with saved state and
+   watermark, and renumbered survivors resume through their
+   written-back stack slots. There is no upper bound (no top
+   CSR): popping more than was pushed is a contract violation
+   with unspecified hint contents, not a trap; the checked
+   model flags only the detectable pre-configuration case and
+   otherwise executes the mechanical refill, because after
+   WRCSR pfsp the stack depth is runtime-owned and a legitimate
+   context-restore POP 8 is indistinguishable from an
+   unbalanced POP (ruling 26). */
+function pop_window(n : int) -> unit = {
+  check_pf_configured("POP");
+  writeback_window();
+  pfsp = pfsp + to_bits64(n * 16);
+  refill_window()
+}
 
 function fill_load_addr(pos : int, addr : xlenbits) -> unit = {
   let e = get_load(pos);
@@ -404,11 +629,12 @@ function propagate_reuse() -> bool = {
   changed
 }
 
-/* Kind = 3 fill issue (O15): once the address is known the fill
-   request is issued (stream trigger included) and the descriptor
-   may retire; there is no result, no fault record, and no
-   architectural effect in the functional memory. Stream state
-   itself is hint state and remains stubbed with PFCONF. */
+/* Kind = 3 fill issue (O15): once the address is known the
+   one-off fill request is issued and the descriptor may retire;
+   there is no result, no fault record, and no architectural
+   effect in the functional memory (all-cacheable, ruling 12;
+   a faulting address drops silently). The stream trigger, if
+   any, already fired at descriptor allocation (ruling 24). */
 function issue_prefetches() -> bool = {
   var changed : bool = false;
   var p : int = load_desc_W - 96;
@@ -622,6 +848,11 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
   if reuse_flag & get_load(reuse_pred).pos != reuse_pred
   then contract_breach("reuse predecessor load overwritten (window exceeded)")
   else ();
+  /* Stream trigger at allocation (dispatch binding, S7.10):
+     stream 0 is no trigger; kind = 3 triggers exactly as a
+     result-allocating load does. PAD 13 null entries never
+     reach here and trigger nothing. */
+  trigger_stream(stream_id, size);
   let is_pf = kind == 0b11;
   var anchor : int = -1;
   var fk : int = -1;

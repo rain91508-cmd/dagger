@@ -692,6 +692,10 @@ the whole LDESC has no effect (no window shift, no template
 loaded); a template with valid = 0 is a sparse placeholder and
 its other bits are ignored. Illegal-encoding checks precede the
 descriptor-stack overflow trap. **[Ambiguity ruling 8.]**
+An overflowing or illegal-template LDESC changes no state at
+all — no window shift, no template loaded, cursor unmoved —
+so TRET re-executes it from the pre-instruction state
+(**[ambiguity ruling 29]**).
 
 ## 6. Opcode map
 
@@ -1303,7 +1307,21 @@ Stream ids are 1–7 in PFCONF and in load descriptors
 (kind = 3 included) and index the current descriptor
 window (§7.10); descriptor stream 0 = none. PFCONF with stream = 0 is illegal. PFCONF
 configures the named window descriptor, resets its watermark,
-and clears its latched granularity.
+and clears its latched granularity. The trigger fires at
+load-descriptor allocation (dispatch), where the stream id
+binds to its absolute stack slot and granularity latches, for
+result-allocating loads and kind = 3 alike; the kind = 3
+one-off fill still issues when its address is known (§7.5).
+The watermark advances as fills issue under the hardware
+degree policy: the exact advance is implementation-defined,
+monotonic within a configuration, and capped at the pattern
+total (1D count + 1 elements; 2D rows × row length).
+Triggering an invalid descriptor, a descriptor refilled with
+a reserved form (≥ 2), or any stream before the runtime
+configures pfsp/pflimit is a compiler contract violation with
+unspecified hardware behaviour, like a granularity mismatch —
+not a trap; a checked simulator flags them.
+**[Ambiguity rulings 24–25.]**
 The intent bit (PFCONF bit [59]): 0 = demand fills, 1 =
 read-for-ownership intent (v1 streams are load-triggered
 only; the intent bit applies to load-triggered streams
@@ -1385,8 +1403,11 @@ Rules:
   fflags = 0, pfsp = pflimit = 0
   (descriptor stack unconfigured: any PUSH/LDESC traps as
   overflow until the runtime sets pfsp/pflimit at thread
-  start, TLS-like), and tcause = tfaddr = tepc = tvec =
-  tcursor = 0 (no handler installed: a trap before the
+  start, TLS-like, and PFCONF, a stream trigger, or POP in
+  that state is a contract violation; pfsp = pflimit = 0 is
+  the unconfigured sentinel, so writing both back to zero
+  returns to it — ambiguity ruling 25), and tcause = tfaddr =
+  tepc = tvec = tcursor = 0 (no handler installed: a trap before the
   runtime sets tvec transfers to PC 0 — installing tvec is
   part of thread setup, §7.11). Counters are
   monotonic and are not restored on flush or context switch
@@ -1425,7 +1446,9 @@ Rules:
   plus the window-writeback protocol of §7.10 (the window
   is dirty cached state; the two CSRs alone do not save
   it), and writing pfsp refills the window from stack
-  memory (§7.10).
+  memory (§7.10) with no writeback of the old window, even
+  when the written value equals the current pfsp
+  (ambiguity ruling 27).
 
 ### 7.10 Stream-descriptor stack, PUSH/POP, and LDESC **[2026-12-21]**
 
@@ -1468,22 +1491,36 @@ read. (MMIO ordering itself remains deferred, O5 ruled,
 shift the window over the stack:
 
 - PUSH n: pfsp := pfsp − n×16. The n descriptors entering
-  the window at ids 1–n are fresh slots and are invalidated;
+  the window at ids 1–n are fresh slots and are invalidated
+  in the window and in their stack image (for PUSH 8 the
+  eighth entering slot, below the window, is invalidated
+  likewise);
   descriptors formerly at ids 1–(7−n) remain visible at ids
   n+1–7 (deterministic overlap — a caller that allocates its
   most-live streams at low ids keeps them visible, renumbered
   by +n); descriptors formerly at ids (8−n)–7 leave the
   window and are preserved in stack memory above it, full
-  state including watermark. If pfsp − n×16 < pflimit, PUSH
-  traps (descriptor-stack overflow, to the runtime, which
-  may grow the stack) with no state change.
+  state including watermark. If pfsp − n×16 < pflimit, or
+  pfsp < n×16 at all (unsigned underflow, including the
+  reset state), PUSH traps (descriptor-stack overflow, to
+  the runtime, which may grow the stack) with no state
+  change and tfaddr the attempted pfsp pfsp − n×16 modulo
+  2^64. **[Ambiguity ruling 29.]**
 - POP n: pfsp := pfsp + n×16, discarding window ids 1–n and
   refilling the window from stack memory; descriptors that
   left the window at the matching PUSH resume with their
   saved state and watermark — a stream that survives a call
-  resumes prefetching where it left off. Popping more than
-  was pushed is a compiler contract violation (unbalanced
-  POP; behaviour unspecified).
+  resumes prefetching where it left off. There is no upper
+  bound and no POP underflow trap (there is no top-of-stack
+  CSR to check against): popping more than was pushed is a
+  compiler contract violation (unbalanced POP) whose window
+  contents are unspecified hint garbage, never wrong
+  execution; POP in the reset state is the same violation
+  with known-zero depth. A checked simulator flags the
+  detectable reset-state case; after WRCSR pfsp the depth is
+  runtime-owned and a legitimate context-restore POP 8 is
+  indistinguishable from an unbalanced POP, so the mechanical
+  refill is what executes. **[Ambiguity ruling 26.]**
 
 **Push discipline.** The entering region pushes — push
 ownership is the entering region's, never the caller's —
@@ -1505,6 +1542,27 @@ descriptor each way), and the compiler pushes only where
 the region needs descriptors of its own. Id allocation is
 per-region from 1, constrained only by that visibility
 choice.
+
+**Boundary coherence.** At PUSH/POP/LDESC commit the whole
+window image in stack memory is coherent, not only the
+descriptors leaving the window: a renumbered survivor updated
+while visible (watermark advance, PFCONF at its renumbered
+id) must resume through its stack slot on POP, so its updates
+are written back at the boundary. LDESC template and sparse
+slot images are likewise in stack memory at LDESC commit.
+Between boundaries PFCONF/trigger updates may dirty the
+cached window only. WRCSR pfsp is the exception: it refills
+the window from stack memory with no writeback, so a skipped
+window writeback loses the dirty top window as pinned below.
+**[Ambiguity ruling 27.]** Spill/refill traffic itself has no
+fault cause: the stack region is runtime-owned and assumed
+mapped, and an unmapped region is a runtime obligation
+failure, not a trap path for hint state. A refilled image
+keeps its fields as stored (rsv ignored): a valid descriptor
+with form ≥ 2 is inert until overwritten or invalidated
+(triggering it is a contract violation, §7.7), and a
+watermark above the pattern total is preserved and never
+advances. **[Ambiguity ruling 28.]**
 
 **Speculation and binding.** pfsp moves speculatively in
 program order at dispatch and is branch-checkpointed
@@ -1600,9 +1658,11 @@ save/restore in general — inventory, SETSP/SETLR, ECALL
 ABI — is §7.12 (O17 ruled (a)), and this paragraph pins
 the descriptor-stack part of that protocol. Writing pfsp or pflimit with a
 non-16-byte-aligned value traps (§10).
-Stream use before the runtime configures the stack is a
-contract violation, except that PUSH/LDESC overflow traps
-as specified above.
+Stream use before the runtime configures the stack (PFCONF,
+a stream trigger, POP, while pfsp = pflimit = 0) is a
+contract violation a checked simulator flags, except that
+PUSH/LDESC overflow traps as specified above
+(ambiguity ruling 25).
 
 ### 7.11 Checkpoint-or-commit state model and traps **[O16 ruled (a), 2026-12-22]**
 
@@ -2087,8 +2147,11 @@ Global:
 - Stream-descriptor window × 7 (ids 1–7): {form, base value,
   stride, count, intent, latched element size (from the
   first triggering load after configuration; cleared by
-  PFCONF/LDESC — §7.7), watermark} + microarchitectural
-  usefulness/degree state (prefetch-streams.md). The window
+  PFCONF/LDESC — §7.7), watermark (monotonic within a
+  configuration, capped at the pattern total; exact advance
+  is the implementation degree policy — ambiguity ruling 24)}
+  plus microarchitectural usefulness/degree state
+  (prefetch-streams.md). The window
   is a cached view of descriptor-stack memory at pfsp
   (§7.10); slots above the window live only in stack
   memory. Hint state: contents not checkpointed (pfsp is,
@@ -2162,10 +2225,11 @@ the LQ/STA/STD allocation pointers above.
   is recorded in the entry and raised at the descriptor's
   retire, never at a reader. **Kind = 3 is carved out of
   this hook** (O15, §7.5): no contract resolution, no result
-  slot, no fault record — when its address is known (phase
-  arrived or reuse-bound), issue the one-off fill (and the
-  stream trigger, if stream ≠ 0) subject to the
-  cacheable-pages-only rule, dropping silently on any fault
+  slot, no fault record — its stream trigger, if stream ≠ 0,
+  already fired at allocation (ambiguity ruling 24); when its
+  address is known (phase arrived or reuse-bound), issue the
+  one-off fill subject to the cacheable-pages-only rule,
+  dropping silently on any fault
   or non-cacheable/MMIO address, RFO intent included; the
   descriptor then retires on fill-issue, never awaiting
   fill-return.
@@ -2239,18 +2303,22 @@ the LQ/STA/STD allocation pointers above.
   additionally loads its templates once src1 is
   confirmed-ready, bases computed as src1 + offset.
   Descriptor-stack memory writes (spill writeback) are
-  commit-ordered: a PUSH/LDESC writes stack memory only
+  commit-ordered: a PUSH/POP/LDESC writes stack memory only
   when it commits, in program order — a flushed PUSH
-  writes nothing. Stream ids bind to absolute stack slots
-  at dispatch: a triggering descriptor (load or kind = 3)
-  captures pfsp + (id−1)×16 at allocation and a PFCONF
-  captures its target slot at
-  dispatch, so later window shifts (or flush + re-dispatch)
-  do not retarget either. PUSH/LDESC overflow traps
-  precisely at the instruction with no state change. On
-  context switch the runtime writes the window back
-  (PUSH 8), saves pfsp+pflimit, and on restore writes them
-  back (WRCSR pfsp refills the window) and POPs 8 (§7.10).
+  writes nothing — and at commit the whole window image is
+  coherent (ambiguity ruling 27). Stream ids bind to
+  absolute stack slots at dispatch: a triggering descriptor
+  (load or kind = 3) captures pfsp + (id−1)×16 at allocation,
+  fires its trigger and latches granularity there
+  (ambiguity ruling 24), and a PFCONF captures its target
+  slot at dispatch, so later window shifts (or flush +
+  re-dispatch) do not retarget either. PUSH/LDESC overflow
+  traps precisely at the instruction with no state change,
+  cursor included (ambiguity ruling 29); POP has no
+  underflow trap (ambiguity ruling 26). On context switch
+  the runtime writes the window back (PUSH 8), saves
+  pfsp+pflimit, and on restore writes them back (WRCSR pfsp
+  refills the window, no writeback) and POPs 8 (§7.10).
 - **CSR access.** RDCSR/WRCSR issue as members of their
   placement fiber: RDCSR produces the chain value (scoreboard
   as any fiber-register write), WRCSR consumes src1 as a
@@ -2340,15 +2408,19 @@ An implementation must trap (illegal instruction) on:
     ruling 3).
 
 Contract breaches that are **not** traps (undefined result, a
-checked simulator should flag them): reading a hand slot
-beyond its written depth; cross-block reuse; reuse with no
-preceding real descriptor; a load-result
+checked simulator should flag them where detectable): reading
+a hand slot beyond its written depth; cross-block reuse;
+reuse with no preceding real descriptor; a load-result
 read beyond the 96-descriptor window; a phase write with no
 awaiting entry; branching into an LDESC literal block;
-unbalanced POP (popping more than was pushed); stream use
-before the runtime configures pfsp/pflimit; a chain walk
-reaching a real store of the wrong alias class (§7.5,
-ambiguity ruling 20).
+unbalanced POP (popping more than was pushed — detectable
+only in the reset state, ambiguity ruling 26); stream use
+before the runtime configures pfsp/pflimit (PFCONF, trigger,
+or POP while pfsp = pflimit = 0); a stream trigger on an
+invalid or reserved-form descriptor; a stream trigger whose
+size differs from the latched granularity (§7.7, ambiguity
+ruling 25); a chain walk reaching a real store of the wrong
+alias class (§7.5, ambiguity ruling 20).
 
 ## 11. Open items
 

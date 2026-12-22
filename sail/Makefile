@@ -36,15 +36,19 @@ MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
             mem_reuse mem_cond mem_prefetch mem_loop ambig_core
 CORE_PASS := rr48_ri48 m_ext brcmp_callx
 FP_PASS := fp_arith fp_flags fp_cvt fp_chain
+STREAM_PASS := stream_basic stream_stack stream_trap
 TEST_ELFS := tests/test.elf tests/illegal.elf \
-             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS) $(CORE_PASS) $(FP_PASS))) \
+             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS) $(CORE_PASS) $(FP_PASS) $(STREAM_PASS))) \
              tests/mem_fault_load.elf tests/mem_fault_store.elf \
              tests/mem_fault_handler.elf tests/mem_breach.elf \
              tests/mem_breach_ecall.elf tests/mem_breach_result.elf \
              tests/illegal_fiber_payload.elf tests/illegal_lane.elf \
              tests/fetch_odd.elf tests/ldesc_illegal.elf \
              tests/illegal_fp_rm.elf tests/illegal_fp_misc.elf \
-             tests/illegal_fp_chain.elf tests/illegal_frm.elf
+             tests/illegal_fp_chain.elf tests/illegal_frm.elf \
+             tests/stream_breach_gran.elf tests/stream_breach_invalid.elf \
+             tests/stream_breach_unconf.elf tests/stream_breach_pop.elf \
+             tests/stream_overflow_reset.elf tests/stream_overflow_limit.elf
 
 all: dagger-sim
 
@@ -76,7 +80,7 @@ test: dagger-sim $(TEST_ELFS)
 	if [ $$rc -eq 0 ]; then echo "FAIL: illegal.elf exited 0"; exit 1; fi; \
 	echo "$$out" | grep -q "tcause = 0" || { echo "FAIL: no tcause=0 report"; exit 1; }; \
 	echo "PASS: illegal.elf (illegal-instruction trap, tcause=0, exit $$rc)"
-	@for t in $(MEM_PASS) $(CORE_PASS) $(FP_PASS); do \
+	@for t in $(MEM_PASS) $(CORE_PASS) $(FP_PASS) $(STREAM_PASS); do \
 		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
 		if [ -n "$$out" ]; then echo "$$out"; fi; \
 		if [ $$rc -ne 0 ]; then echo "FAIL: $$t.elf exit $$rc"; exit 1; fi; \
@@ -112,13 +116,25 @@ test: dagger-sim $(TEST_ELFS)
 	if [ $$rc -ne 134 ]; then echo "FAIL: fetch_odd.elf exit $$rc, want 134"; exit 1; fi; \
 	echo "$$out" | grep -q "tcause = 6" || { echo "FAIL: no tcause=6 report"; exit 1; }; \
 	echo "PASS: fetch_odd.elf (fetch fault, tcause=6, exit $$rc)"
-	@for t in mem_breach mem_breach_ecall mem_breach_result; do \
+	@for t in mem_breach mem_breach_ecall mem_breach_result stream_breach_gran stream_breach_invalid stream_breach_unconf stream_breach_pop; do \
 		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
 		echo "$$out"; \
 		if [ $$rc -ne 4 ]; then echo "FAIL: $$t.elf exit $$rc, want 4"; exit 1; fi; \
 		echo "$$out" | grep -q "contract breach" || { echo "FAIL: $$t.elf no breach report"; exit 1; }; \
 		echo "PASS: $$t.elf (contract breach, exit $$rc)"; \
 	done
+	@out="$$(./dagger-sim -e tests/stream_overflow_reset.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 133 ]; then echo "FAIL: stream_overflow_reset.elf exit $$rc, want 133"; exit 1; fi; \
+	echo "$$out" | grep -q "tcause = 5" || { echo "FAIL: stream_overflow_reset.elf no tcause=5 report"; exit 1; }; \
+	echo "$$out" | grep -q "tfaddr = 0xFFFFFFFFFFFFFFF0" || { echo "FAIL: stream_overflow_reset.elf tfaddr is not the wrapped attempted pfsp"; exit 1; }; \
+	echo "PASS: stream_overflow_reset.elf (descriptor-stack overflow at reset, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/stream_overflow_limit.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 133 ]; then echo "FAIL: stream_overflow_limit.elf exit $$rc, want 133"; exit 1; fi; \
+	echo "$$out" | grep -q "tcause = 5" || { echo "FAIL: stream_overflow_limit.elf no tcause=5 report"; exit 1; }; \
+	echo "$$out" | grep -q "tfaddr = 0x00000000000206F0" || { echo "FAIL: stream_overflow_limit.elf tfaddr is not the attempted pfsp"; exit 1; }; \
+	echo "PASS: stream_overflow_limit.elf (descriptor-stack overflow below pflimit, exit $$rc)"
 
 clean:
 	rm -f dagger.c dagger.h dagger-sim tests/*.elf
