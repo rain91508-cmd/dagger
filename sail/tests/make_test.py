@@ -1883,6 +1883,47 @@ def build_stream_trap():
     return p.build(), make_data({}, size=0x1000)
 
 
+def fence32_enc():
+    return struct.pack("<I", (0x1C << 2) | 0b01)   # FENCE32, MBZ = 0
+
+
+def build_fence_trap():
+    # Ruling 30: FENCE32 and SYS64 FENCE (sysop 2) are reserved
+    # encodings and trap as illegal instructions in v1 -- not nops,
+    # not descriptor drain points. The FENCE32 is issued with a
+    # store descriptor pending (phases program-order after it):
+    # the trap is cause 0 / tfaddr 0 at the FENCE, the descriptor
+    # is neither drained nor breached, and after skip-and-TRET its
+    # phases bind and the stored value round-trips.
+    f = FailCodes(60)
+    p = Prog().setf0()
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["handler1"]))
+    p.fixed(sys64_enc(5, 0, src(0, 1, 0), TVEC))
+    p.stop(D, 1)                       # pending store descriptor
+    p.fixed(fence32_enc())             # traps illegal to handler1
+    p.sta(DATA).std(0xF00DF00DF00DF00D)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.check_result(0, 0xF00DF00DF00DF00D, f())
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["handler2"]))
+    p.fixed(sys64_enc(5, 0, src(0, 1, 0), TVEC))
+    p.fixed(sys64_enc(2, 0, 0, 0))     # SYS64 FENCE: traps illegal
+    p.li48(DUAL_H1, 0)
+    p.fixed(sys64_enc(5, 0, src(0, 1, 0), TVEC))
+    p.exit_code(0)
+    # Handler 1: FENCE32 illegal, skip its 4 bytes and return to
+    # the pending store's phase writes.
+    p.label("handler1")
+    _check_csr_handler(p, TCAUSE, 0, f())
+    _check_csr_handler(p, TFADDR, 0, f())
+    _tret_skip(p, 4)
+    # Handler 2: SYS64 FENCE illegal, skip its 8 bytes.
+    p.label("handler2")
+    _check_csr_handler(p, TCAUSE, 0, f())
+    _check_csr_handler(p, TFADDR, 0, f())
+    _tret_skip(p, 8)
+    return p.build(), make_data({})
+
+
 def build_stream_breach_gran():
     # Granularity mismatch: latch D, then trigger with W.
     p = Prog().setf0()
@@ -1997,6 +2038,7 @@ MEM_TESTS = [
     ("mem_breach_ecall", build_mem_breach_ecall),
     ("mem_breach_result", build_mem_breach_result),
     ("ambig_core", build_ambig_core),
+    ("fence_trap", build_fence_trap),
 ]
 
 DATA = 0x20000

@@ -42,17 +42,9 @@ function main() -> unit = {
     };
     host_exit(to_bits64(exit_code))
   } catch {
-    Error_not_implemented(s) => {
-      print_endline(concat_str("dagger: not implemented: ", s));
-      host_exit(to_bits64(3))
-    },
     Error_contract_breach(s) => {
       print_endline(concat_str("dagger: contract breach: ", s));
       host_exit(to_bits64(4))
-    },
-    Error_internal_error(s) => {
-      print_endline(concat_str("dagger: internal error: ", s));
-      host_exit(to_bits64(5))
     }
   }
 }

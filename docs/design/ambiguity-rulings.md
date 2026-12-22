@@ -20,6 +20,9 @@ Rulings 22–23 were added 2026-12-22 during the FP48/RR3
 execute completion, under the same instruction.
 Rulings 24–29 were added 2026-12-22 during the streams +
 descriptor-stack execute completion, under the same instruction.
+Ruling 30 was added 2026-12-22 during the final leftovers sweep
+(zero execute stubs for defined encodings), under the same
+instruction.
 
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
@@ -59,6 +62,7 @@ cost; reversibility.
 | 27 | Descriptor-stack boundary coherence | Whole-window writeback at PUSH/POP/LDESC commit; entering slots invalidated in image; WRCSR pfsp refills with no writeback, even unchanged | pinned |
 | 28 | Spill/refill faults; forged descriptor image | No fault cause for spill/refill traffic (runtime region assumed mapped); forged fields preserved, reserved-form descriptor inert, watermark saturates | pinned |
 | 29 | Overflow underflow; LDESC trap state | pfsp < n×16 is overflow with tfaddr the wrapped attempted pfsp; overflow/illegal LDESC changes no state incl. cursor | pinned |
+| 30 | FENCE execute behaviour in v1 | FENCE32 and SYS64 FENCE (sysop 2) are reserved encodings and trap as illegal instructions (cause 0); not a nop, not a descriptor drain point, until O4/O5 define ordering | pinned |
 
 ## Entries
 
@@ -674,3 +678,50 @@ LDESC's placement fiber instead of the caller's. Pinned in
 §5.5/§7.10. Directed tests: reset PUSH overflow with wrapped
 tfaddr, PUSH below pflimit, handler-observed PUSH and LDESC
 overflow with pfsp/window unchanged and skip-and-TRET resume.
+
+### 30. FENCE execute behaviour in v1
+
+**Choice: FENCE32 and SYS64 FENCE (sysop 2) trap as illegal
+instructions in v1** (tcause 0, tfaddr 0, tepc = the FENCE,
+cursor unmoved, no state change), exactly like every other
+reserved encoding (§6, §10 item 13). This is the execute
+behaviour O5's reservation implies: the encodings stay reserved
+with no semantics defined until the memory model (with O4's
+atomics) activates them. A pending descriptor does not change
+this: the trap is taken at the FENCE's program point, phases
+after it still bind to descriptors allocated before it once a
+handler skips the FENCE and TRETs, and no descriptor is drained,
+retired, or fault-delivered by the FENCE itself.
+
+Alternatives: execute as a nop — rejected: it would give a
+defined v1 semantics O5 explicitly withheld, and silently.
+Code ported from an ordering ISA (MMIO doorbell sequences,
+atomic-adjacent fences) would run with no ordering and no
+signal, where the trap fails loudly at the first FENCE; and a
+nop definition spends the reservation's freedom, since the
+future memory model would have to keep every field reading
+compatible with programs that already execute the encoding.
+Execute as a descriptor drain point (the ECALL drain:
+progress the cascade, retire everything allocated before the
+FENCE, deliver recorded faults there) — rejected: in the
+single-thread total order O5 already established (allocation
+order, the single STA drain, unknown-mode drain-wait), a drain
+orders nothing within the thread that is not already ordered,
+so it buys no ordering; what it would do is pre-empt the
+memory model by pinning fault delivery and retire to the FENCE
+program point, and in the sequential model it cannot even
+complete for the normal shape — descriptors allocated before
+the FENCE whose phases are program-order after it — without
+either breaching (making FENCE unusable mid-pipeline, the
+opposite of a fence) or stalling machinery the model does not
+have (ruling 16). Trap-illegal is also the maximally
+forward-compatible choice: no v1 program can depend on FENCE
+behaviour, so O4/O5 may later define any ordering semantics
+and any use of the currently-MBZ fields without breaking a
+defined program. Cost, accepted: a compiler must not emit
+FENCE in v1 — correct, since v1 offers no ordering guarantee
+for it to express. Pinned in §3.6/§5.4/§6.2/§10 item 13/§11
+O5. Directed test: handler-observed FENCE32 (with a store
+descriptor pending across the trap; its phases bind after the
+skip-and-TRET and the stored value round-trips) and SYS64
+FENCE, both cause 0 with tfaddr 0.

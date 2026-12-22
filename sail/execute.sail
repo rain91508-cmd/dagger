@@ -1,6 +1,7 @@
-/* Execute: working subset end-to-end, everything else an explicit
-   not-implemented stub (Sail failure naming the instruction),
-   distinct from the illegal-instruction trap.
+/* Execute: every defined encoding end-to-end; reserved encodings
+   (FENCE included, ambiguity ruling 30) trap as illegal
+   instructions via ILLEGAL / the SYS64 sysop-2 arm. No stubs:
+   the match below is exhaustive over the AST with no wildcard.
    Implemented: CHAIN, RR32/RI32 integer ALU, RR48/RI48 integer
    ALU incl. the M extension and SEL.C/SELI, FP48 (FP-ARITH/
    FP-MISC/FP-CHAIN) and RR3 FMA/SEL via Berkeley SoftFloat
@@ -10,8 +11,7 @@
    RDCSR/WRCSR, SETTLS/SETSP/SETLR, memory descriptors
    LDOP16/LDOP.X/STOP16/STOP.X with phase writes and contract
    resolution, and PFCONF/LDESC/PUSH/POP stream-descriptor
-   stack semantics (memory.sail). Stubbed: FENCE only
-   (semantics deferred, O5). */
+   stack semantics (memory.sail). */
 
 function place_delta(delta : int) -> (int, int) = {
   let lane = cursor_lane();
@@ -353,7 +353,10 @@ function execute(instr : ast) -> unit = {
         if csr_write(unsigned(csr), value)
         then ()
         else raise_trap(0, 0x0000000000000000, cur_pc)
-      } else not_implemented("FENCE (semantics deferred, O5)")
+      } else raise_trap(0, 0x0000000000000000, cur_pc)
+      /* sysop 2 = FENCE: reserved in v1, illegal-instruction
+         trap, no state change (O5, ambiguity ruling 30).
+         Decode has rejected every other unhandled sysop. */
     },
     LDOP16(size, mode, stream, kind) =>
       alloc_load(size, mode, stream, kind, 0b000000, false, 0),
@@ -365,7 +368,6 @@ function execute(instr : ast) -> unit = {
     STOPX(size, class_id, dep, reuse, offset) =>
       alloc_store(size, class_id, unsigned(dep), reuse == 0b1,
                   signed(offset)),
-    FENCE32() => not_implemented("FENCE32 (semantics deferred, O5)"),
     FP48(op, absfiber, dst, src1, src2, funct) => {
       /* Absolute placement; sources and the chain value are read
          before the destination write (ruling 21). op6 0x02
@@ -469,7 +471,6 @@ function execute(instr : ast) -> unit = {
            stack memory at LDESC commit (ruling 27). */
         writeback_window()
       }
-    },
-    _ => not_implemented("future ast clause")
+    }
   }
 }

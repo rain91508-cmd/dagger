@@ -5,9 +5,10 @@ $include <prelude.sail>
 /* DAGGER ISA model -- types and parameters.
    Spec of record: docs/design/isa-encoding.md.
    This is a functional (program-order) model: it pins
-   architectural state, decode, and the semantics of the implemented
-   subset. Microarchitectural behaviour (fiber issue, scoreboards,
-   speculation/checkpointing, LSQ timing) is out of scope here; the
+   architectural state, decode, and the semantics of the full
+   defined encoding space. Microarchitectural behaviour (fiber
+   issue, scoreboards, speculation/checkpointing, LSQ timing) is
+   out of scope here; the
    state it would checkpoint is inventoried in state.sail. */
 
 /* Lane count is an implementation parameter, 1-8 (default 4;
@@ -22,17 +23,15 @@ type xlenbits = bits(64)
 type srcbits  = bits(10)   /* full source operand, encoding doc S1.1 */
 type dstbits  = bits(6)    /* destination field, S1.3 */
 
-/* Model-internal exceptions. Not-implemented stubs and contract
-   breaches are Sail failures, deliberately distinct from the
-   architectural illegal-instruction trap (tcause = 0). */
+/* Model-internal exception. Contract breaches (compiler-contract
+   violations and the sequential-model limitations of ambiguity
+   rulings 16/19) are Sail failures, deliberately distinct from
+   the architectural illegal-instruction trap (tcause = 0).
+   There is no not-implemented exception: every defined encoding
+   executes and every reserved encoding traps (ruling 30). */
 union exception = {
-  Error_not_implemented : string,
-  Error_contract_breach : string,
-  Error_internal_error  : string
+  Error_contract_breach : string
 }
-
-val not_implemented : forall ('a : Type). string -> 'a
-function not_implemented(message) = throw Error_not_implemented(message)
 
 val contract_breach : forall ('a : Type). string -> 'a
 function contract_breach(message) = throw Error_contract_breach(message)

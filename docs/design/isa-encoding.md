@@ -408,7 +408,10 @@ Sums: 9 + 1 + 6 + 16 = 32 ✓ (both).
 
 FENCE32: op5 = 0x1C at [6:2]; bits [31:7] MBZ. Encoding
 reserved; semantics deferred to the memory model (O5,
-ruled — §11).
+ruled — §11). In v1 it traps as an illegal instruction
+(tcause 0, tfaddr 0, tepc = the FENCE32, no state change):
+it is not a nop and not a descriptor drain point.
+**[Ambiguity ruling 30, 2026-12-22.]**
 
 SYS32: op5 = 0x1D at [6:2]; sysop 9 at [15:7] (same space as
 SYS16, §2.8: 0 = ECALL, 1 = EBREAK, 6–13 = PUSH n,
@@ -635,7 +638,7 @@ rare or can pay 8 bytes. **[O8 ruled (d), 2026-12-21.]**
 |---|---|---|
 | 0 | ECALL | Trap to the runtime (system-call analogue). |
 | 1 | EBREAK | Breakpoint trap. |
-| 2 | FENCE | Encoding reserved; semantics deferred to the memory model (O5, ruled — §11). |
+| 2 | FENCE | Encoding reserved; semantics deferred to the memory model (O5, ruled — §11). Traps as an illegal instruction in v1 (ambiguity ruling 30); csr/src1/abs-fiber fields MBZ. |
 | 3 | SETTLS | TLS pointer := src1 value. The designated thread-setup instruction (isa-outline.md). |
 | 4 | RDCSR | Placement fiber register := CSR[csr] (zero-extended). §7.9. |
 | 5 | WRCSR | CSR[csr] := src1 value. Chain value unchanged. §7.9. |
@@ -767,7 +770,7 @@ Other 32-bit formats:
 | 0x19 | BRNZ |
 | 0x1A | LDOP.X |
 | 0x1B | STOP.X |
-| 0x1C | FENCE32 (reserved semantics, O5 ruled deferred) |
+| 0x1C | FENCE32 (reserved; traps illegal in v1, O5 / ruling 30) |
 | 0x1D | SYS32 |
 | 0x1E | reserved **[sys]** |
 
@@ -2375,7 +2378,9 @@ An implementation must trap (illegal instruction) on:
     widths; PUSH/POP sysops 6–21 are illegal in SYS64 and
     RDCSR/WRCSR/SETSP/SETLR sysops 4/5/23/24 are illegal
     in SYS16/SYS32),
-    and any opcode in a reserved range of §6.
+    and any opcode in a reserved range of §6. FENCE32 and
+    SYS64 sysop 2 (FENCE) are reserved encodings under this
+    item in v1 and trap likewise (O5; ambiguity ruling 30).
 14. SETF and PAD exist only in their 16-bit forms; the same
     operations in wider frames are reserved (no 32-bit
     SETF/PAD in v1). LDOP/STOP are not covered by this rule —
@@ -2507,7 +2512,9 @@ ruling record, and the encoding above stands as ruled.
   an OS activity on a user-mode-only core. The reserved
   encoding is what protects the future either way. FENCE
   semantics and the MMIO rules are to be settled with the
-  memory model, alongside O4's atomics.
+  memory model, alongside O4's atomics. Until then both
+  FENCE encodings trap as illegal instructions in v1 — not
+  nops, not drain points (ambiguity ruling 30, 2026-12-22).
 - **O6 — No FP below 48 bits — RULED 2026-12-21:
   option (a), accepted for v1.** FP arithmetic lives in
   the FP48 frame and RR3; FP-heavy code pays 48 bits for

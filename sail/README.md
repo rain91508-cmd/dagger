@@ -1,13 +1,18 @@
 # DAGGER Sail model
 
 Executable Sail specification of the DAGGER ISA, following
-`docs/design/isa-encoding.md`. The full encoding space decodes, and
-the integer/control core, the FP48/RR3 floating-point semantics,
-the memory descriptor/phase/contract semantics, and the prefetch
-stream / descriptor-stack semantics execute end-to-end; FENCE is
-the only remaining not-implemented stub (semantics deferred, O5),
-distinct from an illegal-encoding trap. The
-model is the semantics oracle for the future assembler/LLVM work.
+`docs/design/isa-encoding.md`. The full defined encoding space
+decodes and executes end-to-end — integer/control core, FP48/RR3
+floating point, memory descriptor/phase/contract semantics, and
+prefetch stream / descriptor-stack semantics — with zero execute
+stubs: there is no not-implemented exception in the model, the
+execute match is exhaustive with no wildcard, and every reserved
+encoding (FENCE32 and SYS64 FENCE included: semantics deferred
+to the memory model by O5, so both trap as illegal instructions
+in v1 — ambiguity ruling 30) takes the illegal-instruction trap.
+What remains unmodelled is enumerated under "Model limitations"
+below, each item tied to its ruling. The model is the semantics
+oracle for the future assembler/LLVM work.
 Behaviours the encoding doc originally left ambiguous were ruled
 2026-12-22 in `docs/design/ambiguity-rulings.md` (the review
 surface: alternatives, choice, rationale per item) and pinned in
@@ -69,7 +74,7 @@ test ELFs) are git-ignored.
 | `memory.sail` | descriptor allocation, phase binding, contract resolution, store commit, descriptor retire/fault delivery, destination writes, stream descriptors + descriptor stack (PFCONF/LDESC/PUSH/POP, trigger, spill/refill) |
 | `decode.sail` | parcel-length decode, AST, field extraction, illegal-encoding checks |
 | `fp.sail` | FP48/RR3 semantics over Berkeley SoftFloat foreign calls |
-| `execute.sail` | execute semantics; stubs raise `Error_not_implemented` |
+| `execute.sail` | execute semantics for every defined encoding (exhaustive match, no stubs) |
 | `platform.c` | host hooks: putchar, exit, trace flag |
 | `softfloat.c` / `fp_foreign.h` | SoftFloat wrappers and their C prototypes |
 | `main.sail` | reset, fetch/decode/execute step loop |
@@ -253,8 +258,11 @@ spill/refill, and WRCSR-`pfsp` refill.
   descriptor stack" above.
 - Traps: precise entry per S7.11 (tcause/tfaddr/tepc/tcursor, cursor = 0,
   PC = tvec), TRET return, including instruction-fetch fault
-  cause 6 for odd/unmapped PC (ambiguity ruling 7) and
-  descriptor-stack overflow cause 5 (tfaddr = attempted pfsp).
+  cause 6 for odd/unmapped PC (ambiguity ruling 7),
+  descriptor-stack overflow cause 5 (tfaddr = attempted pfsp),
+  and reserved-encoding illegal traps (cause 0) for the whole
+  reserved space, FENCE32 / SYS64 FENCE (sysop 2) included
+  (O5, ambiguity ruling 30: not nops, not drain points).
   With no handler installed (tvec = 0) the platform reports the
   trap and halts with exit code 128 + cause instead of
   transferring to PC 0 (platform convention, ruling 11). LDESC
@@ -265,23 +273,62 @@ spill/refill, and WRCSR-`pfsp` refill.
   Unknown numbers publish -38 (ENOSYS). With a handler installed, ECALL
   traps with cause 3 as specified.
 
-## Stubbed (decode + illegal checks done, execute raises not-implemented)
+## Model limitations (explicit remainder; no stubs)
 
-- FENCE32 / SYS64 FENCE (semantics deferred to the memory model, O5).
-- Prefetch fill timing/degree beyond the degree-1 watermark
-  policy, usefulness counters, and any cache model: fills are
-  hint-only with no architectural effect, and functional memory
-  is all-cacheable (ruling 12), so cacheable-only dropping and
-  RFO intent have no observable effect here.
-- Speculation/checkpoint-or-commit squash (S7.11): the sequential
-  model delivers faults at descriptor retire in allocation order
-  but does not roll back younger program-order state, so a handler
-  that TRETs to re-execute a faulting descriptor does not see the
-  precise pre-descriptor state. Likewise result consumers and
-  ECALL require phase/contract inputs program-order before them,
-  and window overflow flags a contract breach: architecturally
-  hardware stalls/drains (ambiguity rulings 16, 19); these are
-  model limitations, deferred until an OoO/checkpoint layer.
+Every defined encoding executes; every reserved encoding traps
+illegal. The items below are the complete remainder — sequential-
+model limitations and implementation-defined policies, not
+unimplemented instructions. Contract-breach flags (exit 4) mark
+exactly the compiler-contract violations and the model-limitation
+cases named here, never a defined encoding the model cannot run.
+
+- **Speculation / checkpoint squash (ruling 16).** No speculation
+  or checkpointing: trap entry does not roll back younger
+  program-order state, so a handler that TRETs to re-execute a
+  faulting descriptor does not see the precise pre-descriptor
+  state S7.11 pins architecturally. Faults are still delivered
+  at descriptor retire in allocation order.
+- **Sequential readiness (ruling 16).** Phase/contract inputs
+  must be program-order before a result consumer or ECALL; a
+  result read before resolution and pending descriptors at ECALL
+  flag a contract breach where hardware would stall/drain.
+  Reopen with an OoO/checkpoint model layer or when compiler
+  output needs phase-after-consumer shapes.
+- **Capacities as breach (ruling 19).** Load-entry (96),
+  store-entry (64), descriptor (160) and hand-ring capacities,
+  and entries still referenced by unresolved
+  guaranteed/chained/reuse descriptors, flag a contract breach
+  on overflow where hardware allocation stalls (backpressure);
+  overflow is never an architectural trap.
+- **Chain-walk budget (ruling 17).** Unmodelled: the model runs
+  the full O14 merge-walk. The budget is microarchitectural and
+  its degradation must be value-transparent, so no observable
+  behaviour is missing; sizing is deferred.
+- **Stream degree policy (ruling 24).** Watermark advance is
+  implementation-defined architecturally (monotonic, capped at
+  the pattern total); the model uses degree 1, one element per
+  trigger. Prefetch fill timing/usefulness and any cache model
+  are absent: fills are hint-only with no architectural effect,
+  functional memory is all-cacheable (ruling 12), so
+  cacheable-only dropping and RFO intent have no observable
+  fill effect here.
+- **Fault predicate / platform memory map (ruling 12).** Only
+  address 0 faults; every other address is cacheable RAM and
+  unaligned accesses are allowed (architecturally required).
+  The real fault predicate (page tables, permissions,
+  cacheability attributes) is platform-defined and deferred;
+  descriptor-stack spill/refill traffic never faults in the
+  model (ruling 28).
+- **POP underflow (ruling 26).** No underflow trap or top bound
+  architecturally; the model flags only POP in the reset state
+  (known-zero depth, ruling 25) and otherwise executes the
+  mechanical refill, so an unbalanced POP's hint garbage is
+  observable here exactly as unspecified state.
+- **FENCE / ordering (O5, ruling 30).** Not a limitation of the
+  model but of v1: FENCE32 and SYS64 FENCE are reserved and
+  trap illegal until the memory model (with O4 atomics) defines
+  ordering/MMIO semantics. The single-thread total order needs
+  no fence; nothing in the model pre-empts that design.
 
 ## Tests
 
@@ -402,6 +449,10 @@ and exact output where a program prints.
   before the first store, reset specials zero, remote dispatch
   binding, PAD rotating zero, SPEC stack-adjust fiber unchanged,
   reuse skipping PAD nulls, unaligned access.
+- `fence_trap.elf`: handler-observed FENCE32 with a store
+  descriptor pending across the trap (cause 0, tfaddr 0; phases
+  bind after skip-and-TRET, stored value round-trips — FENCE is
+  neither nop nor drain) and SYS64 FENCE likewise (ruling 30).
 - `illegal_fiber_payload.elf` / `illegal_lane.elf` /
   `ldesc_illegal.elf`: illegal-instruction trap cause 0, exit 128
   (rulings 4, 3, 8). `fetch_odd.elf`: fetch fault cause 6,
@@ -423,7 +474,8 @@ degree-1 watermark policy; invalid/unconfigured stream use and
 granularity mismatch as flagged contract violations; POP
 underflow; boundary coherence; spill/refill faults and forged
 images; overflow underflow and LDESC trap state) during the
-streams + descriptor-stack execute completion;
+streams + descriptor-stack execute completion, and ruling 30
+(FENCE traps illegal in v1) during the final leftovers sweep;
 see `docs/design/ambiguity-rulings.md` for alternatives, choice,
 and rationale per item, and `isa-encoding.md` for the pins. The
 model is aligned to every ruling (behaviour flips: FIBER payload
@@ -436,19 +488,17 @@ ambiguity markers remain in the source.
 handler: simulator syscalls write = 64, exit = 93, unknown
 publishes -38 (ENOSYS), using the S7.12 mailbox transport.
 No-handler trap: report and halt with exit 128 + cause.
-Not-implemented stub exit 3, contract breach exit 4, internal
-error exit 5, step limit 10,000,000. ELF `e_machine` = 0xF3
+Contract breach exit 4 (the only model-internal failure; there
+is no not-implemented exit), step limit 10,000,000 (reported as
+a breach). ELF `e_machine` = 0xF3
 (RISC-V placeholder; loader ignores it). Trace via
 `DAGGER_TRACE=1`. Platform memory map (ruling 12): only address 0
 faults, every other address is cacheable RAM, unaligned accesses
 allowed (architecturally required); `time` is tied to `cycle`.
 
-**Model limitations (deferred, rulings 16/17/19).** Sequential
-execution: phase/contract inputs must be program-order before a
-result consumer or ECALL, window overflow flags a contract
-breach, and trap entry does not squash younger program-order
-state — architecturally hardware stalls, drains, and squashes
-precisely. Chain-walk budget is unmodelled (full walk;
-degradation is value-transparent). Reopen with an
-OoO/checkpoint model layer or when compiler output needs
-phase-after-consumer shapes.
+**Model limitations** are enumerated in full under "Model
+limitations" above (squash/readiness ruling 16, capacities
+ruling 19, walk budget ruling 17, degree policy ruling 24,
+fault-predicate map ruling 12, POP ruling 26, FENCE O5/ruling
+30). That list is the complete remainder: zero execute stubs
+for defined encodings.

@@ -1,8 +1,10 @@
 /* Decode: parcel-length classes 16/32/48/64 (encoding doc S0, S2-S6).
-   Decode covers the whole format space structurally; execute stubs
-   what the model does not implement. Illegal encodings (S10)
-   decode to ILLEGAL, which execute turns into the architectural
-   illegal-instruction trap (tcause = 0) -- never a Sail failure.
+   Decode covers the whole format space: every defined encoding
+   decodes to an AST clause execute implements, and every reserved
+   or illegal encoding (S10, including FENCE32/SYS64 FENCE in v1,
+   ambiguity ruling 30) decodes to ILLEGAL, which execute turns
+   into the architectural illegal-instruction trap (tcause = 0) --
+   never a Sail failure. There are no execute stubs.
    Field positions are exactly the doc's format tables. */
 
 scattered union ast
@@ -25,7 +27,6 @@ union clause ast = BR32   : (bool, srcbits, bits(15))
 union clause ast = CALL32 : bits(26)
 union clause ast = LDOPX  : (bits(2), bits(2), bits(3), bits(2), bits(6), bit, bits(9))
 union clause ast = STOPX  : (bits(2), bits(4), bits(6), bit, bits(9))
-union clause ast = FENCE32 : unit
 union clause ast = SYS32  : bits(9)
 /* 48-bit */
 union clause ast = RR48   : (bits(8), dstbits, srcbits, srcbits, bits(6))
@@ -138,7 +139,8 @@ function decode32(insn : bits(64)) -> ast = {
     then ILLEGAL()
     else STOPX(insn[15 .. 14], insn[11 .. 8], insn[21 .. 16], reuse, offset)
   } else if op == 28 then {
-    if insn[31 .. 7] == zeros() then FENCE32() else ILLEGAL()
+    ILLEGAL()   /* FENCE32: reserved in v1, traps illegal (O5,
+                   ambiguity ruling 30); MBZ bits likewise */
   } else if op == 29 then {
     if insn[31 .. 16] == zeros() & valid_sysop16(unsigned(insn[15 .. 7]))
     then SYS32(insn[15 .. 7]) else ILLEGAL()
