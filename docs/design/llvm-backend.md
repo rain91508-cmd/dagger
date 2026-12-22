@@ -4,7 +4,11 @@ Status: MC layer complete, 2026-12-22 (chunks 1-5); Phase 3 codegen
 design recorded 2026-12-22 (chunk 1); Phase 3 chunk 2 (GlobalISel
 integer core) implemented 2026-12-22 — llc compiles hand-written IR to
 objects that link with the crt0 below and execute on Sail
-(`llvm/tests/run_codegen.sh`). The Sail model (`sail/`) is the semantic
+(`llvm/tests/run_codegen.sh`). Phase 3 chunks 3+4 implemented
+2026-12-22: clang target + driver, C runtime, FP48 selection, and C
+tests executing on Sail (`llvm/tests/run_c_tests.sh`) — the Phase 3
+goal (C compiled through LLVM, linked with hand-written crt0, running
+on the Sail model) is met. The Sail model (`sail/`) is the semantic
 oracle; this note records the LLVM fork, build recipe, assembly
 syntax choices, parity evidence, and the Phase 3 design including
 calling-convention ABI v1 and crt0 obligations. Encoding spec:
@@ -18,7 +22,8 @@ skeleton allocation, ABI v1, memory contract, crt0, data layout).
 - Upstream: llvm-project at stable release tag **llvmorg-23.1.8**
   (commit 8bd1f7f0), blobless/sparse/depth-1 clone at
   `/Local/chenpeng/dagger-upstream/llvm-project` on whss5 (sparse:
-  llvm, lld, cmake, third-party, libc, libunwind). Dedicated branch **`dagger`**
+  llvm, lld, clang, cmake, third-party, libc, libunwind; clang added
+  in chunk 3). Dedicated branch **`dagger`**
   from the tag, per the external-repo branch policy. The fork is
   local only — no fork remote exists, nothing is pushed.
 - Build dir: `/Local/chenpeng/dagger-upstream/llvm-build-dagger`.
@@ -29,7 +34,7 @@ skeleton allocation, ABI v1, memory contract, crt0, data layout).
         -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON \
         -DLLVM_TARGETS_TO_BUILD=X86 \
         -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=DAGGER \
-        -DLLVM_ENABLE_PROJECTS=lld -DLLVM_BUILD_TOOLS=ON \
+        -DLLVM_ENABLE_PROJECTS=clang;lld -DLLVM_BUILD_TOOLS=ON \
         -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF \
         -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
         -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_LIBXML2=OFF \
@@ -39,7 +44,8 @@ skeleton allocation, ABI v1, memory contract, crt0, data layout).
   Stock build (X86 only, before target work) proved first:
   llvm-mc/llvm-objdump/llc/ld.lld/llvm-readelf. DAGGER is an
   experimental target; X86 stays in the build as host/reference.
-  No clang in the build yet (MC layer only; codegen is Phase 3+).
+  Clang joined the build in Phase 3 chunk 3 (`ninja clang`); the
+  recipe above is the current one.
   CMake 3.28 warns that LLVM 24 will require 3.31 — noted for the
   next rebase.
 
@@ -487,6 +493,60 @@ Implementation notes (chunk 2):
   unknown-OS triple predicates mark them unavailable (ruling 48).
   i128 add/mul/logic narrow to s64 pairs and execute.
 
+
+## Implementation record (Phase 3 chunks 3+4, implemented)
+
+Clang (fork branch `dagger`), ruling 51/52:
+
+- `clang/lib/Basic/Targets/DAGGER.{h,cpp}`: LP64, long double =
+  double, `va_list` = `void*`, TLS unsupported (front-end diagnostic),
+  atomics to libcalls, defines `__dagger__`/`__dagger64__`/`_LP64`.
+  Data layout ruling 39 from `Triple::computeDataLayout`.
+- `clang/lib/CodeGen/Targets/DAGGER.cpp`: ABI classification mirrors
+  the backend slot rules in IR shape only — aggregates <= 16 bytes
+  direct, > 16 bytes byval/sret, sub-64-bit integers extend, empty
+  records consume no slot, `va_arg` consumes ceil(size/8) slots (one
+  pointer slot over 16 bytes).
+- Driver: generic BareMetal toolchain extended for dagger64 —
+  default linker `ld.lld -m elf64ldagger`, static relocation model,
+  no unwind tables or math errno by default; explicit PIC/PIE and
+  stack-protector are driver errors. The integrated assembler
+  assembles crt0/runtime `.s` through the MC layer.
+
+    clang -target dagger64-unknown-elf -ffreestanding -nostdlib \
+      -Illvm/runtime hello.c llvm/crt0/crt0.s llvm/runtime/syscalls.s \
+      llvm/runtime/string.c -T llvm/crt0/dagger.ld -o hello.elf
+
+Runtime (`llvm/runtime/`, ruling 54): `syscalls.s` ECALL wrappers
+(write = 64, exit = 93, generic syscall3; arguments captured from the
+mailbox before publishing the ECALL sequence, return value already
+in the ABI return slot), `dagger.h`, `string.c`
+(memcpy/memmove/memset/memcmp/strlen/strcmp), `divti3.c` (real
+i128 division libcalls). The zero-returning placeholder stubs are
+gone; missing libcalls are loud link errors. crt0 re-verified
+against ruling 38 (SP/TLS dummy/tvec untouched/pfsp-pflimit order/
+bss/init_array with priority sorting in the script).
+
+FP48 selection (ruling 53): f32/f64 add/sub/mul/div, sqrt, fma/
+fmuladd, minnum/maxnum, fcmp (all predicates composed from
+FEQ/FLT/FLE), fptosi/fptoui/sitofp/uitofp (s32/s64), fpext/fptrunc
+select to FP48 forms, rm = DYN, fflags sticky. Binary32 widens to
+binary64, computes, narrows — exact under RNE. Legalizer fixes found
+by C code: merge/unmerge declared in both directions (i128 <->
+s64 pairs), bit-trick lowering extended to s128, LIFETIME_START/END
+frame pseudos dropped in PEI expansion, bitcast canonicalization
+for fabs/fneg-lowered slots.
+
+C tests (`llvm/tests/run_c_tests.sh`, -O2 and -O0; fib -O2 only,
+Sail-model-bound at -O0): `hello.c` prints `hello dagger`, `fib.c`
+recursion fib(15) = 610 printed, `mem.c` array sum +
+memcpy/memset/memmove/memcmp, `fp.c` 29 exact FP checks, `abi.c`
+>8 slots, aggregate arg/return both sides of 16 bytes, varargs
+crossing into stack slots, minimal printf (`abi ok -42 123456789
+3.250 %`). MC parity and Sail `make test` still pass; the IR
+codegen suite's libcalls case now executes FP and checks only
+`__divti3` remains a libcall.
+
 ## Skeleton limitations (explicit, not silent)
 
 - Single lane, single fiber, memory-home: correct, slow, no PAD,
@@ -505,8 +565,11 @@ Implementation notes (chunk 2):
 - Frame objects needing alignment > 16 are rejected (SP is only
   16-byte aligned, no realignment; ruling 43). Packed-struct
   returns may conservatively demote to sret (ruling 40).
-- llc is the Phase 3 driver (`-mtriple=dagger64-unknown-elf`);
-  clang is not yet in the build, so C input goes through a host
-  clang emitting DAGGER-triple IR only once clang target support
-  exists — until then, hand-written IR / host-clang IR retargeted
-  by llc, with the data layout checked against ruling 39.
+- FP libcalls remain for what FP48 has no form for (ruling 53):
+  frem, transcendentals, round-to-integral, maximum/minimum,
+  saturating and i128 conversions — loud undefined symbols until a
+  libm/compiler-rt port provides them. f32 arithmetic under a
+  non-RNE frm can double-round (ruling 53).
+- No C++ runtime (exceptions/RTTI/libc++), no libc beyond the
+  minimal runtime above, no inline-asm register constraints, no
+  sanitizers. C is the proved surface.

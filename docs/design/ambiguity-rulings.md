@@ -80,6 +80,10 @@ cost; reversibility.
 | 37 | Skeleton memory contract | All loads mode unknown, all stores alias class 0, descriptor+phases atomic in program order | platform, temporary policy |
 | 38 | crt0 obligations | setf 0.0, SP=__stack_top, .bss zero, TLS copy+SETTLS (TP=base, positive offsets), pflimit then pfsp=top-112, fcsr=0, tvec untouched, init_array, main descending mailbox, exit ECALL 93 | platform |
 | 39 | Data layout | e-m:e-p:64:64-i64:64-i128:128-n64-S128, verify against backend as implemented | platform |
+| 51 | Clang target + driver defaults | LP64, long double = double, va_list = void*, TLS/atomics/PIC/stack-protector loud, BareMetal toolchain + ld.lld -m elf64ldagger, no math errno | platform |
+| 52 | Clang ABI classification | Mirror backend slot rules in IR shape only: aggregates <=16B direct, >16B byval/sret, sub-64 integers extend, empty record no slot, va_arg consumes ceil(size/8) slots | platform, pinned for compiled objects |
+| 53 | FP48 selection; f32 via binary64 | f32/f64 arith/cmp/convert/sqrt/fma/minnum/maxnum select to FP48 (rm dyn); f32 widens/computes/narrows, exact under RNE, double-rounding caveat under other frm; frem/transcendental/round-to-int/maximum/saturating-convert/i128-convert stay libcalls | platform |
+| 54 | Runtime + libcall honesty | ECALL wrappers + string/divti3 runtime in llvm/runtime/; placeholder FP/i128 stubs deleted, missing libcalls are loud link errors | platform |
 
 ## Entries
 
@@ -1170,3 +1174,98 @@ rejected: the def instruction is erased by selection, leaving
 the use def-less for the verifier. Skip `-verify-machineinstrs`
 — rejected: the verifier is the cheapest correctness gate the
 skeleton has.
+
+### 51. Clang target registration and driver defaults
+
+**Choice: `dagger64-unknown-elf` is a clang Basic/CodeGen target
+(LP64, `long double` = `double`, `va_list` = `void*`, data layout
+ruling 39 via `Triple::computeDataLayout`) driven by the generic
+BareMetal toolchain extended for dagger64: default linker `ld.lld`
+with `-m elf64ldagger`, static relocation model, no unwind tables by
+default, no math errno (FP builtins select to FP48 instead of libm
+calls). Unsupported features are loud, never silent: TLS is rejected
+by the front end (`TLSSupported=false`, matching ruling 46), atomics
+lower to `__atomic_*` libcalls (no inline width), and explicit
+`-fpic`/`-fPIC`/`-fpie`/`-fPIE`/`-fstack-protector*` are driver
+errors.** Jump tables stay enabled (ruling 44: the backend supports
+them). Inline asm register constraints are unsupported (no register
+operands exist to constrain); the integrated assembler handles
+`.s` inputs through the MC layer.
+
+Alternatives: a dedicated DAGGER toolchain class — rejected: BareMetal
+already provides the freestanding shape (no PIC/PIE/unwind defaults,
+crt0.o convention, `-nostdlib` handling); the dagger-specific surface
+is three small overrides. Silent PIC/stack-protector acceptance with
+link-time failure — rejected: a driver error names the unsupported
+option instead of an undefined `__stack_chk_guard` at link.
+
+### 52. Clang ABI classification mirrors backend slot assignment
+
+**Choice: clang classification decides only the IR shape; the backend
+assigns unified slots to that shape (ruling 36). Scalars direct
+(sub-64-bit integers with signext/zeroext so the caller extends to
+the full slot per signedness; float in the low 32 bits, high zero;
+`__int128` direct, two slots). Aggregates up to 16 bytes direct as
+aggregate values, packed by the backend by byte offset. Aggregates
+over 16 bytes indirect: byval argument (pointer slot), sret return
+(slot 0). Empty records ignored (zero slots, ruling 42). `va_arg`
+reads the contiguous slot array consuming ceil(size/8) slots, or one
+pointer slot for an over-16-byte aggregate.**
+
+Alternatives: coercing aggregates to `{i64, i64}` in clang (the
+CSKY/Lanai shape) — rejected: the backend already packs aggregate
+parts by byte offset, and coercion would duplicate that packing in a
+second place that must agree forever, losing field type information
+(float parts, padding) the backend uses. Classifying over-16-byte
+aggregates direct and letting the backend demote — rejected for
+arguments (the backend rejects them; byval is the ABI shape), and
+for returns sret is the pinned ABI shape clang must emit so caller
+and callee agree without backend demotion.
+
+### 53. FP48 selection; binary32 through binary64
+
+**Choice: G_FADD/FSUB/FMUL/FDIV/FSQRT/FMA/FMAD/FMINNUM/FMAXNUM,
+G_FCMP, G_FPTOSI/FPTOUI (s32/s64), G_SITOFP/UITOFP (s32/s64), and
+G_FPEXT/FPTRUNC are legal and select to FP48 forms with rm = DYN and
+sticky fflags. There are no binary32 forms, so f32 operations widen
+both operands with FCVT.D.S, compute in binary64, and narrow with
+FCVT.S.D: exact under RNE because 53 >= 2*24+2 significand bits
+(the double-rounding bound for +,-,*,/,sqrt,fma). Under a non-RNE
+frm the widened computation can double-round in rare cases; that is
+a documented limitation, not a silent one — frm is RNE unless the
+program changes it, and no fenv interface exists yet to do so from
+C. FMIN/FMAX are minimumNum/maximumNum semantics. What FP48 has no
+form for stays a libcall: frem, transcendentals, ceil/floor/rint/
+nearbyint, canonicalize, NaN-propagating maximum/minimum, saturating
+conversions, and i128 conversions.**
+
+Alternatives: f32 arithmetic via compiler-rt libcalls — rejected:
+software float would be slower and no more correct under RNE than
+widen/compute/narrow, and the FP48 forms exist precisely to be used.
+Static rm = RNE instead of DYN — rejected: DYN honours frm like
+FCVT/FMA (which have no rm field) and matches RISC-V convention;
+the f32 caveat above is the price, recorded here. Implementing
+maximum/minimum and round-to-integral from compares/selects —
+deferred: no current code needs them, and libcall absence is loud.
+
+### 54. Runtime shape and libcall honesty
+
+**Choice: the C runtime lives in `llvm/runtime/` — `syscalls.s`
+(ECALL write/exit/syscall3 wrappers capturing the mailbox before
+publishing the ECALL sequence; the ECALL return value lands in hand
+0, which is already the ABI return slot), `dagger.h` (syscall +
+string declarations for freestanding code), `string.c`
+(memcpy/memmove/memset/memcmp/strlen/strcmp byte loops, built
+`-fno-builtin`), and `divti3.c` (honest shift-and-subtract
+__divti3/__udivti3/__modti3/__umodti3 over the i128 operations the
+backend narrows). The placeholder FP/i128 stubs that returned zero
+are deleted from `llvm/tests/libc.ll`; a missing libcall is now a
+loud undefined-symbol link error.**
+
+Alternatives: keeping zero-returning stubs so everything links —
+rejected: a stub that returns 0 for `__adddf3` is a silent
+miscompile waiting for a caller; FP48 selection (ruling 53) removed
+the need, and i128 division got a real implementation instead.
+Implementing the runtime in IR like `libc.ll` — rejected for the C
+path: C is the surface being proved, and the runtime must be what a
+C user links.

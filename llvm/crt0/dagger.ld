@@ -12,7 +12,8 @@ SECTIONS {
   }
   .init_array : {
     __init_array_start = .;
-    KEEP(*(.init_array .init_array.*))
+    KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_NAME(.init_array.*)))
+    KEEP(*(.init_array))
     __init_array_end = .;
   }
   .data : {

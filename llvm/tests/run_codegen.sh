@@ -37,8 +37,12 @@ for t in arith fib args varargs mem indirect libcalls; do
   fi
 done
 
-echo "== libcall symbols (FP/i128 this chunk) =="
-$BIN/llvm-readelf -s $TMP/libcalls.o | grep -E "__adddf3|__mulsf3|__divti3" \
-  || { echo "FAIL: expected libcall symbols missing"; exit 1; }
+echo "== libcall symbols (i128 div remains; FP is FP48 now) =="
+$BIN/llvm-readelf -s $TMP/libcalls.o | grep -E "__divti3" \
+  || { echo "FAIL: expected __divti3 libcall symbol missing"; exit 1; }
+if $BIN/llvm-readelf -s $TMP/libcalls.o | grep -E "__adddf3|__mulsf3"; then
+  echo "FAIL: FP arithmetic still libcalls instead of FP48 forms"
+  exit 1
+fi
 
 echo "ALL CODEGEN TESTS PASS"
