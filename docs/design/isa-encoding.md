@@ -274,6 +274,7 @@ Sum: 9 + 5 + 2 = 16 ✓. Fiber-less.
 | 1 | EBREAK | Breakpoint trap. |
 | 6–13 | PUSH n | n = sysop − 5 (1–8): shift the stream-descriptor window (§7.10). |
 | 14–21 | POP n | n = sysop − 13 (1–8): shift the window back (§7.10). |
+| 22 | TRET | Trap return: PC := tepc, cursor := tcursor (§7.11). |
 | rest | — | Reserved (2–5 are SYS64-only sysops, §5.4; illegal here). |
 
 PUSH/POP live in the 16-bit SYS form because they sit at
@@ -384,7 +385,7 @@ ruled — §11).
 
 SYS32: op5 = 0x1D at [6:2]; sysop 9 at [15:7] (same space as
 SYS16, §2.8: 0 = ECALL, 1 = EBREAK, 6–13 = PUSH n,
-14–21 = POP n); bits [31:16] MBZ. Fiber-less.
+14–21 = POP n, 22 = TRET); bits [31:16] MBZ. Fiber-less.
 **[corrected: sysop 0/1 were swapped between the 16/32-bit
 forms and SYS64; unified to the SYS64 assignment (0 = ECALL,
 1 = EBREAK) in all three.]**
@@ -583,7 +584,8 @@ src value + offset. Fiber-bearing (absolute form).
 | [1:0] | 11 | |
 
 Sum: 18 + 12 + 10 + 8 + 8 + 6 + 2 = 64 ✓. SYS64 is fiber-less
-and does not move the cursor, **except** RDCSR/WRCSR, which
+and does not move the cursor (TRET restores it from tcursor,
+§7.11), **except** RDCSR/WRCSR, which
 are fiber-bearing long forms: absolute fiber at the canonical
 [15:8] position (§0), re-basing the cursor like LI64/PFCONF/
 CALL.X. RDCSR writes the CSR value (zero-extended) to its
@@ -609,14 +611,18 @@ rare or can pay 8 bytes. **[O8 ruled (d), 2026-12-21.]**
 | 3 | SETTLS | TLS pointer := src1 value. The designated thread-setup instruction (isa-outline.md). |
 | 4 | RDCSR | Placement fiber register := CSR[csr] (zero-extended). §7.9. |
 | 5 | WRCSR | CSR[csr] := src1 value. Chain value unchanged. §7.9. |
-| 6–255 | — | Reserved. |
+| 22 | TRET | Trap return: PC := tepc, cursor := tcursor (§7.11). csr/src1/abs-fiber fields MBZ. |
+| 6–21, 23–255 | — | Reserved (6–21 are the SYS16/SYS32 PUSH/POP sysops, illegal here). |
 
 Sysop values 4 and 5 exist only in SYS64; in SYS16/SYS32 they
 are reserved and illegal (§10, item 13). Conversely the
 PUSH/POP sysops (6–21, §2.8) exist only in SYS16/SYS32 and
-are illegal in SYS64. Trap cause codes for
-ECALL/EBREAK are a runtime convention, not pinned by this
-specification.
+are illegal in SYS64. ECALL, EBREAK, and TRET (sysops 0, 1,
+22) exist at all three SYS widths with the same sysop value;
+TRET is fiber-less at every width and its csr/src1/abs-fiber
+fields (SYS64) are MBZ. Trap causes, trap-entry state, and
+TRET semantics are pinned in §7.11 (**O16 ruled (a),
+2026-12-22**).
 
 ### 5.5 LDESC — inline literal descriptor load
 
@@ -1221,19 +1227,27 @@ LLVM porting:
 | 0xC02 | instret | RO | 64-bit count of retired instructions. |
 | 0x7C0 | pfsp | RW | Stream-descriptor stack pointer: byte address of window descriptor 1 in descriptor-stack memory (§7.10). 16-byte aligned. |
 | 0x7C1 | pflimit | RW | Descriptor-stack lower bound: PUSH/LDESC may not move pfsp below it (§7.10). 16-byte aligned. |
+| 0x7C2 | tcause | RW | Trap cause (§7.11): low 8 bits; written by hardware on trap entry, writable by the handler. |
+| 0x7C3 | tfaddr | RW | Trap fault address (§7.11): faulting address for load/store faults, attempted pfsp for descriptor-stack overflow, else 0. |
+| 0x7C4 | tepc | RW | Trap return PC (§7.11): faulting instruction/descriptor PC, or next PC for ECALL/EBREAK. |
+| 0x7C5 | tvec | RW | Trap vector: handler PC, set by the runtime; trap entry sets PC := tvec (§7.11). |
+| 0x7C6 | tcursor | RW | Saved fiber-select cursor (§7.11): low 8 bits (lane 3 + fiber 5); TRET restores the cursor from it. |
 | all else | — | — | Reserved. |
 
-pfsp/pflimit sit in the RISC-V custom read/write CSR range
-(0x7C0–0x7FF) because they have no RISC-V counterpart; the
-rest of the map keeps RISC-V addresses. **[Descriptor stack,
-2026-12-21.]**
+pfsp/pflimit and the trap CSRs sit in the RISC-V custom
+read/write CSR range (0x7C0–0x7FF) because they have no
+user-mode RISC-V counterpart; the rest of the map keeps
+RISC-V addresses. **[Descriptor stack, 2026-12-21; trap
+CSRs O16 ruled (a), 2026-12-22.]**
 
 Rules:
 
 - RDCSR zero-extends the CSR value into the placement fiber's
   register. WRCSR writes the src1 value: for fflags only bits
-  [4:0] are taken, for frm bits [2:0], for fcsr bits [7:0];
-  higher written bits are ignored.
+  [4:0] are taken, for frm bits [2:0], for fcsr bits [7:0],
+  for tcause and tcursor bits [7:0]; tfaddr, tepc, and tvec
+  take the full 64 bits. Higher written bits are ignored
+  where a width is stated.
 - Reading an undefined CSR traps (illegal instruction).
   Writing a read-only CSR (cycle/time/instret) traps. Writing
   frm, or the frm field of fcsr, with a value of 5–7 traps
@@ -1241,7 +1255,10 @@ Rules:
 - Reset state: frm = RNE (0), fflags = 0, pfsp = pflimit = 0
   (descriptor stack unconfigured: any PUSH/LDESC traps as
   overflow until the runtime sets pfsp/pflimit at thread
-  start, TLS-like). Counters are
+  start, TLS-like), and tcause = tfaddr = tepc = tvec =
+  tcursor = 0 (no handler installed: a trap before the
+  runtime sets tvec transfers to PC 0 — installing tvec is
+  part of thread setup, §7.11). Counters are
   monotonic and are not restored on flush or context switch
   (the runtime may snapshot them for accounting; it cannot
   write them).
@@ -1264,7 +1281,12 @@ Rules:
   accumulated flags of all FP operations older than the
   RDCSR in program order; a write to fflags/fcsr is likewise
   ordered, so younger FP operations accumulate onto the
-  written value. A WRCSR on a flushed path has no effect.
+  written value. A WRCSR on a flushed path has no effect:
+  frm and pfsp are branch-checkpointed (§7.11), so a
+  speculative write is undone by the squash restore; writes
+  to the remaining CSRs (fflags/fcsr flag bits, pflimit,
+  trap CSRs) are commit-point-only and a flushed write
+  never becomes visible at all.
 - CSR state is per thread, not per lane (like LR/SP/TLS,
   §9.2): FP operations in any lane use the one frm and
   accumulate into the one fflags. Save/restore across a
@@ -1442,16 +1464,167 @@ invalidate-on-context-switch) holds only with the
 writeback. The same obligation applies wherever frames
 are abandoned without POP: pfsp must be saved/restored
 alongside SP by setjmp/longjmp, exception unwinding, and
-coroutine switching, or the window depth leaks. How trap
-entry/return and context save/restore work in general is
-not settled here — see open items O16 (trap return/cause)
-and O17 (arbitrary SP set, context save/restore); this
-paragraph pins only the descriptor-stack part of whatever
-protocol those items rule. Writing pfsp or pflimit with a
+coroutine switching, or the window depth leaks. Trap
+entry/return is pinned in §7.11 (O16 ruled (a)); context
+save/restore in general remains open item O17 (arbitrary
+SP set, context save/restore), and this paragraph pins
+only the descriptor-stack part of whatever protocol O17
+rules. Writing pfsp or pflimit with a
 non-16-byte-aligned value traps (§10).
 Stream use before the runtime configures the stack is a
 contract violation, except that PUSH/LDESC overflow traps
 as specified above.
+
+### 7.11 Checkpoint-or-commit state model and traps **[O16 ruled (a), 2026-12-22]**
+
+**The model.** Every piece of ISA-visible state is in
+exactly one of two classes:
+
+1. **Checkpointed by hardware** at branch dispatch and
+   restored on squash. Speculative updates are visible to
+   younger speculative execution and are undone by the
+   restore.
+2. **Commit-point-only.** Speculative updates never become
+   visible; the state changes only when the updating
+   instruction commits (retires), in program order.
+
+Hint state (stream-descriptor window contents and
+watermarks, §7.10) is in neither class: it is not
+ISA-visible correctness state, and losing it on a squash
+is hint loss, never incorrectness. The counters
+(cycle/time/instret) are likewise outside the model:
+monotonic, never restored (§7.9).
+
+**Positional state needs no value checkpointing.** Hand
+values are shadowed in the ring, Clockhands-style: a
+speculative write goes to a fresh position (RP advances),
+the older values it shadows remain in their entries, and
+restoring RP on squash makes the shadowed values current
+again — distance naming only ever reaches back from the
+restored RP, so flushed positions are future allocation
+targets, overwritten before any read can name them. The
+same holds for load-result slots (restore the allocation
+counter; flushed slots are reallocated before they are
+read). Soundness condition: allocation must not wrap onto
+a slot still nameable from the oldest live checkpoint —
+a hand write (or result-slot allocation) that would
+overwrite a shadowed value reachable by distance from a
+live checkpoint RP stalls (wrap-pinning backpressure)
+until that checkpoint commits or squashes. Readiness
+follows the counters: confirmed-ready bits at or below a
+checkpoint RP were set by older instructions and stay
+valid across the squash; speculative-ready bits set by
+flushed writes, and speculative-ready debt tags held by
+flushed consumers, are cleared/cancelled by the restore
+(epoch compare against the checkpoint). LSQ entries
+allocated after the checkpoint are deallocated; a phase
+fill delivered by a flushed instruction into an older
+entry is revoked with it (the entry returns to awaiting
+that phase), so phase-arrival state needs no checkpoint
+either.
+
+**Per-branch checkpoint inventory** (logical contents;
+hardware may save an item lazily on its first speculative
+modification after the checkpoint, which is
+indistinguishable):
+
+- Write counters W[h] — equivalently RP — for hands 0–12,
+  all lanes (§9.2: the counters are the state).
+- STA/STD/LQ allocation pointers and their epochs.
+- The per-class frontier table (16 × (7-bit position +
+  valid), §7.5).
+- `pfsp` (§7.10; descriptor-stack memory writes are
+  commit-ordered, so the stack image needs no restore,
+  and the window is refilled from it at the restored
+  pfsp — unspilled window configuration may be lost,
+  hint loss only).
+- Fiber head state, per fiber: head position and chain
+  value. The fiber is the replay unit (fiber-issue.md);
+  squash restarts each affected fiber from its
+  checkpointed head. (Chain values are overwritten in
+  place, unlike hand slots, so they cannot ride the
+  shadowed-ring argument and are checkpointed as values.)
+- The fiber-select cursor (8 bits). Restoring it makes
+  the squash state exact; it does not remove the block
+  prologue discipline (isa-outline.md) — the redirect
+  target still establishes its own cursor with SETF or a
+  long absolute form, because the restored cursor is the
+  one at the branch, not the target's.
+- `frm` (3 bits), so a speculative WRCSR frm is visible
+  to younger FP issue (mode sampled at issue, §7.9) and
+  undone by squash.
+- LR, SP, and the TLS pointer (in-place specials written
+  by CALL, the stack-adjust class, and SETTLS).
+
+**Commit-point-only state** includes: `fflags`
+accumulation (precise under flush, §7.9 — flags from
+flushed FP operations never become visible, as if
+accumulation happened at retire; the flag bits of a
+WRCSR fcsr likewise, while its frm bits are
+checkpointed as above); descriptor fault delivery (a
+fault is recorded in the entry and raised at the
+descriptor's retire, never at a reader, §7.5); stores
+applying to memory (at descriptor retire with both
+phases arrived, §9.3); descriptor-stack spill writeback
+(§7.10); WRCSR writes to `pflimit` and the trap CSRs;
+and the trap-entry writes to tcause/tfaddr/tepc/tcursor
+themselves. A flushed instruction in this class has no
+effect whatsoever.
+
+**Trap state** lives in CSRs (§7.9): `tcause` (0x7C2),
+`tfaddr` (0x7C3), `tepc` (0x7C4), `tvec` (0x7C5),
+`tcursor` (0x7C6), continuing the custom range after
+pfsp/pflimit. Causes:
+
+| tcause | Cause | tepc | tfaddr |
+|---|---|---|---|
+| 0 | Illegal instruction (incl. CSR violations, §10 item 16) | faulting instruction | 0 |
+| 1 | Load fault (at descriptor retire) | faulting descriptor | faulting address |
+| 2 | Store fault (at descriptor retire) | faulting descriptor | faulting address |
+| 3 | ECALL | next instruction | 0 |
+| 4 | EBREAK | next instruction | 0 |
+| 5 | Descriptor-stack overflow (PUSH/LDESC) | faulting instruction | attempted pfsp (pfsp − n×16) |
+| 6+ | Reserved (incl. any future interrupt cause; no interrupt delivery is defined in v1) | — | — |
+
+**Trap entry** is precise and commit-ordered: it happens
+at the trapping instruction's commit point (descriptor
+retire for load/store faults), older instructions have
+committed, younger speculative state is squashed by the
+checkpoint machinery above, and the architectural state
+the handler sees is exactly the program-order state at
+the trap. For faults, illegal instructions, and overflow
+the trapping instruction itself has not taken effect
+(state is as of just before it, so TRET re-executes it —
+for a descriptor, re-dispatch allocates a fresh entry and
+the phase writes after it in the stream re-execute with
+it); for ECALL/EBREAK the instruction is consumed and
+tepc names the next instruction. Hardware writes tcause,
+tfaddr, and tepc per the table, writes tcursor with the
+fiber-select cursor in program order at the trap point
+(the cursor the resumed stream expects), sets PC := tvec,
+and resets the cursor to 0 — the handler establishes its
+own cursor (SETF or a long absolute form) before any
+relative form, as at any block entry. Reset state is
+tvec = 0: a trap before the runtime installs a handler
+transfers to PC 0, so installing tvec is part of thread
+setup, alongside pfsp/pflimit and TLS. There is one trap
+save set and no nesting protection: a trap taken inside
+the handler overwrites tcause/tfaddr/tepc/tcursor, so a
+handler that may itself trap (or call code that may) saves
+the trap CSRs first, via RDCSR, and restores them via
+WRCSR before returning. The handler may adjust tepc or
+tcursor by WRCSR (e.g. to skip a faulting instruction);
+TRET uses the values as they stand.
+
+**Trap return** is TRET, sysop 22 at all three SYS
+widths (§2.8, §3.6, §5.4; fiber-less, all other fields
+MBZ): PC := tepc and cursor := tcursor, resuming
+mid-block — the one path that does so, which is why the
+cursor is saved at all. TRET does not clear the trap
+CSRs. Executing TRET outside a handler is not illegal;
+it transfers to whatever tepc/tcursor hold (reset: PC 0,
+cursor 0) — keeping them meaningful is the runtime's
+contract, as with tvec.
 
 ## 8. LLVM MC-layer notes
 
@@ -1520,8 +1693,12 @@ as specified above.
 - CSR access: `rdcsr <csr>` (writes the placement fiber
   register) and `wrcsr <csr>, <src>`, with the fiber placement
   prefix as usual; `<csr>` is a defined name (`fflags`, `frm`,
-  `fcsr`, `cycle`, `time`, `instret`, `pfsp`, `pflimit`) or a
+  `fcsr`, `cycle`, `time`, `instret`, `pfsp`, `pflimit`,
+  `tcause`, `tfaddr`, `tepc`, `tvec`, `tcursor`) or a
   numeric address.
+- Trap return: `tret` (sysop 22, §7.11); `ecall` / `ebreak`
+  are sysops 0 / 1. The assembler emits the 16-bit SYS form
+  unless a wider form is forced.
 - Descriptor stack: `push <n>` / `pop <n>` (n = 1–8). LDESC:
   `ldesc <src>, <n>` followed by n template lines
   `.pfdesc form=<f>, stride=<s>, count=<c>, off=<o>[, intent=rfo]`
@@ -1605,7 +1782,13 @@ Per lane (× 8):
   a checked simulator should flag it).
 - RP per hand is W[h] mod depth(h) — the counters are the
   state; RPs are derived.
-- Fiber registers: 32 per lane, one per fiber.
+- Fiber registers: 32 per lane, one per fiber, plus fiber
+  head state (head position + chain value) per fiber — the
+  replay unit, branch-checkpointed (§7.11).
+- Hand slot values are shadowed in the ring: speculative
+  writes take fresh positions and older values remain until
+  overwritten; allocation stalls rather than overwrite a
+  slot still nameable from a live checkpoint (§7.11).
 - Scoreboard: two bits per hand slot and per fiber register —
   speculative-ready and confirmed-ready (fiber-issue.md).
 - Specials: LR, SP, TLS pointer per thread (not per lane —
@@ -1614,8 +1797,8 @@ Per lane (× 8):
 
 Global:
 
-- Fiber-select cursor (8 bits) + its trap save slot (the
-  auxiliary register pair).
+- Fiber-select cursor (8 bits): branch-checkpointed, and
+  saved to tcursor on trap entry (§7.11).
 - Per-class frontier table: 16 × (7-bit STA position + valid) =
   128 bits. Updated at store *descriptor* allocation only;
   PAD 14 null pairs carry no class and update no frontier
@@ -1653,10 +1836,14 @@ Global:
   on return).
 - CSR state (per thread, §7.9): frm (3 bits, reset RNE),
   fflags (5 sticky bits, reset 0), the 64-bit counters
-  cycle / time / instret, and pfsp/pflimit (reset 0). Not
-  checkpointed on flush except pfsp (§9.3) — the
-  precise-flag and flushed-write rules are §9.3; saved and
-  restored by the runtime on context switch.
+  cycle / time / instret, pfsp/pflimit (reset 0), and the
+  trap CSRs tcause/tfaddr/tepc/tvec/tcursor (reset 0).
+  Checkpoint classification is §7.11: frm and pfsp are
+  branch-checkpointed; fflags accumulation and writes to
+  pflimit/trap CSRs are commit-point-only; counters are
+  monotonic and never restored. Saved and restored by the
+  runtime on context switch (trap CSRs included if the
+  switch can happen inside a handler).
 - PC, and the ROB/recovery state of fiber-issue.md (the ROB is
   the recovery anchor; its internals are not encoding state).
 
@@ -1747,23 +1934,36 @@ the LQ/STA/STD allocation pointers above.
   unknown-mode wait (drain to the anchor) for the uncovered
   bytes — budget degradation applies to the merged walk
   unchanged, and stalls apply on either chain.
-- **Flush / checkpoint restore.** A branch checkpoint holds:
-  all W[h] (hands 0–12, all lanes), the STA/STD/LQ allocation
-  pointers and epochs, the frontier table, and pfsp. On
-  flush: restore those; deallocate LSQ entries and result
-  slots allocated after the checkpoint; clear scoreboard
-  bits for slots whose writes were flushed (recompute from
-  the restored counters); refill the descriptor window from
-  stack memory at the restored pfsp. The fiber-select cursor
-  is **not** checkpointed: the redirect target's block
-  prologue re-establishes it (isa-outline.md). Descriptor
-  contents and watermarks are hint state and are not
-  restored beyond the window refill.
-- **Traps.** On exception/interrupt: save the cursor to its
-  auxiliary save slot and save PC; the handler's stream
-  establishes its own cursor. On trap return: restore the
-  cursor from the save slot before resuming at the saved PC —
-  the one path that resumes mid-block.
+- **Flush / checkpoint restore (O16 ruled — §7.11).** A
+  branch checkpoint holds the §7.11 inventory: all W[h]
+  (hands 0–12, all lanes), the STA/STD/LQ allocation
+  pointers and epochs, the frontier table, pfsp, fiber
+  head state (head position + chain value) per fiber, the
+  fiber-select cursor, frm, and LR/SP/TLS. On flush:
+  restore those; deallocate LSQ entries and result slots
+  allocated after the checkpoint; revoke phase fills
+  delivered by flushed instructions into older entries;
+  clear speculative-ready bits set by flushed writes and
+  cancel their debt tags (confirmed-ready bits at or below
+  the checkpoint counters stand); refill the descriptor
+  window from stack memory at the restored pfsp. Hand and
+  result-slot *values* are not restored — they are
+  shadowed in their rings and the counter restore makes
+  the shadowed values current again (§7.11); allocation
+  stalls rather than wrap onto a slot a live checkpoint
+  can still name. Descriptor contents and watermarks are
+  hint state and are not restored beyond the window
+  refill. The redirect target's block prologue still
+  establishes its own cursor (isa-outline.md): the
+  restored cursor is the branch-point cursor, not the
+  target's.
+- **Traps (O16 ruled — §7.11).** Trap entry is precise at
+  the trapping instruction's commit point: squash younger
+  speculation (Flush hook above), write tcause/tfaddr/
+  tepc/tcursor per the §7.11 cause table, PC := tvec,
+  cursor := 0. TRET (sysop 22) restores PC := tepc and
+  cursor := tcursor, resuming mid-block — the one path
+  that does so.
 - **Descriptor-stack operations.** PUSH/POP/LDESC move
   pfsp speculatively in program order at dispatch
   (pfsp is branch-checkpointed, Flush hook above) and
@@ -1792,7 +1992,10 @@ the LQ/STA/STD allocation pointers above.
   fflags/fcsr read observes the flags of all FP operations
   older in program order, and flag accumulation is precise
   under flush (flushed-path FP operations contribute no
-  flags; a flushed WRCSR has no effect). A simulator may
+  flags; a flushed WRCSR has no effect — frm/pfsp writes
+  are undone by the checkpoint restore, the rest are
+  commit-point-only and never become visible, §7.11). A
+  simulator may
   implement all of this by serialising around CSR accesses
   and FP retire; the architectural rules are the contract.
 
@@ -1823,7 +2026,10 @@ An implementation must trap (illegal instruction) on:
     (§1.5).
 12. FP-ARITH FSQRT or FP-MISC FMV.D with a nonzero src2 field.
 13. SYS opcodes outside the assigned tables (§5.4, §2.8,
-    §3.6), and any opcode in a reserved range of §6.
+    §3.6 — ECALL/EBREAK/TRET are sysops 0/1/22 at all SYS
+    widths; PUSH/POP sysops 6–21 are illegal in SYS64 and
+    RDCSR/WRCSR sysops 4/5 are illegal in SYS16/SYS32),
+    and any opcode in a reserved range of §6.
 14. SETF and PAD exist only in their 16-bit forms; the same
     operations in wider frames are reserved (no 32-bit
     SETF/PAD in v1). LDOP/STOP are not covered by this rule —
@@ -2186,21 +2392,48 @@ an item is ruled.
   false: the standing text already applied the stream field
   to kind = 3, so keeping both readings is one option, (a′),
   not two.
-- **O16 — Trap return/cause and flush value state are
-  unpinned.** No encoding exists for a trap return, a trap
-  cause, or a fault address; §9.3's trap hook assumes a
-  return path ("on trap return: restore the cursor…") that
-  nothing encodes, while the outline requires exact resume
-  and precise per-descriptor exceptions. Separately, the
-  §9.3 flush checkpoint restores only counters, allocation
-  pointers/epochs, and the frontier table: overwritten
-  hand/fiber/result-slot *values*, phase-arrival state,
-  LR/SP/TLS, stream configuration, and the two-tier
-  readiness bits are not restored by counters, and the
-  claim that scoreboard bits are "recomputed from the
-  restored counters" does not cover speculative vs
-  confirmed readiness. Both halves need pinning before a
-  simulator can implement traps or flush recovery.
+- **O16 — Trap return/cause and flush value state:
+  RULED 2026-12-22, option (a), in the user's framing:
+  ISA-visible state is either checkpointed by hardware or
+  only commits at the commit point.** §7.11 pins the
+  two-class model. Checkpointed at branch dispatch and
+  restored on squash: hand write counters/RPs (values are
+  shadowed in the ring, Clockhands-style — speculative
+  writes take fresh positions, squash restores RP and the
+  shadowed values are current again, with wrap-pinning
+  backpressure so allocation never overwrites a slot a
+  live checkpoint can still name; no value checkpointing),
+  STA/STD/LQ pointers and epochs, the frontier table,
+  pfsp, fiber head state (head position + chain value —
+  the replay unit), the fiber-select cursor, frm, and
+  LR/SP/TLS. Load-result slots are positional like hands;
+  confirmed-ready bits at or below the checkpoint counters
+  stand, speculative-ready bits/debt from flushed writes
+  are cleared/cancelled, and phase fills from flushed
+  instructions are revoked. Commit-point-only (speculative
+  updates never visible): fflags accumulation, descriptor
+  fault delivery at retire, stores applying to memory,
+  descriptor-stack spill writeback, and WRCSR writes to
+  pflimit/trap CSRs. Stream-descriptor window contents
+  are hint state in neither class. Trap state is CSRs in
+  the custom range (§7.9): tcause 0x7C2, tfaddr 0x7C3,
+  tepc 0x7C4, tvec 0x7C5, tcursor 0x7C6, with the cause
+  table, precise trap entry (PC := tvec, cursor := 0,
+  tepc = faulting instruction/descriptor for
+  faults/illegal/overflow, next instruction for
+  ECALL/EBREAK), single save set with no nesting
+  protection, and TRET (sysop 22 at all SYS widths)
+  restoring PC := tepc and cursor := tcursor — all pinned
+  in §7.11, with §9.2/§9.3 hooks rewritten to match.
+  Options considered and not taken: (b) full value
+  checkpointing of hand windows and fiber registers per
+  branch (state cost defeats the positional design — the
+  shadowed ring already holds the values), and (c) pin
+  flush semantics only and defer trap encoding to the
+  runtime/OS-interface design (fault delivery at
+  descriptor retire already commits the design to traps
+  existing, so their state is defined now; the ECALL ABI
+  itself remains O17).
 - **O17 — No arbitrary SP set; no context save/restore.**
   SP is writable only through the stack-adjust class
   (§7.2: RI ADDI with an immediate, src1 = SP) — an

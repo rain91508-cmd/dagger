@@ -119,9 +119,11 @@ exception bits), `frm` (0x002, the dynamic rounding mode),
 `fcsr` (0x003, the combined view), and the read-only 64-bit
 counters `cycle` / `time` / `instret` (0xC00–0xC02), and the
 stream-descriptor stack pointer/bound `pfsp` / `pflimit`
-(0x7C0/0x7C1, custom range; see Prefetch streams). Everything
-else is reserved; reading an undefined CSR or writing a
-read-only one traps. These are user-mode registers, not
+(0x7C0/0x7C1, custom range; see Prefetch streams), and the
+trap CSRs `tcause` / `tfaddr` / `tepc` / `tvec` / `tcursor`
+(0x7C2–0x7C6, custom range; see Traps and squash below).
+Everything else is reserved; reading an undefined CSR or
+writing a read-only one traps. These are user-mode registers, not
 privileged control state — the OS interface remains a call.
 RDCSR writes the value to its placement fiber's register;
 WRCSR takes its value from a source operand. CSR state is per
@@ -175,12 +177,14 @@ Discipline: every multi-predecessor block, every call-return
 continuation, and every function entry begins by establishing the
 cursor — a 16-bit SETF, or a long absolute instruction — before
 any relative form appears. Within a block, the compiler tracks the
-cursor by linear scan. There is no per-branch fiber-select
-checkpoint: any redirect lands on a block whose prologue
+cursor by linear scan. The cursor is
+branch-checkpointed by hardware (below), but that restores
+the branch-point cursor on squash, not the redirect target's:
+any redirect still lands on a block whose prologue
 re-establishes the cursor before a relative form executes. On
-exception/interrupt the cursor is saved from, and restored to, the
-auxiliary register, which makes resume at an arbitrary PC exact —
-the one case the prologue discipline cannot cover.
+a trap the cursor is saved to `tcursor` and restored by
+TRET, which makes resume at an arbitrary PC exact — the one
+case the prologue discipline cannot cover.
 
 Descriptors (Memory, below) are fiber-less: they carry no
 placement and do not move the cursor.
@@ -456,6 +460,47 @@ Descriptor state remains hint state: stale or forged
 contents cost coverage, never correctness — prefetches fill
 only from cacheable pages, never MMIO.
 See prefetch-streams.md and isa-encoding.md §7.10.
+
+## Traps and squash — checkpoint or commit
+
+ISA-visible state is in exactly one of two classes
+(isa-encoding.md §7.11, O16 ruled): **checkpointed by
+hardware** at branch dispatch and restored on squash, or
+**commit-point-only** — speculative updates never become
+visible and the state changes only at retire, in program
+order. Hand values need no value checkpointing: they are
+shadowed in the ring (Clockhands-style), speculative writes
+take fresh positions, and restoring RP on squash makes the
+shadowed values current again; allocation stalls rather
+than wrap onto a slot a live checkpoint can still name.
+Load-result slots are positional the same way. The
+checkpoint inventory is: hand write counters/RPs,
+STA/STD/LQ pointers and epochs, the alias-class frontier
+table, `pfsp`, fiber head state (head position + chain
+value — the fiber is the replay unit), the fiber-select
+cursor, `frm`, and LR/SP/TLS. Commit-point-only state
+includes `fflags` accumulation (precise under flush),
+descriptor fault delivery at retire, stores applying to
+memory, descriptor-stack spill writeback, and writes to
+`pflimit`/trap CSRs. Stream-descriptor window contents are
+hint state in neither class; losing them on squash is hint
+loss only.
+
+Traps are precise at the trapping instruction's commit
+point (descriptor retire for load/store faults — the fault
+lands on the descriptor, never the reader). Trap state is
+CSRs: `tcause` (illegal instruction, load fault, store
+fault, ECALL, EBREAK, descriptor-stack overflow),
+`tfaddr`, `tepc` (faulting instruction/descriptor, or next
+instruction for ECALL/EBREAK), `tvec` (handler PC, set by
+the runtime at thread setup), and `tcursor` (saved cursor).
+Trap entry squashes younger speculation, writes the trap
+CSRs, sets PC := `tvec` and cursor := 0; the handler
+establishes its own cursor. There is one save set and no
+nesting protection — a handler that may trap saves the trap
+CSRs first. TRET (a SYS form) returns: PC := `tepc`,
+cursor := `tcursor`, resuming mid-block. The ECALL ABI and
+context save/restore in general remain open (O17).
 
 ## Design notes
 
