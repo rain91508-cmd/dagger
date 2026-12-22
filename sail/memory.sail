@@ -31,12 +31,13 @@
    a contract breach in this sequential model (the phase/contract
    inputs were not program-order before the consumer), where
    hardware would stall the consumer fiber. Likewise ECALL drains:
-   pending descriptors at ECALL are a contract breach. AMBIGUITY:
-   both are sequential-model limitations, listed in the README.
+   pending descriptors at ECALL are a contract breach. Both are
+   sequential-model limitations (ambiguity ruling 16:
+   architecturally hardware stalls/drains and squashes precisely).
 
-   AMBIGUITY: the doc pins fault causes but no memory map or
-   alignment rule. This platform faults only address 0, allows
-   unaligned accesses (byte-addressed functional memory), and
+   Platform memory map (ambiguity ruling 12): this simulator
+   faults only address 0, allows unaligned accesses
+   (byte-addressed functional memory, as the ISA requires), and
    treats every address as cacheable, so kind = 3 fills are never
    dropped for non-cacheability here. */
 
@@ -126,15 +127,14 @@ function mem_write_raw(addr : xlenbits, nbytes : int, data : xlenbits) -> unit =
   }
 }
 
-/* Kind extension (S7.5): 0 sign, 1 zero, 2 FP bit pattern.
-   AMBIGUITY: sub-64-bit FP loads zero-fill the upper bits of the
-   result slot; the doc pins only "no extension". */
+/* Kind extension (S7.5): 0 sign, 1 zero, 2 FP bit pattern with
+   upper bits zero-filled (ambiguity ruling 18). */
 function extend_load(raw : xlenbits, nbytes : int, kind : bits(2)) -> xlenbits =
   if kind == 0b00 & nbytes < 8 & extract_byte(raw, nbytes - 1) >= 128
   then raw | sail_shiftleft(0xFFFFFFFFFFFFFFFF, 8 * nbytes)
   else raw
 
-/* AMBIGUITY: platform fault predicate, see file header. */
+/* Platform fault predicate (ruling 12), see file header. */
 function mem_access_fault(addr : xlenbits) -> bool =
   addr == 0x0000000000000000
 
@@ -235,9 +235,9 @@ function try_resolve_load(pos : int) -> bool = {
       0b10 => { /* guaranteed: check exactly the named store */
         let named = e.anchor - unsigned(e.dep);
         if named < 0 then {
-          /* AMBIGUITY: naming a position before the first store;
-             treated as a non-producer (all bytes from memory),
-             like naming a PAD null pair. */
+          /* Naming a position before the first store is a
+             non-producer (all bytes from memory), like naming a
+             PAD null pair (ambiguity ruling 13). */
           finish_load(pos, e, mem_read_raw(e.addr, lbytes))
         } else {
           let se = get_store(named);
@@ -286,17 +286,18 @@ function try_resolve_load(pos : int) -> bool = {
                committed, its bytes are in the memory image the
                walk started from (any newer aliasing store is on
                one of the two chains and was visited first), so
-               the remaining bytes come from memory. AMBIGUITY:
-               walk-budget degradation is not modelled; the model
-               walks the full chain, which is value-equivalent to
-               drain degradation under the alias-class contract. */
+               the remaining bytes come from memory. Walk-budget
+               degradation is microarchitectural and
+               value-transparent (ambiguity ruling 17); the model
+               walks the full chain. */
             if spos < store_commit_W then { hk = -1; h0 = -1 }
             else contract_breach("chain walk entry overwritten before commit (window exceeded)")
           } else if se.is_null then {
             /* Null pass-through, step by 1 (S7.6). */
             if advance_k then hk = spos - 1 else h0 = spos - 1
           } else if unsigned(se.class_id) != chain_class then
-            /* AMBIGUITY: equalisation should only produce nulls here. */
+            /* Wrong-class chain entry: compiler contract breach,
+               undefined result (ambiguity ruling 20). */
             contract_breach("chain walk reached a store of the wrong alias class")
           else if not_bool(se.addr_arrived) then waiting = true
           else {
@@ -426,9 +427,10 @@ function issue_prefetches() -> bool = {
 
 /* Descriptor retire in allocation order. Returns (changed,
    trap_delivered). A fault is delivered here, at the descriptor's
-   retire, with tepc = descriptor PC (S7.11). AMBIGUITY: a store
-   fault is delivered once both phases have arrived (the complete
-   entry); a load fault once its address is known. Sequential
+   retire, with tepc = descriptor PC (S7.11). A store fault is
+   delivered once both phases have arrived (the complete entry;
+   ambiguity ruling 15); a load fault once its address is known.
+   Sequential
    limitation: younger program-order state is not squashed on trap
    entry, so a handler that TRETs to re-execute the descriptor
    does not see the precise pre-descriptor state. */
@@ -589,8 +591,10 @@ function write_dst(lane : int, fiber : int, dst : dstbits,
   }
 }
 
-/* AMBIGUITY: window overflow is flagged as a contract breach
-   where hardware would stall allocation (wrap-pinning, S7.11). */
+/* Window overflow: architecturally allocation stalls
+   (wrap-pinning backpressure, S7.11; ambiguity ruling 19). The
+   sequential model flags it as a contract breach instead --
+   a model limitation (ruling 16). */
 function check_desc_capacity() -> unit =
   if desc_W - desc_retire_W >= 160
   then contract_breach("descriptor window exceeded (160 live descriptors)")
@@ -600,8 +604,8 @@ function check_desc_capacity() -> unit =
    (STA frontier) and, for chained loads, both frontier[k] and
    frontier[0] at allocation; allocate a result slot unless
    kind = 3 (no result, no anchor, no snapshot, mode = none).
-   AMBIGUITY: PAD 13 null entries do not become the reuse
-   predecessor; reuse binds to the last real load descriptor. */
+   PAD 13 null entries do not become the reuse predecessor;
+   reuse binds to the last real load descriptor (ruling 14). */
 function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
                     kind : bits(2), dep : bits(6), reuse_flag : bool,
                     offset : int) -> unit = {
@@ -670,8 +674,8 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
 /* Store descriptor allocation (S7.5): carry class + link, update
    the per-class frontier at allocation (every store descriptor,
    reuse included). PAD 14 null pairs carry no class and update
-   no frontier. AMBIGUITY: PAD 14 does not become the reuse
-   predecessor; reuse binds to the last real store descriptor. */
+   no frontier. PAD 14 does not become the reuse predecessor;
+   reuse binds to the last real store descriptor (ruling 14). */
 function alloc_store(size : bits(2), class_id : bits(4), link : int,
                      reuse_flag : bool, offset : int) -> unit = {
   check_desc_capacity();
@@ -713,7 +717,7 @@ function alloc_store(size : bits(2), class_id : bits(4), link : int,
 }
 
 /* PAD 13: n null load entries, born ready with the null value
-   (zero; see README ambiguities), each occupying a result slot.
+   (zero, ambiguity ruling 2), each occupying a result slot.
    No anchor/snapshot, no stream, no address phase, cannot fault. */
 function alloc_pad_loads(n : int) -> unit = {
   var i : int = 0;

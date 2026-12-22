@@ -13,12 +13,14 @@ RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
            $(SAIL_LIB)/sail_failure.c $(SAIL_LIB)/elf.c $(SAIL_LIB)/cJSON.c
 
 MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
-            mem_reuse mem_cond mem_prefetch mem_loop
+            mem_reuse mem_cond mem_prefetch mem_loop ambig_core
 TEST_ELFS := tests/test.elf tests/illegal.elf \
              $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS))) \
              tests/mem_fault_load.elf tests/mem_fault_store.elf \
              tests/mem_fault_handler.elf tests/mem_breach.elf \
-             tests/mem_breach_ecall.elf tests/mem_breach_result.elf
+             tests/mem_breach_ecall.elf tests/mem_breach_result.elf \
+             tests/illegal_fiber_payload.elf tests/illegal_lane.elf \
+             tests/fetch_odd.elf tests/ldesc_illegal.elf
 
 all: dagger-sim
 
@@ -68,6 +70,18 @@ test: dagger-sim $(TEST_ELFS)
 	if [ -n "$$out" ]; then echo "$$out"; fi; \
 	if [ $$rc -ne 42 ]; then echo "FAIL: mem_fault_handler.elf exit $$rc, want 42"; exit 1; fi; \
 	echo "PASS: mem_fault_handler.elf (handler saw tcause=1, exit $$rc)"
+	@for t in illegal_fiber_payload illegal_lane ldesc_illegal; do \
+		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
+		echo "$$out"; \
+		if [ $$rc -ne 128 ]; then echo "FAIL: $$t.elf exit $$rc, want 128"; exit 1; fi; \
+		echo "$$out" | grep -q "tcause = 0" || { echo "FAIL: $$t.elf no tcause=0 report"; exit 1; }; \
+		echo "PASS: $$t.elf (illegal-instruction trap, exit $$rc)"; \
+	done
+	@out="$$(./dagger-sim -e tests/fetch_odd.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 134 ]; then echo "FAIL: fetch_odd.elf exit $$rc, want 134"; exit 1; fi; \
+	echo "$$out" | grep -q "tcause = 6" || { echo "FAIL: no tcause=6 report"; exit 1; }; \
+	echo "PASS: fetch_odd.elf (fetch fault, tcause=6, exit $$rc)"
 	@for t in mem_breach mem_breach_ecall mem_breach_result; do \
 		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
 		echo "$$out"; \

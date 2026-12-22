@@ -48,6 +48,18 @@ left open, the pin is marked **[pin]**.
 - Reserved bits are **MBZ** (must be zero). An instruction with a
   reserved bit set, or matching an illegal-encoding rule in §10,
   raises an illegal-instruction trap.
+- Lane count is an implementation parameter (1–8; 8 is the
+  encoding maximum). Any lane field — absolute fiber, SETF, or a
+  remote operand's lane — naming a lane ≥ the implemented count
+  is an illegal-instruction trap (§10). **[Ambiguity ruling 3,
+  2026-12-22 — ambiguity-rulings.md.]**
+- Source-operand context: a local source reads in its
+  instruction's placement lane/fiber if fiber-bearing (delta
+  forms: cursor + delta, BR.CMP included; absolute forms: the
+  named fiber), otherwise in the fiber-select cursor's lane/fiber
+  at the instruction's program point (BR32, JMP48, SYS64
+  SETTLS/SETSP/SETLR). The `fib` special names that same fiber.
+  Remote operands are context-free. **[Ambiguity ruling 5.]**
 - "Fiber-bearing" instructions carry a fiber field (delta or
   absolute) and re-base the fiber-select cursor to their own
   fiber. Control forms at 32/64 bits (BR, CALL, CALL.X is
@@ -67,6 +79,12 @@ left open, the pin is marked **[pin]**.
 - locality = 1: the low 3 bits of the hand|lane field are a lane
   id, the field's top bit is 0 (MBZ — §10); the operand reads that
   lane's hand 0 rotating window. Remote specials are illegal.
+  Distance counts back from the producer lane's hand-0 write
+  counter **as of the consuming instruction's program point**:
+  hardware binds the absolute slot at dispatch and the scoreboard
+  waits on that slot, so producer exports dispatched after the
+  consumer cannot shift its meaning. There is no per-fiber anchor
+  snapshot and no fork event in the ISA. **[Ambiguity ruling 1.]**
 - Hand 0, distance 28–31, names the specials: 28 = LR, 29 = SP,
   30 = current fiber register, 31 = const 0. The special test is
   `hand == 0 && distance ≥ 28`, local operands only.
@@ -97,14 +115,16 @@ src1 (the full operand).
 
 | Mode | Name | Semantics |
 |---|---|---|
-| 00 | FIBER | Fiber register only; payload is format-defined spare. |
+| 00 | FIBER | Fiber register only; payload is MBZ (nonzero illegal). |
 | 01 | DUAL | Fiber register **and** next slot of hand `payload`. |
 | 10 | HAND | Next slot of hand `payload` only; fiber register unchanged. |
 | 11 | SPEC | Special destination; payload[1:0] = special index (distance − 28: 0 = LR, 1 = SP, 2 = fiber register, 3 = const 0), payload[3:2] MBZ. Only SP (index 1), and only from the stack-adjust class (§7.2), is legal. |
 
 Destination writes to hands 13–15 (DUAL/HAND modes) are the
 memory address/data phase writes of §7.5 — they are ordinary
-destination writes whose hand number makes them phases.
+destination writes whose hand number makes them phases. The FIBER
+payload has no defined use in any v1 format and is MBZ under the
+§0 reserved-bit rule. **[Ambiguity ruling 4.]**
 
 ### 1.4 Fiber fields
 
@@ -664,7 +684,13 @@ templates into window descriptors 1–n, each template's base
 = src1 value + its signed offset. One dispatch slot thus
 replaces n PFCONF instructions at a region entry. Branching
 into a literal block is a compiler contract violation
-(§10). **[Descriptor stack, 2026-12-21.]**
+(§10). **[Descriptor stack, 2026-12-21.]** Templates are
+validated at LDESC execution, before any state change: a template
+with valid = 1 and form ≥ 2 is an illegal-instruction trap and
+the whole LDESC has no effect (no window shift, no template
+loaded); a template with valid = 0 is a sparse placeholder and
+its other bits are ignored. Illegal-encoding checks precede the
+descriptor-stack overflow trap. **[Ambiguity ruling 8.]**
 
 ## 6. Opcode map
 
@@ -855,6 +881,9 @@ operand (hand 0, distance 29, local). The assembler pseudo is
 `addsp imm`. Every other SPEC encoding is illegal (§10). CALL
 writes LR as a side effect; no instruction writes LR, TLS, the
 fiber register, or const 0 through a destination field. The
+stack-adjust class writes SP only — the fiber register is
+unchanged, as in HAND mode (DUAL is the only mode that writes the
+fiber register plus something else) **[ambiguity ruling 10]**. The
 stack-adjust class is the *incremental* SP writer; arbitrary
 SP (and LR) values are written only by the designated SYS64
 forms SETSP/SETLR (§5.4, §7.12), under the same special-write
@@ -917,6 +946,11 @@ FP-MISC (op6 = 0x03), funct = fop 6:
 | 0x09 | FMV.D | bit copy src1 → dst; src2 field MBZ |
 | 0x0A–0x3F | reserved | |
 
+Sub-64-bit FP loads (descriptor kind = 2, §7.5) place the bit
+pattern in the result slot's low bits and zero-fill the upper
+bits — the FCVT.S.D convention above; there is no NaN-boxing.
+**[Ambiguity ruling 18.]**
+
 Conversions are always-dynamic: they round per frm (§7.9).
 The FP-MISC funct space has no rm field, so there is no
 static-mode conversion encoding.
@@ -960,6 +994,20 @@ kind 2 (LDOP only; STOP repurposes these bits, below):
 | 1 | Zero-extend. |
 | 2 | FP load: no extension; the value is a bit pattern for FP consumers. |
 | 3 | **Prefetch-only** (O15 ruled (a′) — §11): allocates an LSQ/LDA entry and consumes an address phase (unless reuse, below), but allocates **no result slot** and does not advance the load-result count. The stream field is live (below). Requires mode = none; any other mode with kind = 3 is illegal. |
+
+**Faults, alignment, cacheability [ambiguity ruling 12].** The
+memory map is platform-defined: load/store faults (causes 1/2,
+§7.11) occur exactly where the platform map says an access is
+unmapped or lacks permission, with tfaddr = the access base
+address. Unaligned accesses are allowed at every size — no
+alignment fault; implementations may split them but must produce
+the byte-addressed result. An access crossing into a faulting
+region faults as a whole, with no partial store effect visible.
+Cacheability is a platform/page attribute: kind = 3 and stream
+prefetches fill only from cacheable pages and drop silently
+elsewhere (§7.10). The concrete platform map and MMIO semantics
+are deferred (O5); the simulator's map is recorded in
+sail/README.md.
 
 mode 2 (LDOP contract mode; numeric assignment **[pin]**):
 
@@ -1036,7 +1084,7 @@ below).
 |---|---|
 | none (0) | MBZ; nonzero is illegal |
 | unknown (1) | MBZ; nonzero is illegal |
-| guaranteed (2) | Dependency distance 0–63: the named store is `dep` positions below the newest older store (dep 0 = the anchor store itself). LDOP16 has no dep field; its guaranteed name is hardwired to dep 0. |
+| guaranteed (2) | Dependency distance 0–63: the named store is `dep` positions below the newest older store (dep 0 = the anchor store itself). LDOP16 has no dep field; its guaranteed name is hardwired to dep 0. Naming a position before the first store (anchor − dep < 0) names a non-producer: all bytes come from memory, exactly as naming a PAD null pair **[ambiguity ruling 13]**. |
 | chained (3) | dep [3:0] = alias class id (1–15; 0 selects the class-0-only walk); dep [5:4] MBZ. LDOP16 chained is class-0 only. |
 
 **Chained dual walk (O14, ruled — §11).** A chained load of
@@ -1060,7 +1108,19 @@ stalls on an entry on either chain whose address has not
 arrived, or whose data has not arrived for bytes it covers
 that are still uncovered, and walk-budget degradation to
 drain behaviour (the unknown-mode wait) applies to the merged
-walk unchanged. A class-0 chained load walks chain 0 only —
+walk unchanged. The budget is microarchitectural and
+value-transparent: an implementation may degrade at any point
+(any budget, including zero) and the load value must be
+identical to the full merge-walk; budget sizing is deferred to
+the cycle-level model. A chain entry already committed and
+overwritten in the STA ring is exhausted (its bytes are in the
+memory image); overwritten before commit is window overflow
+(§9.2), never a value change. A walk reaching a real store of a
+different alias class than the chain being walked is a compiler
+contract breach with undefined result (equalisation produces
+only null entries at such positions); hardware need not check
+the class, a checked simulator flags it. **[Ambiguity rulings
+17, 20.]** A class-0 chained load walks chain 0 only —
 no dual walk. Null/PAD entries pass through on either chain
 (§7.6, O13). The simulator hook is §9.3, Chain walk.
 
@@ -1075,6 +1135,11 @@ the signed byte offset9. Rules:
   hardware binds to the preceding entry regardless, and a
   cross-block reuse is a contract breach (undefined result),
   not a trap.
+- PAD-minted null entries do not become the reuse predecessor:
+  reuse binds to the most recent real (non-null) descriptor of
+  the same kind (kind = 3 counts as a real load descriptor).
+  Reuse with no preceding real descriptor is a contract breach.
+  **[Ambiguity ruling 14.]**
 - offset is MBZ when reuse = 0 (nonzero is illegal).
 - A reuse load allocates a result slot exactly like a normal
   load; load-result distance counts it (§1.1). A reuse
@@ -1091,7 +1156,11 @@ the signed byte offset9. Rules:
 exactly one hand-13 write; a store descriptor awaits one
 hand-14 write (address) and one hand-15 write (data), in either
 arrival order (dispatch-tag binding, §9.3). A store's entry is
-complete when both phases have arrived. A non-reuse
+complete when both phases have arrived, and a store fault is
+delivered at descriptor retire only once the entry is complete;
+a load fault needs only its address. A store whose data phase
+never arrives blocks retire (contract breach) and its fault is
+never delivered. **[Ambiguity ruling 15.]** A non-reuse
 prefetch-only descriptor (kind 3) likewise awaits one
 hand-13 write — consuming a phase ordinal — and no result
 is ever produced; a reuse kind = 3 descriptor awaits no
@@ -1132,12 +1201,14 @@ form, so per-lane pads ride the same anchor (O13, ruled —
 
 - Hands 0–12: null rotating slots in the cursor lane (hand
   0: rotating region only — RP0 advances over rotating slots
-  only; specials are absolute and unaffected).
+  only; specials are absolute and unaffected). Null rotating
+  slots read as **zero**.
 - Hand 13: n null load entries, born ready, each occupying
-  a result slot and carrying the null value in it (the
+  a result slot and carrying the null value — **zero** — in it (the
   conditional-load null entry of the branch+PAD strategy,
   §7.5). A null load entry is mode-none-equivalent: it
-  triggers no stream, awaits no address phase, cannot
+  triggers no stream, awaits no address phase (and consumes no
+  LDA phase ordinal), cannot
   fault, and takes no anchor or class-frontier snapshot
   pair —
   there is no contract to resolve.
@@ -1155,6 +1226,9 @@ form, so per-lane pads ride the same anchor (O13, ruled —
   would desynchronise STA/STD ordinal pairing for every
   subsequent store; STD advances only together with STA,
   via PAD 14.
+
+Null values are zero throughout (PAD13 result, PAD rotating
+slots). **[Ambiguity rulings 2, 9.]**
 
 ### 7.7 PFCONF stream forms
 
@@ -1271,7 +1345,11 @@ Rules:
   Writing a read-only CSR (cycle/time/instret) traps. Writing
   frm, or the frm field of fcsr, with a value of 5–7 traps
   (§10, item 16).
-- Reset state: frm = RNE (0), fflags = 0, pfsp = pflimit = 0
+- Reset state: SP = LR = TLS pointer = 0, hand write counters,
+  fiber registers, result/descriptor counters, and cursor zero
+  (PC is the platform entry point; the runtime owns stack/TLS/
+  handler setup) **[ambiguity ruling 6]**; frm = RNE (0),
+  fflags = 0, pfsp = pflimit = 0
   (descriptor stack unconfigured: any PUSH/LDESC traps as
   overflow until the runtime sets pfsp/pflimit at thread
   start, TLS-like), and tcause = tfaddr = tepc = tvec =
@@ -1604,7 +1682,14 @@ pfsp/pflimit. Causes:
 | 3 | ECALL | next instruction | 0 |
 | 4 | EBREAK | next instruction | 0 |
 | 5 | Descriptor-stack overflow (PUSH/LDESC) | faulting instruction | attempted pfsp (pfsp − n×16) |
-| 6+ | Reserved (incl. any future interrupt cause; no interrupt delivery is defined in v1) | — | — |
+| 6 | Instruction-fetch fault (odd PC, or unmapped/non-executable fetch) | faulting PC | faulting PC |
+| 7+ | Reserved (incl. any future interrupt cause; no interrupt delivery is defined in v1) | — | — |
+
+Fetch faults (cause 6) are taken before decode: an odd PC
+faults without fetching, and a fetch crossing into a faulting
+region faults at the first faulting parcel, with tepc = tfaddr =
+that parcel's address for a crossing fetch and the PC itself
+otherwise. **[Ambiguity ruling 7.]**
 
 **Trap entry** is precise and commit-ordered: it happens
 at the trapping instruction's commit point (descriptor
@@ -1938,6 +2023,15 @@ Global:
   128 bits. Updated at store *descriptor* allocation only;
   PAD 14 null pairs carry no class and update no frontier
   (§7.6).
+- Capacities (load entries 96, store entries 64, live
+  descriptors 160, hand-ring depths) are implementation
+  parameters with these §9.2 values as the v1 reference sizes.
+  Overflow stalls allocation/dispatch until retire or commit
+  frees capacity (wrap-pinning backpressure, §7.11) — including
+  overwriting an entry still referenced by an unresolved
+  guaranteed/chained/reuse descriptor. Overflow is never a trap
+  or an architectural contract breach, and correctness must not
+  depend on the capacity numbers. **[Ambiguity ruling 19.]**
 - LSQ entries (one per live descriptor): {kind load/store,
   size, mode/kind or class, anchor (result-allocating loads:
   STA frontier at allocation; kind = 3 takes no anchor),
@@ -1988,6 +2082,12 @@ the LQ/STA/STD allocation pointers above.
 
 ### 9.3 Semantic hooks
 
+- **Operand binding.** Source operands bind their absolute slot
+  at dispatch (remote hand-0 operands included, §1.1); execution
+  waits on the bound slot's readiness. A result consumer whose
+  load has not resolved stalls; pending descriptors retire in
+  program order before an ECALL effect. Neither is a contract
+  breach architecturally. **[Ambiguity rulings 1, 16.]**
 - **Descriptor dispatch (allocation).** On LDOP/STOP dispatch,
   in program order: allocate the LSQ entry; for a
   result-allocating load, snapshot the STA frontier as its
@@ -2191,21 +2291,31 @@ An implementation must trap (illegal instruction) on:
     the frm field of fcsr, with a rounding-mode value of 5–7
     (§7.9).
 17. LDESC with cnt = 7 (8 templates); an LDESC template with
-    form ≥ 2; PUSH/POP sysops (6–21) in SYS64; WRCSR writing
+    valid = 1 and form ≥ 2 (valid = 0 templates are sparse
+    placeholders, other bits ignored; §5.5, ambiguity ruling 8);
+    PUSH/POP sysops (6–21) in SYS64; WRCSR writing
     pfsp or pflimit with a non-16-byte-aligned value (§7.10).
     (PUSH/LDESC descriptor-stack overflow is a separate
     precise trap to the runtime, not an illegal encoding.)
 18. PAD with hand = 15 (STD alone): advancing STD without
     STA would desynchronise STA/STD ordinal pairing (§7.6,
     O13 ruled). STD advances only via PAD 14.
+19. A destination field in FIBER mode with nonzero payload
+    (§1.3; ambiguity ruling 4).
+20. A lane field (absolute fiber, SETF, remote operand lane)
+    naming a lane ≥ the implemented lane count (§0; ambiguity
+    ruling 3).
 
 Contract breaches that are **not** traps (undefined result, a
 checked simulator should flag them): reading a hand slot
-beyond its written depth; cross-block reuse; a load-result
+beyond its written depth; cross-block reuse; reuse with no
+preceding real descriptor; a load-result
 read beyond the 96-descriptor window; a phase write with no
 awaiting entry; branching into an LDESC literal block;
 unbalanced POP (popping more than was pushed); stream use
-before the runtime configures pfsp/pflimit.
+before the runtime configures pfsp/pflimit; a chain walk
+reaching a real store of the wrong alias class (§7.5,
+ambiguity ruling 20).
 
 ## 11. Open items
 

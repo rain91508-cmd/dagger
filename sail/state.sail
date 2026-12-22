@@ -31,16 +31,11 @@ register hand_W     : vector(104, int)
 register fiber_regs    : vector(256, xlenbits)
 register fiber_head_pc : vector(256, xlenbits)
 
-/* Remote-read anchor snapshot state. The design record (fiber-issue
-   reconciliation) captures the producer lane's RP0 into a new
-   fiber's head state at a cross-lane fork, with remote operands
-   counting back from the snapshot -- but neither isa-encoding.md
-   nor isa-outline.md pins the fork event or the snapshot rule
-   (see README ambiguities). The state is inventoried here; the
-   skeleton reads remote operands from the producer lane's current
-   counter, which is the program-order reading. */
-register remote_anchor       : vector(256, int)
-register remote_anchor_valid : vector(256, bool)
+/* Remote operands bind at dispatch (ambiguity ruling 1): distance
+   counts back from the producer lane's hand-0 counter as of the
+   consuming instruction's program point. In this program-order
+   model that is the current counter at execute; there is no
+   per-fiber anchor snapshot state. */
 
 /* Load-result window: 96 slots indexed by descriptor order (S1.1).
    result_W counts result-allocating descriptors (kind != 3);
@@ -153,9 +148,8 @@ function set_fiber(lane : int, fiber : int, value : xlenbits) -> unit = {
   fiber_regs[i] = value
 }
 
-/* PAD on hands 0-12: mint n null rotating slots (S7.6). The null
-   slot value is not pinned by the encoding doc; the skeleton
-   writes zero for determinism (README ambiguities). */
+/* PAD on hands 0-12: mint n null rotating slots (S7.6), reading
+   as zero (ambiguity ruling 2). */
 function pad_ring(lane : int, hand : int, n : int) -> unit = {
   var i : int = 0;
   while i < n {
@@ -169,7 +163,8 @@ function pad_ring(lane : int, hand : int, n : int) -> unit = {
    arrival (memory.sail). Reading a slot whose load has not
    resolved yet means its phase or contract inputs are not
    program-order before the consumer, which the sequential model
-   flags instead of stalling (see README ambiguities). */
+   flags instead of stalling (model limitation, ambiguity
+   ruling 16: architecturally the consumer stalls). */
 function read_result(combined_dist : int) -> xlenbits = {
   if combined_dist >= result_W
   then contract_breach("load-result read beyond allocated window")
@@ -244,10 +239,10 @@ function default_stream_desc() -> stream_desc =
     gran = 0b00, gran_valid = false, watermark = 0
   }
 
-/* Reset state (S7.9): frm = RNE, fflags = 0, pfsp/pflimit = 0
-   (descriptor stack unconfigured), trap CSRs 0 (no handler),
-   cursor 0. SP/LR/TLS reset values are not pinned by the encoding
-   doc; the skeleton zeroes them (runtime setup owns them). */
+/* Reset state (S7.9, ambiguity ruling 6): SP/LR/TLS = 0, counters
+   and fiber registers zero, frm = RNE, fflags = 0,
+   pfsp/pflimit = 0 (descriptor stack unconfigured), trap CSRs 0
+   (no handler), cursor 0. */
 function reset_state(entry : xlenbits) -> unit = {
   PC = entry;
   nextPC = entry;
@@ -261,9 +256,7 @@ function reset_state(entry : xlenbits) -> unit = {
   foreach (i from 0 to 103) { hand_W[i] = 0 };
   foreach (i from 0 to 255) {
     fiber_regs[i] = 0x0000000000000000;
-    fiber_head_pc[i] = 0x0000000000000000;
-    remote_anchor[i] = 0;
-    remote_anchor_valid[i] = false
+    fiber_head_pc[i] = 0x0000000000000000
   };
   foreach (i from 0 to 95) {
     result_slots[i] = 0x0000000000000000;

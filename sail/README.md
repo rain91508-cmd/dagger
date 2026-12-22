@@ -5,10 +5,12 @@ Executable Sail specification of the DAGGER ISA, following
 integer/control core and the memory descriptor/phase/contract
 semantics execute end-to-end, and everything else is an explicit
 not-implemented stub (distinct from an illegal-encoding trap). The
-model is the semantics oracle for the future assembler/LLVM work;
-where the encoding doc does not pin a behaviour, the choice made
-here is listed under "Ambiguities" below and marked `AMBIGUITY` in
-the source.
+model is the semantics oracle for the future assembler/LLVM work.
+Behaviours the encoding doc originally left ambiguous were ruled
+2026-12-22 in `docs/design/ambiguity-rulings.md` (the review
+surface: alternatives, choice, rationale per item) and pinned in
+the encoding doc; this README records only the simulator platform
+conventions and model limitations that remain.
 
 ## Build and run
 
@@ -148,9 +150,12 @@ data truncates to the access size, little-endian.
   faults recorded on the descriptor and delivered at descriptor
   retire, ECALL drain. See "Memory semantics" above.
 - Traps: precise entry per S7.11 (tcause/tfaddr/tepc/tcursor, cursor = 0,
-  PC = tvec), TRET return. With no handler installed (tvec = 0) the
-  platform reports the trap and halts with exit code 128 + cause instead of
-  transferring to PC 0 (platform convention, see Ambiguities).
+  PC = tvec), TRET return, including instruction-fetch fault
+  cause 6 for odd/unmapped PC (ambiguity ruling 7). With no handler
+  installed (tvec = 0) the platform reports the trap and halts with
+  exit code 128 + cause instead of transferring to PC 0 (platform
+  convention, ruling 11). LDESC template validation (ruling 8)
+  runs before the stubbed descriptor-stack execution.
 - ECALL with no handler installed is a simulator syscall using the O17
   mailbox ABI (number at hand-0 distance 0, args at distances 1-6, return
   published to hand 0): `write` = 64 (fd, buf, len), `exit` = 93 (code).
@@ -170,7 +175,11 @@ data truncates to the access size, little-endian.
   model delivers faults at descriptor retire in allocation order
   but does not roll back younger program-order state, so a handler
   that TRETs to re-execute a faulting descriptor does not see the
-  precise pre-descriptor state.
+  precise pre-descriptor state. Likewise result consumers and
+  ECALL require phase/contract inputs program-order before them,
+  and window overflow flags a contract breach: architecturally
+  hardware stalls/drains (ambiguity rulings 16, 19); these are
+  model limitations, deferred until an OoO/checkpoint layer.
 
 ## Tests
 
@@ -222,85 +231,46 @@ and exact output where a program prints.
   `mem_breach_result.elf`: contract breaches (phase write with no
   awaiting descriptor, pending descriptor at ECALL, result read
   before resolution), exit 4.
+- `ambig_core.elf`: ambiguity-ruling checks — guaranteed naming
+  before the first store, reset specials zero, remote dispatch
+  binding, PAD rotating zero, SPEC stack-adjust fiber unchanged,
+  reuse skipping PAD nulls, unaligned access.
+- `illegal_fiber_payload.elf` / `illegal_lane.elf` /
+  `ldesc_illegal.elf`: illegal-instruction trap cause 0, exit 128
+  (rulings 4, 3, 8). `fetch_odd.elf`: fetch fault cause 6,
+  exit 134 (ruling 7).
 
 The ELF `e_machine` is the RISC-V placeholder 0xF3 (no DAGGER machine
 number exists); the Sail runtime loader ignores it. Memory tests
 use a second PT_LOAD data segment at 0x20000 for initial patterns.
 
-## Ambiguities found while modelling
+## Ambiguity rulings, platform conventions, model limitations
 
-These feed the encoding audit's second tier. Each is marked
-`AMBIGUITY` at the relevant source site.
+The 20 ambiguities found while modelling were ruled 2026-12-22;
+see `docs/design/ambiguity-rulings.md` for alternatives, choice,
+and rationale per item, and `isa-encoding.md` for the pins. The
+model is aligned to every ruling (behaviour flips: FIBER payload
+nonzero now illegal, odd/unmapped PC traps fetch-fault cause 6,
+LDESC templates validated before the stub). No ambiguity
+markers remain in the source.
 
-1. **Remote-read anchor.** The design record says a cross-lane fork
-   captures the producer lane's hand-0 write counter into the new fiber
-   head, and remote operands count from that snapshot; neither
-   `isa-encoding.md` nor `isa-outline.md` pins the fork event or the
-   snapshot rule. The model inventories per-fiber anchor state but reads
-   the producer's current counter.
-2. **Null values.** The value read from a PAD13 null load result, and from
-   PAD-advanced rotating hand slots, is not pinned. The model uses zero.
-3. **Lane count.** Behaviour of lane fields >= the implemented lane count
-   is not pinned. The model traps illegal; state is sized for 8 lanes.
-4. **FIBER destination payload.** Whether a nonzero spare payload in FIBER
-   mode is illegal is not stated in one place. The model ignores it.
-5. **Fiber-less source context.** Which lane/fiber a fiber-less form's
-   source operand reads in (BR32 predicate, JMP48 target, SYS64
-   SETTLS/SETSP/SETLR source) is not explicitly pinned for every form. The
-   model uses the cursor lane/fiber.
-6. **Reset values.** SP/LR/TLS reset values are not pinned; the model
-   zeroes them (frm = RNE, fflags = 0, pfsp/pflimit = 0, tvec = 0,
-   cursor = 0 are pinned and followed).
-7. **Fetch faults.** Instruction-fetch fault/alignment trap cause and
-   tfaddr are not pinned. The model fetches from runtime memory and does
-   not specially trap odd PCs.
-8. **LDESC template validation.** Template form/valid legality cannot be
-   checked from the 64-bit header alone; with execute stubbed, templates
-   are not validated yet.
-9. **PAD13 phase counting.** Resolved by S7.6: a PAD13 null entry awaits
-   no address phase, so it consumes no LDA phase ordinal. The model
-   follows that; kept here for numbering stability.
-10. **SPEC stack-adjust.** The fiber register is assumed unchanged by a
-    SPEC-mode stack-adjust write.
-11. **Platform conventions (not ISA).** ECALL simulator syscalls
-    (write 64 / exit 93, -38 for unknown) and the no-handler trap
-    report/halt (exit 128 + cause) are simulator choices.
-12. **Fault predicate / memory map.** The doc pins load/store fault
-    causes but no memory map, alignment rule or cacheability map.
-    The platform faults only address 0, allows unaligned accesses,
-    and treats every address as cacheable (so kind = 3 fills are
-    never dropped for non-cacheability here).
-13. **Guaranteed naming before the first store.** A guaranteed load
-    whose anchor - dep is negative names no store; the model treats
-    it as a non-producer (all bytes from memory), like naming a PAD
-    null pair.
-14. **Reuse predecessor across PAD.** Whether a PAD-minted null entry
-    becomes the reuse predecessor is not pinned. The model binds
-    reuse to the last real descriptor of the same kind; PAD entries
-    do not replace it. Reuse with no preceding descriptor is a
-    contract breach.
-15. **Fault delivery completeness.** A load fault is delivered at
-    retire once its address is known; a store fault once both
-    phases have arrived. Whether a store fault must wait for the
-    data phase is not pinned.
-16. **Sequential readiness.** Phase/contract inputs must be
-    program-order before a result consumer or ECALL; otherwise the
-    model flags a contract breach where hardware would stall the
-    consumer fiber / retire. Younger state is not squashed on trap
-    entry (see Stubbed).
-17. **Chain walk budget.** The walk budget and degradation point are
-    not pinned; the model walks the full chain (value-equivalent to
-    drain degradation under the alias-class contract). A chain entry
-    overwritten in the STA ring after committing is treated as
-    exhausted, its bytes coming from memory.
-18. **FP load upper bits.** Sub-64-bit kind = 2 loads zero-fill the
-    upper result bits; the doc pins only "no extension".
-19. **Window overflow.** Allocating beyond 96 live load entries, 64
-    live store entries or 160 live descriptors, or overwriting an
-    entry still referenced by an unresolved guaranteed/chained/reuse
-    descriptor, is flagged as a contract breach where hardware
-    would stall allocation (wrap-pinning backpressure, S7.11).
-20. **Chain class mismatch.** A chain walk reaching a real store of
-    a different alias class than the chain being walked is flagged
-    as a contract breach; the doc's equalisation story only
-    produces null entries at such positions.
+**Platform conventions (not ISA, ruling 11).** ECALL with no
+handler: simulator syscalls write = 64, exit = 93, unknown
+publishes -38 (ENOSYS), using the S7.12 mailbox transport.
+No-handler trap: report and halt with exit 128 + cause.
+Not-implemented stub exit 3, contract breach exit 4, internal
+error exit 5, step limit 10,000,000. ELF `e_machine` = 0xF3
+(RISC-V placeholder; loader ignores it). Trace via
+`DAGGER_TRACE=1`. Platform memory map (ruling 12): only address 0
+faults, every other address is cacheable RAM, unaligned accesses
+allowed (architecturally required); `time` is tied to `cycle`.
+
+**Model limitations (deferred, rulings 16/17/19).** Sequential
+execution: phase/contract inputs must be program-order before a
+result consumer or ECALL, window overflow flags a contract
+breach, and trap entry does not squash younger program-order
+state — architecturally hardware stalls, drains, and squashes
+precisely. Chain-walk budget is unmodelled (full walk;
+degradation is value-transparent). Reopen with an
+OoO/checkpoint model layer or when compiler output needs
+phase-after-consumer shapes.

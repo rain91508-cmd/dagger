@@ -190,6 +190,7 @@ function execute(instr : ast) -> unit = {
       write_dst(lane, fiber, dst, alu_ri(unsigned(op), a, imm, chain))
     },
     BR32(nz, pred, offset) => {
+      /* Fiber-less source context = cursor lane/fiber (ruling 5). */
       let v = read_src(cursor_lane(), cursor_fiber(), pred);
       if (v != 0x0000000000000000) == nz
       then nextPC = cur_pc + to_bits64(signed(offset) * 2)
@@ -262,7 +263,23 @@ function execute(instr : ast) -> unit = {
     BRCMP(_, _, _, _, _) => not_implemented("BR.CMP"),
     PFCONF(_, _, _, _, _, _, _) => not_implemented("PFCONF stream configuration"),
     CALLX(_, _, _, _) => not_implemented("CALL.X"),
-    LDESC(_, _, _) => not_implemented("LDESC descriptor-stack load"),
+    LDESC(_, cnt, _) => {
+      /* Template validation before any state change (ruling 8):
+         valid = 1 with form >= 2 is illegal; valid = 0 templates
+         are sparse placeholders, other bits ignored. Descriptor-
+         stack execution itself remains stubbed. */
+      let n = unsigned(cnt) + 1;
+      var bad : bool = false;
+      var i : int = 0;
+      while i < n {
+        let t = mem_read64(cur_pc + to_bits64(8 + 8 * i));
+        if t[0] == 0b1 & unsigned(t[3 .. 2]) >= 2 then bad = true
+        else ();
+        i = i + 1
+      };
+      if bad then raise_trap(0, 0x0000000000000000, cur_pc)
+      else not_implemented("LDESC descriptor-stack load")
+    },
     _ => not_implemented("future ast clause")
   }
 }

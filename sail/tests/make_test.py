@@ -638,6 +638,83 @@ def build_mem_breach_result():
     return p.build(), make_data({})
 
 
+def build_ambig_core():
+    """Ambiguity-ruling directed checks (docs/design/
+    ambiguity-rulings.md): guaranteed naming before the first
+    store (13), reset specials zero (6), remote dispatch binding
+    (1), PAD rotating zero (2), SPEC stack-adjust fiber unchanged
+    (10), reuse skipping PAD nulls (14), unaligned access (12)."""
+    pat = 0x1020304050607080
+    p = Prog().setf0()
+    # 13: guaranteed dep 0 with no older store = non-producer.
+    p.ldop(D, GUARANTEED).lda(DATA)
+    p.check_result(0, pat, 101)
+    # 6: SP/LR/TLS reset to zero.
+    p.fixed(ri32(0x0B, 0, FIBER, src(0, 0, 29), 0))   # fiber = SP
+    p.brs(False, "sp0"); p.exit_code(102); p.label("sp0")
+    p.fixed(ri32(0x0B, 0, FIBER, LR, 0))              # fiber = LR
+    p.brs(False, "lr0"); p.exit_code(103); p.label("lr0")
+    p.fixed(struct.pack("<H", (0 << 8) | (0x07 << 2)))  # RDTLS
+    p.brs(False, "tls0"); p.exit_code(104); p.label("tls0")
+    # 1: publish 77 to lane 1 hand 0, read it remotely from lane 0.
+    p.fixed(setf(1, 0))
+    p.fixed(li48(32, DUAL_H0, 77))                    # lane 1, fiber 0
+    p.fixed(setf(0, 0))
+    p.li48(DUAL_H1, 77)
+    p.fixed(rr32(1, 0, FIBER, src(1, 1, 0), short(1, 0)))  # remote - 77
+    p.brs(False, "rem0"); p.exit_code(105); p.label("rem0")
+    # 2: PAD rotating slot reads zero.
+    p.pad(2, 1)
+    p.fixed(ri32(0x0B, 0, FIBER, src(0, 2, 0), 0))
+    p.brs(False, "pad0"); p.exit_code(106); p.label("pad0")
+    # 10: addsp writes SP only; chain value preserved.
+    p.fixed(ri32(0x0B, 0, FIBER, ZERO, 9))            # fiber = 9
+    p.fixed(ri32(0x0B, 0, dst(3, 1), src(0, 0, 29), 16))  # addsp 16
+    p.fixed(chain(0, 0, 23))                          # chain += -9 -> 0 if preserved
+    p.brs(False, "sp_ok"); p.exit_code(107); p.label("sp_ok")
+    p.fixed(ri32(0x0B, 0, FIBER, src(0, 0, 29), -16))  # fiber = SP-16
+    p.brs(False, "sp16"); p.exit_code(108); p.label("sp16")
+    # 14: reuse binds last real descriptor, skipping PAD nulls.
+    p.stop(D, 1).sta(DATA).std(0xAAAA000000000001)
+    p.pad(14, 1)
+    p.stop(D, 1, link=2, reuse=1, offset=8).std(0xAAAA000000000002)
+    p.ldop(D, UNKNOWN).lda(DATA + 8)
+    p.check_result(0, 0xAAAA000000000002, 109)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.pad(13, 1)
+    p.ldop(D, UNKNOWN, reuse=1, offset=8)
+    p.check_result(0, 0xAAAA000000000002, 110)
+    # 12: unaligned D store/load at DATA+1.
+    p.stop(D, 1, link=1).sta(DATA + 1).std(0x1122334455667788)
+    p.ldop(D, UNKNOWN).lda(DATA + 1)
+    p.check_result(0, 0x1122334455667788, 111)
+    p.exit_code(0)
+    return p.build(), make_data({0: pat})
+
+
+def build_illegal_fiber_payload():
+    # Ruling 4: FIBER destination payload nonzero is illegal.
+    return setf(0, 0) + ri32(0x0B, 0, dst(0, 1), ZERO, 1)
+
+
+def build_illegal_lane():
+    # Ruling 3: SETF to lane 4 with nlanes = 4 is illegal.
+    return setf(4, 0)
+
+
+def build_fetch_odd():
+    # Ruling 7: jump to an odd PC -> fetch fault cause 6.
+    return setf(0, 0) + jmp48(0, ZERO, BASE + 1)
+
+
+def build_ldesc_illegal():
+    # Ruling 8: valid template with form 2 is illegal at LDESC.
+    header = struct.pack("<Q", (0 << 19) | (0 << 16) | (0 << 8)
+                         | (4 << 2) | 0b11)
+    template = struct.pack("<Q", (2 << 2) | 1)   # form 2, valid 1
+    return setf(0, 0) + header + template
+
+
 MEM_TESTS = [
     ("mem_basic", build_mem_basic),
     ("mem_guaranteed", build_mem_guaranteed),
@@ -653,6 +730,7 @@ MEM_TESTS = [
     ("mem_fault_handler", build_mem_fault_handler),
     ("mem_breach_ecall", build_mem_breach_ecall),
     ("mem_breach_result", build_mem_breach_result),
+    ("ambig_core", build_ambig_core),
 ]
 
 DATA = 0x20000
@@ -706,6 +784,13 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     write_elf(os.path.join(here, "test.elf"), build_test())
     write_elf(os.path.join(here, "illegal.elf"), build_illegal())
+    write_elf(os.path.join(here, "illegal_fiber_payload.elf"),
+              build_illegal_fiber_payload())
+    write_elf(os.path.join(here, "illegal_lane.elf"),
+              build_illegal_lane())
+    write_elf(os.path.join(here, "fetch_odd.elf"), build_fetch_odd())
+    write_elf(os.path.join(here, "ldesc_illegal.elf"),
+              build_ldesc_illegal())
     names = []
     for name, builder in MEM_TESTS:
         code, data = builder()

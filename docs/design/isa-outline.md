@@ -32,6 +32,14 @@ Distance 0 names the most recent write, counting back from the RP.
 - locality = 1: the low 3 bits of the 4-bit field are a lane id
   (the top bit is 0); the operand reads that lane's hand 0, in its
   rotating window only. Remote reads of specials are illegal.
+  Distance counts back from the producer lane's hand-0 write
+  counter as of the consuming instruction's program point;
+  hardware binds the absolute slot at dispatch (no per-fiber
+  anchor snapshot, no fork event in the ISA —
+  ambiguity-rulings.md ruling 1). Lane count is an implementation
+  parameter (1–8); naming a lane beyond it traps illegal
+  (ruling 3). A fiber-less form's local source reads in the
+  cursor lane/fiber (ruling 5).
 
 A "short" source form exists in one 32-bit frame (see Layout
 frames): hand 4 + distance 3, local only.
@@ -155,7 +163,7 @@ up) it is 6 bits: mode 2 + payload 4.
 
 | Mode | Meaning |
 |---|---|
-| 00 FIBER | Fiber register only. The payload is format-defined spare (several forms fold it into their immediate/funct fields). |
+| 00 FIBER | Fiber register only. The payload is MBZ; nonzero is illegal (ruling 4). |
 | 01 DUAL | Fiber register **and** the next slot of hand `payload`. Payload 0 publishes to the lane's mailbox (export with continuation). |
 | 10 HAND | The next slot of hand `payload` only; the fiber register is unchanged (a tap, or a terminal export). |
 | 11 SPEC | A special destination. Only SP is legal, and only from the stack-adjust class; every other SPEC encoding is illegal. |
@@ -169,7 +177,7 @@ ordinary operand.
 
 ## Fiber placement — the fiber-select cursor
 
-There are 8 lanes × 32 fibers per lane. Fiber-select is an 8-bit
+There are up to 8 lanes (implementation parameter, 1–8) × 32 fibers per lane. Fiber-select is an 8-bit
 auxiliary register (lane 3 + fiber 5) holding the current fiber
 cursor.
 
@@ -427,8 +435,10 @@ hands:
   pairs carry no alias class and no chain link and update no
   per-class frontier; chain walks pass through them stepping
   by 1, and a guaranteed load naming one reads from memory.
+- PAD-advanced rotating slots and PAD13 null results read as
+  zero (ruling 2).
 - PAD on hand 13 mints null load entries, born ready, each
-  carrying the null value in its result slot — the conditional
+  carrying the null value (zero) in its result slot — the conditional
   load's null entry under the branch+PAD strategy (O12;
   lsq-hands.md). No stream trigger, no anchor or
   class-frontier snapshot pair.
@@ -497,7 +507,8 @@ Traps are precise at the trapping instruction's commit
 point (descriptor retire for load/store faults — the fault
 lands on the descriptor, never the reader). Trap state is
 CSRs: `tcause` (illegal instruction, load fault, store
-fault, ECALL, EBREAK, descriptor-stack overflow),
+fault, ECALL, EBREAK, descriptor-stack overflow,
+instruction-fetch fault — cause 6, including odd PC, ruling 7),
 `tfaddr`, `tepc` (faulting instruction/descriptor, or next
 instruction for ECALL/EBREAK), `tvec` (handler PC, set by
 the runtime at thread setup), and `tcursor` (saved cursor).
@@ -549,5 +560,7 @@ numbers are runtime-defined.
 - `prefetch-streams.md` — compiler-configured prefetch streams.
 - `branch-prediction.md` — the compiler/hardware branch-prediction
   partition (parked).
+- `ambiguity-rulings.md` — Sail-modelling ambiguity verdicts
+  (2026-12-22), the review surface for items 1–20.
 - `speculative-structure-sweep.md` — the structure inventory and
   its dispositions.

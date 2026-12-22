@@ -42,8 +42,8 @@ union clause ast = CALLX  : (bits(8), bit, srcbits, bits(32))
 union clause ast = SYS64  : (bits(8), bits(8), srcbits, bits(12))
 union clause ast = LDESC  : (bits(8), bits(3), srcbits)
 
-/* S10 item 2/3: remote operand top bit MBZ, remote specials illegal.
-   Lane beyond the model parameter also traps here (see types.sail). */
+/* S10 items 2/3/20: remote operand top bit MBZ, remote specials
+   illegal, lane beyond the implemented count illegal (ruling 3). */
 function valid_src(src : srcbits) -> bool =
   if src[9] == 0b1
   then src[8] == 0b0 & unsigned(src[4 .. 0]) < 28
@@ -53,14 +53,17 @@ function valid_src(src : srcbits) -> bool =
 function valid_abs(absfiber : bits(8)) -> bool =
   unsigned(absfiber[7 .. 5]) < nlanes
 
-/* S10 item 4: SPEC destination only in the stack-adjust pattern,
-   which decode checks separately for RI ADDI. */
-function valid_dst(dst : dstbits) -> bool = dst[5 .. 4] != 0b11
+/* S10 items 4/19: SPEC destination only in the stack-adjust
+   pattern (decode checks separately for RI ADDI); FIBER-mode
+   payload is MBZ (ambiguity ruling 4). */
+function valid_dst(dst : dstbits) -> bool =
+  dst[5 .. 4] == 0b01 | dst[5 .. 4] == 0b10
+  | (dst[5 .. 4] == 0b00 & dst[3 .. 0] == 0b0000)
 
 function valid_dst_addi(dst : dstbits, src : srcbits) -> bool =
   if dst[5 .. 4] == 0b11
   then dst[3 .. 0] == 0b0001 & src == 0b0000011101  /* SPEC/SP, src1 = sp */
-  else true
+  else valid_dst(dst)
 
 function valid_sysop16(sysop : int) -> bool =
   sysop == 0 | sysop == 1 | (6 <= sysop & sysop <= 21) | sysop == 22

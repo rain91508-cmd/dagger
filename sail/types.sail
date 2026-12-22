@@ -10,12 +10,10 @@ $include <prelude.sail>
    speculation/checkpointing, LSQ timing) is out of scope here; the
    state it would checkpoint is inventoried in state.sail. */
 
-/* Lane count is a model parameter (encoding allows 8; default 4).
-   Architectural state is sized for the encoding maximum (8 lanes);
-   lane fields naming a lane >= nlanes trap as illegal in this
-   configuration. NOTE: the encoding doc does not pin behaviour for
-   lane fields beyond the implemented lane count -- see README
-   "ambiguities". */
+/* Lane count is an implementation parameter, 1-8 (default 4;
+   ambiguity-rulings.md ruling 3). Architectural state is sized
+   for the encoding maximum (8 lanes); lane fields naming a lane
+   >= nlanes trap as illegal. */
 type nlanes : Int = 4
 constraint 1 <= nlanes & nlanes <= 8
 let nlanes = sizeof(nlanes)

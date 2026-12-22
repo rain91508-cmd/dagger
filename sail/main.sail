@@ -4,6 +4,17 @@
 
 function step() -> unit = {
   cur_pc = PC;
+  cur_len = 2;
+  /* Instruction-fetch fault, cause 6 (ambiguity ruling 7): odd PC
+     faults before decode; the platform map faults address 0
+     (ruling 12). tepc = tfaddr = faulting PC. */
+  if PC[0] == 0b1 | PC == 0x0000000000000000 then {
+    raise_trap(6, PC, PC);
+    PC = nextPC;
+    csr_instret = csr_instret + 0x0000000000000001;
+    csr_cycle = csr_cycle + 0x0000000000000001;
+    csr_time = csr_cycle
+  } else {
   let insn = mem_read64(PC);
   let instr = decode(insn);
   if host_trace_enabled() then {
@@ -16,6 +27,7 @@ function step() -> unit = {
   csr_instret = csr_instret + 0x0000000000000001;
   csr_cycle = csr_cycle + 0x0000000000000001;
   csr_time = csr_cycle   /* simulator ties time to cycle (S7.9) */
+  }
 }
 
 function main() -> unit = {
