@@ -2,7 +2,7 @@ target triple = "dagger64-unknown-elf"
 ; Byte-loop memcpy/memmove/memset for the IR codegen tests,
 ; compiled by the DAGGER backend itself. (The C runtime versions
 ; live in llvm/runtime/string.c.)
-define ptr @memcpy(ptr %dst, ptr %src, i64 %n) {
+define ptr @memcpy(ptr noalias %dst, ptr noalias %src, i64 %n) {
 entry:
   br label %loop
 loop:

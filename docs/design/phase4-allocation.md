@@ -1051,6 +1051,24 @@ differential-identical vs baseline. Corpus movement: **0 loads**
 mini_printf loads have no static cover, so no aligned set exists).
 Under the 2-point stop rule; recorded and moving on.
 
+Attack 3 (restrict/noalias/TBAA exploitation) landed: formal
+captures carry argument identity and the parameter noalias flag into
+provenance (call-return captures are never tagged); based-on-argument
+accesses form alias-class components; noalias disjointness is
+claimed only against known objects and other arguments, never
+against a loaded pointer that could be based on the argument.
+Single-scope alias.scope/noalias lists and TBAA access tags ride
+load/store VOP aux as small ids; TBAA disjointness is the scalar
+subtree rule (omnipotent char still aliases everything).
+Multi-scope lists encode no claim. Directed tests: restrict loop
+load none vs non-restrict unknown, TBAA-disjoint none,
+alias-scope-disjoint none. The runtime memcpy/memset signatures now
+carry the C-standard restrict qualification (dagger.h, string.c,
+libc.ll noalias parameters; memmove correctly excluded). Corpus
+movement: **2 loads** (both memcpy loop loads to none; memmove
+stays unknown), non-volatile unknown 38/57 (66.7%) -> 36/57
+(63.2%), all-loads unknown 75/94 -> 73/94.
+
 ### 6.4 TODO: 4-lane configuration needs investigation (logged 2026-12-22)
 
 TODO (user, 2026-12-22): the 4-lane configuration needs

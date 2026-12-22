@@ -640,6 +640,97 @@ EOF
 echo "== 6.3 loop-carried without preheader producer (downgrades) =="
 run_both $TMP/align_loop_nopre.ll align-loop-nopre 'aligned_guaranteed=0 .*mode_unknown=[1-9]|mode_unknown=[1-9].*aligned_guaranteed=0'
 
+# --- Section 6.3 attack 3: restrict/noalias/TBAA exploitation ---
+# Restrict (noalias) parameters make the loop load none-mode; the
+# same loop without restrict downgrades. TBAA-disjoint and
+# alias-scope-disjoint accesses prove none; same-type TBAA does not.
+cat > $TMP/restrict.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+define i64 @copy_r(ptr noalias %d, ptr noalias %s, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sp = getelementptr i64, ptr %s, i64 %i
+  %v = load i64, ptr %sp
+  %dp = getelementptr i64, ptr %d, i64 %i
+  store i64 %v, ptr %dp
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, %n
+  br i1 %done, label %out, label %loop
+out:
+  ret i64 0
+}
+@src = global [4 x i64] [i64 10, i64 20, i64 30, i64 40]
+@dst = global [4 x i64] zeroinitializer
+define i64 @main() {
+  %r = call i64 @copy_r(ptr @dst, ptr @src, i64 4)
+  %p = getelementptr [4 x i64], ptr @dst, i64 0, i64 3
+  %v = load i64, ptr %p
+  %ok = icmp eq i64 %v, 40
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 restrict loop load (none) =="
+run_both $TMP/restrict.ll restrict 'mode_none=[1-9]'
+
+sed 's/ptr noalias/ptr/g' $TMP/restrict.ll > $TMP/norestrict.ll
+echo "== 6.3 non-restrict loop load (downgrades) =="
+run_both $TMP/norestrict.ll norestrict 'mode_unknown=[1-9]'
+
+cat > $TMP/tbaa.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+define i64 @f(ptr %s) {
+  %y = getelementptr i8, ptr %s, i64 8
+  store double 1.000000e+00, ptr %y, align 8, !tbaa !2
+  %v = load i64, ptr %s, align 8, !tbaa !5
+  ret i64 %v
+}
+define i64 @main() {
+  %buf = alloca [16 x i8], align 8
+  store i64 42, ptr %buf
+  %r = call i64 @f(ptr %buf)
+  %ok = icmp eq i64 %r, 42
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+!2 = !{!3, !4, i64 8}
+!3 = !{!"S", !8, i64 0, !4, i64 8}
+!4 = !{!"double", !6, i64 0}
+!5 = !{!3, !8, i64 0}
+!6 = !{!"omnipotent char", !7, i64 0}
+!7 = !{!"Simple C/C++ TBAA"}
+!8 = !{!"long", !6, i64 0}
+EOF
+echo "== 6.3 TBAA-disjoint load (none) =="
+run_both $TMP/tbaa.ll tbaa 'mode_none=[1-9]'
+
+cat > $TMP/scope.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+define i64 @f(ptr %a, ptr %b) {
+  store i64 1, ptr %b, !alias.scope !0
+  %v = load i64, ptr %a, !noalias !0
+  ret i64 %v
+}
+@g = global i64 42
+@h = global i64 0
+define i64 @main() {
+  %r = call i64 @f(ptr @g, ptr @h)
+  %ok = icmp eq i64 %r, 42
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"scope"}
+!2 = distinct !{!2, !"domain"}
+EOF
+echo "== 6.3 alias-scope-disjoint load (none) =="
+run_both $TMP/scope.ll scope 'mode_none=[1-9]'
+
 
 # ---- Stage 4d directed multi-lane tests ----
 # Wide DAG: four independent chains fork/join; partition must split

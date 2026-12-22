@@ -2367,3 +2367,42 @@ Alternatives: (a) Split oversize tiles by unrolling the
 inner loop in the allocator -- rejected: code duplication
 belongs to the IR optimiser. (b) Store-triggered streams --
 not in the ISA v1 intent model.
+
+### 101. Aligned producer-set admission shapes (section 6.3 attack 2)
+
+**Choice: guaranteed admission is join dep-groups and the
+loop-carried shape with an aligned preheader producer; chained
+admission is the same covering set in one alias class with no
+class-0 may-alias store or gap store preceding. Every admission
+requires exact CFG path checks (every entry path passes a member;
+no non-member may-alias store or accessible gap store can be last
+producer on any path) and static full byte cover by every member.
+Partial-cover aligned sets, conditional in-loop producers whose
+previous-iteration instance is also a candidate at a different dep,
+and sets needing STPAD insertion to align deps all downgrade.**
+
+Alternatives: (a) Insert STPAD to align misaligned join producers
+-- rejected for now: pads perturb every other dep/link in the
+region and the corpus has no such shape; revisit if a corpus load
+prices it. (b) Frontier-head chained proof without full cover --
+rejected: walk truncation at link 0 makes exhaustion unprovable
+without the visited-set argument full cover provides.
+
+### 102. Alias metadata claim scope (section 6.3 attack 3)
+
+**Choice: noalias-parameter disjointness is claimed against known
+objects (frame/global) and other formal arguments only, never
+against a loaded pointer. Alias-scope claims require single-scope
+lists on both sides. TBAA claims require access types in different
+subtrees of the scalar type tree; struct-path offset reasoning and
+multi-scope lists make no claim. Metadata ids overflow (more than
+15 scopes/tags in a function) encodes no claim rather than
+truncating.**
+
+Alternatives: (a) Full BasicAA/MemorySSA in the backend -- rejected:
+the final descriptor stream (slot/gap/PEI accesses, STA positions)
+is not visible to IR analyses (ruling 74 precedent); the metadata
+facts are imported, the proof stays in the allocator. (b) Claiming
+noalias disjointness against loaded pointers -- rejected as
+unsound: the loaded value could have been based on the argument
+through memory.
