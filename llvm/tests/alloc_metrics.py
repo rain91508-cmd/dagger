@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DAGGER Phase 4 stage 4c density metrics (design section 7.3).
+"""DAGGER Phase 4 stage 4d density metrics (design section 7.3).
 
 Compiles the C/IR test corpus allocated and with -dagger-alloc=off
 (memory-home baseline, ruling D2), measures static text bytes,
@@ -231,6 +231,24 @@ def main():
           f"link={stats.get('downgrade_link',0)} "
           f"volatile={stats.get('downgrade_volatile',0)} "
           f"class={stats.get('downgrade_class',0)}")
+    # Stage 4d multi-lane summary (design section 6.1).
+    act = max(stats.get("lane_activity", 0), 1)
+    load0 = stats.get("lane_load0_centi", 0)
+    load1 = stats.get("lane_load1_centi", 0)
+    print(f"  multi-lane: segments_multi={stats.get('segments_multi',0)} "
+          f"declined={stats.get('segments_declined',0)} "
+          f"lane_fallback={stats.get('lane_fallback',0)} "
+          f"remote_reads={stats.get('remote_reads',0)} "
+          f"({stats.get('remote_reads',0)/max(tot[0],1):.4f}/insn) "
+          f"imports={stats.get('imports',0)} "
+          f"fork_exports={stats.get('fork_exports',0)} "
+          f"hand0_exports={stats.get('hand0_exports',0)}")
+    print(f"  lane balance: activity-weighted cut="
+          f"{stats.get('cut_milli',0)/1000.0:.1f} "
+          f"imbalance(max/mean)="
+          f"{stats.get('imbalance_centi',0)/100.0/act:.3f} "
+          f"lane0 load share={load0/max(load0+load1,1):.1%} "
+          f"lane1 load share={load1/max(load0+load1,1):.1%}")
     print(f"  fallback_events={fb} "
           f"(reach={stats.get('fb_reach',0)} fiber={stats.get('fb_fiber',0)} "
           f"join={stats.get('fb_join',0)} "

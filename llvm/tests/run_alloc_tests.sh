@@ -1,6 +1,7 @@
 #!/bin/sh
 # DAGGER Phase 4 directed allocator tests (design section 7.2;
-# stage 4a/4b mechanisms plus stage 4c memory-contract tests):
+# stage 4a/4b mechanisms, stage 4c memory-contract tests,
+# stage 4d multi-lane tests):
 # reach exhaustion forcing relay, fiber exhaustion forcing false
 # chaining (-mattr=+fibersN, ruling D3), distance/ordinal checker
 # corruption tests, and the -dagger-alloc=off baseline. Run on whss5
@@ -519,5 +520,125 @@ cat $TMP/corrupt3.stats
 grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt3.stats || {
   echo "FAIL: contract corruption not rejected"; exit 1; }
 run_elf $TMP/corrupt3.o corrupt-contract
+
+
+# ---- Stage 4d directed multi-lane tests ----
+# Wide DAG: four independent chains fork/join; partition must split
+# across lanes with remote reads, checker clean, Sail exit 0
+# allocated (lanes 2 and 4), single-lane, and baseline.
+python3 - "$TMP/wide.ll" <<'PYGEN'
+import sys
+lines = ['target triple = "dagger64-unknown-elf"',
+         'define i64 @f(i64 %a, i64 %b, i64 %c, i64 %d) {']
+tails = []
+for ci, arg in enumerate(['%a', '%b', '%c', '%d']):
+    prev = arg
+    for i in range(14):
+        name = f'%x{ci}_{i}'
+        op = ['add', 'xor', 'mul', 'sub'][i % 4]
+        lines.append(f'  {name} = {op} i64 {prev}, {i + ci + 1}')
+        prev = name
+    tails.append(prev)
+lines.append(f'  %s0 = add i64 {tails[0]}, {tails[1]}')
+lines.append(f'  %s1 = add i64 {tails[2]}, {tails[3]}')
+lines.append('  %r = add i64 %s0, %s1')
+lines.append('  ret i64 %r')
+lines.append('}')
+def wrap(v):
+    v &= (1 << 64) - 1
+    return v - (1 << 64) if v >= (1 << 63) else v
+vals = []
+for ci, seed in enumerate([3, 5, 7, 11]):
+    v = seed
+    for i in range(14):
+        k = i + ci + 1
+        v = wrap([v + k, v ^ k, v * k, v - k][i % 4])
+    vals.append(v)
+expected = wrap(wrap(vals[0] + vals[1]) + wrap(vals[2] + vals[3]))
+lines += ['define i64 @main() {',
+          '  %r = call i64 @f(i64 3, i64 5, i64 7, i64 11)',
+          f'  %ok = icmp eq i64 %r, {expected}',
+          '  br i1 %ok, label %pass, label %fail',
+          'pass:', '  ret i64 0', 'fail:', '  ret i64 1', '}']
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PYGEN
+echo "== 4d wide DAG multi-lane (fork/join, remote read) =="
+run_both $TMP/wide.ll wide 'segments_multi=[1-9].*remote_reads=[1-9]'
+echo "== 4d wide DAG lanes=4 / lanes=1 / +lanes1 cap =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc-lanes=4 \
+  -mattr=+lanes4 -dagger-alloc-stats -filetype=obj $TMP/wide.ll \
+  -o $TMP/wide4.o 2> $TMP/wide4.stats
+grep -Eq 'segments_multi=[1-9]' $TMP/wide4.stats && \
+grep -Eq 'checker_failed=0' $TMP/wide4.stats || {
+  echo "FAIL: lanes=4 signature"; exit 1; }
+run_elf $TMP/wide4.o wide-lanes4
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc-lanes=1 \
+  -dagger-alloc-stats -filetype=obj $TMP/wide.ll \
+  -o $TMP/wide1.o 2> $TMP/wide1.stats
+grep -Eq 'segments_multi=0' $TMP/wide1.stats && \
+grep -Eq 'remote_reads=0' $TMP/wide1.stats || {
+  echo "FAIL: lanes=1 not single-lane"; exit 1; }
+run_elf $TMP/wide1.o wide-lanes1
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -mattr=+lanes1 \
+  -dagger-alloc-stats -filetype=obj $TMP/wide.ll \
+  -o $TMP/widecap.o 2> $TMP/widecap.stats
+grep -Eq 'segments_multi=0' $TMP/widecap.stats || {
+  echo "FAIL: +lanes1 does not cap allocator lanes"; exit 1; }
+run_elf $TMP/widecap.o wide-lanes1-cap
+
+# Import-once: one value read three times by a consumer subtree on
+# another lane imports once instead of repeated remote reads.
+python3 - "$TMP/import.ll" <<'PYGEN'
+import sys
+lines = ['target triple = "dagger64-unknown-elf"',
+         'define i64 @f(i64 %a, i64 %b) {']
+prev = '%a'
+for i in range(10):
+    lines.append(f'  %x{i} = add i64 {prev}, {i+1}')
+    prev = f'%x{i}'
+x = prev
+tails = []
+for ci in range(2):
+    prev = '%b'
+    for i in range(12):
+        name = f'%y{ci}_{i}'
+        src = x if i % 4 == 3 else prev
+        lines.append(f'  {name} = add i64 {src}, {prev}')
+        prev = name
+    tails.append(prev)
+lines.append(f'  %r = add i64 {tails[0]}, {tails[1]}')
+lines += ['  ret i64 %r', '}']
+def wrap(v):
+    v &= (1 << 64) - 1
+    return v - (1 << 64) if v >= (1 << 63) else v
+xv = 3 + sum(range(1, 11))
+tails = []
+for ci in range(2):
+    prev = 5
+    for i in range(12):
+        src = xv if i % 4 == 3 else prev
+        prev = wrap(src + prev)
+    tails.append(prev)
+expected = wrap(tails[0] + tails[1])
+lines += ['define i64 @main() {',
+          '  %r = call i64 @f(i64 3, i64 5)',
+          f'  %ok = icmp eq i64 %r, {expected}',
+          '  br i1 %ok, label %pass, label %fail',
+          'pass:', '  ret i64 0', 'fail:', '  ret i64 1', '}']
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PYGEN
+echo "== 4d import-once relaying =="
+run_both $TMP/import.ll import 'segments_multi=[1-9].*imports=[1-9]'
+
+echo "== 4d checker corruption: lane =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs \
+  -dagger-alloc-corrupt=lane -dagger-alloc-stats \
+  -filetype=obj $TMP/wide.ll -o $TMP/corrupt4.o \
+  2> $TMP/corrupt4.stats
+cat $TMP/corrupt4.stats
+grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt4.stats || {
+  echo "FAIL: lane corruption not rejected"; exit 1; }
+run_elf $TMP/corrupt4.o corrupt-lane
+
 
 echo "ALL ALLOC TESTS PASS"

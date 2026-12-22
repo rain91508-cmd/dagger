@@ -1620,3 +1620,130 @@ above is the O12 price; frame slots retained; s128/byval/
 vararg/jump-table barriers remain; no cycle/performance claim
 — Sail is functional, metrics are instruction/byte counts and
 allocator statistics.
+
+### Stage 4d record (2026-12-22)
+
+Implemented: multi-lane allocation (§6.1, D8 amended). The
+unknown-mode future exploration (§6.3), the objective formulation,
+and the pre-registered decision rule landed first, before any
+measurement (commit `d73420c`). Partitioner: greedy heaviest-first
+assignment + FM best-move refinement over chains, mixed-hypergraph
+cut (export once per value, per-consuming-lane import-once cap,
+rematerialisation cap), slack-weighted balance, λ=0.5
+scalarisation, hand-0 reach as an FM feasibility constraint.
+Per-segment acceptance: split only where the makespan proxy
+(max slack load + cut) beats single-lane total load by ≥15% with
+imbalance ≤1.4; otherwise decline to single-lane unchanged.
+`-dagger-alloc-lanes=N` default 2, capped by `-mattr=+lanesN`
+(LaneLimit initial-value bug fixed: max-combine from 8 made
++lanesN a codegen no-op). Cross-lane values export to the
+producer lane's hand 0; remote reads bind at dispatch against the
+producer counter at the consumer program point (ruling 1), reach
+27; import-once relaying at ≥2 remaining consumers on the
+consuming lane, rematerialising on import where the producer is
+rematerialisable; entry/capture values fork-export after captures
+complete; calls, mailbox, branch context, and cross-block agreed
+residence (including invariant h11/h12) stay lane 0, with
+invariant-consumer chains pinned to lane 0 inside loops.
+Checkers extended per-lane (hand stacks, fiber registers, remote
+operand validation, placement lane legality);
+`-dagger-alloc-corrupt=lane` joins the corruption tests; a failing
+multi-lane segment falls back to single-lane before value homing.
+Ambiguity rulings 82–88 record the small pins.
+
+Measurement before partitioner (`llvm/tests/lane_measure.py`,
+`-dagger-alloc-dump-dag`, alloc_metrics corpus): 420 segments, 98
+eligible (chains ≥2, nodes ≥8) holding 70.9% of activity-weighted
+nodes. DAG max level width median 2, p90 5, max 26; chains per
+segment median 2, p90 5, max 26 — corpus DAGs are narrow, the
+critical chain dominates slack load. Activity-weighted cut/node
+at λ=0.5: k=2 0.0900, k=4 0.0907 (Rent read: cut saturates at
+k=2; lanes 3–4 buy nothing on this corpus, acceptance at k=4 is
+zero segments under the imbalance bound). λ sensitivity: 0.25 →
+cut/node 0.0033, imbalance 1.83; 1.0 → cut/node 0.289, imbalance
+1.24. Best-of-8-restart FM improves weighted cut 3.6% (k=2) /
+1.6% (k=4) over single greedy+FM, under the pre-registered 20%
+multilevel criterion: greedy+FM ships, no multilevel.
+
+Pre-registered decision rule verdict: all five conditions hold,
+multi-lane ships default 2. (1) Suites green (below). (2) Density
+vs 4c: 10,102 insns / 42,790 B vs 10,067 / 42,504 (+0.35% /
++0.67%, bound +2%). (3) Activity-weighted cut/node 1267/14580 =
+0.087 (bound 0.10). (4) Activity-weighted imbalance over
+multi-lane segments 1.05 (bound 1.4). (5) Remote reads 55/10,102
+= 0.0054/insn (bound 0.05).
+
+Commits: LLVM fork branch `dagger` `dfa09e8e7` (pushed to
+`dagger-llvm`); dagger tests/metrics/docs committed and pushed
+(this commit, plus `d73420c` pre-registration).
+
+Density metrics (`llvm/tests/alloc_metrics.py`, same corpus as
+4c; Sail is functional, counts and bytes, not cycles):
+
+| corpus | insns alloc | insns base | bytes alloc | bytes base | B/insn alloc | B/insn base |
+|---|---:|---:|---:|---:|---:|---:|
+| arith.ll | 178 | 471 | 902 | 2096 | 5.07 | 4.45 |
+| fib.ll | 148 | 367 | 674 | 1512 | 4.55 | 4.12 |
+| args.ll | 335 | 1080 | 1472 | 4356 | 4.39 | 4.03 |
+| varargs.ll | 192 | 417 | 806 | 1700 | 4.20 | 4.08 |
+| mem.ll | 292 | 844 | 1350 | 3566 | 4.62 | 4.23 |
+| indirect.ll | 230 | 552 | 1044 | 2274 | 4.54 | 4.12 |
+| libcalls.ll | 221 | 416 | 976 | 1710 | 4.42 | 4.11 |
+| libc.ll | 1581 | 2996 | 6482 | 12322 | 4.10 | 4.11 |
+| hello.c | 39 | 98 | 176 | 386 | 4.51 | 3.94 |
+| fib.c | 166 | 467 | 686 | 1896 | 4.09 | 4.06 |
+| mem.c | 284 | 1057 | 1368 | 4420 | 4.82 | 4.18 |
+| fp.c | 489 | 1229 | 2178 | 5218 | 4.45 | 4.25 |
+| abi.c | 1086 | 3366 | 4556 | 13846 | 4.20 | 4.11 |
+| string.c | 481 | 1634 | 2086 | 6612 | 4.34 | 4.05 |
+| divti3.c | 4380 | 7061 | 18034 | 29494 | 4.12 | 4.18 |
+| **total** | **10102** | **22055** | **42790** | **91408** | **4.24** | **4.14** |
+
+Vs baseline: 54% fewer instructions, 53% fewer bytes. Width
+histogram allocated 16b=2378 32b=4681 48b=2517 64b=526 (4c:
+2372/4731/2438/526 — cross-lane placement pays absolute forms);
+baseline unchanged 5363/10246/5935/511. Single-lane mode
+(`-dagger-alloc-lanes=1`) reproduces the 4c counts (spot-checked
+args.ll 333 insns).
+
+Multi-lane metrics (corpus aggregate): segments 442, multi-lane
+26, declined 72 (73% of the 98 eligible), lane fallback 0.
+Remote reads 55, imports 1, fork exports 12, hand-0 exports 42.
+Activity-weighted slack load share lane0 51.1% / lane1 48.9%
+(utilisation of the lighter lane 95.7% of the heavier);
+imbalance 1.05. Contract mode distribution unchanged from 4c
+(none 12.8%, unknown 79.8%, guaranteed 7.4%, chained 0% of 94);
+fallback events 0; checker rejections/failures 0.
+
+Directed tests (`run_alloc_tests.sh`) add: wide DAG (four
+independent chains, fork/join) multi-lane with remote reads,
+lanes=4 and lanes=1 and `+lanes1` cap runs, import-once relaying
+(imports ≥1), lane checker corruption rejected with execution
+succeeding via fallback. The rematerialise-vs-remote shape
+co-locates its producer chain with consumers under the priced
+objective (ruling 87); rematerialisation on import is implemented
+for LI/LIADDR/FRAMEADDR/RIOP producers but not signature-asserted.
+
+Verification: MC parity pass; Sail `make test` 62/62 pass; IR
+codegen suite pass allocated and `-dagger-alloc=off` with
+identical exit lines; C suite (-O2/-O0) pass allocated and
+baseline with identical exit/output lines; directed allocator
+tests pass allocated, single-lane, lanes=4, and baseline;
+allocated runs execute under `DAGGER_CHECK_CONTRACT=1` clean.
+Differential allocated vs baseline is clean on every suite.
+Compiled lane counts (2 default, 4 directed) are within the Sail
+model parameter nlanes=4.
+
+Limitations feeding 4e: corpus DAGs are narrow (median width 2),
+so multi-lane uptake is 26/442 segments and k=4 acceptance is
+zero — wide-DAG benefit is unmeasured until a wider corpus or a
+cycle model exists; agreed residence and invariant hands are
+lane-0-only in v1 (per-lane invariant slots and majority-lane
+residence deferred, ruling 84); rematerialisable fan-out to
+multiple consuming lanes is priced but not cloned per lane
+(ruling 87); activity is a loop-depth estimate, not profile data;
+no cycle/performance claim — Sail is functional, metrics are
+instruction/byte counts and allocator statistics. 4e streams
+inherit the descriptor machinery unchanged (hands 13–15 global,
+descriptor order lane-independent); stream trigger placement on
+non-zero lanes is the open interaction to price there.

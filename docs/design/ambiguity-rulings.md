@@ -1955,3 +1955,152 @@ LDOP.X dep or STOP.X link (else flips an LDOP16 unknown to
 guaranteed); the contract checker must reject it and execution
 succeeds via fallback, joining the distance/ordinal corruption
 tests.**
+
+### 82. Multi-lane objective formulation and prices (stage 4d)
+
+**Choice: mixed hypergraph cut — export 1.0 instruction-equivalent
+once per cross-lane value, per consuming lane
+`min(1.0, 0.5 * consumers)` (import-once cap), rematerialisation
+cap at clone cost; slack-weighted balance
+`latency * (2 - slack/(slack+4))`; scalarisation
+`J = activity * (cut + 0.5 * max(0, maxload - meanload))` with
+activity `10^min(loop_depth,3)`; hand-0 reach (remote distance
+<= 27) a feasibility constraint on FM moves, never a cost term.
+Recorded in phase4-allocation.md section 6.1 before measurement.**
+
+Alternatives: (a) Pure per-consumer directed cost — rejected: it
+charges the export and the import repeatedly for a value the
+mechanism exports once and imports once per lane, biasing against
+exactly the wide fork/join shapes multi-lane exists for.
+(b) Pure hypergraph net cost (one price if any consumer crosses)
+— rejected: it undercharges multi-lane fan-out, where each
+consuming lane pays its own import or remote reads and hand-0
+window pressure is real. (c) Raw instruction-count balance —
+rejected per D8 amendment (slack-weighted). Lambda sensitivity
+measured: 0.25 leaves imbalance 1.83 (cut/node 0.0033), 1.0
+forces balance 1.24 at cut/node 0.29; 0.5 is the knee the
+pre-registered rule was judged at.
+
+### 83. Partition unit, pinned nodes, segment acceptance (stage 4d)
+
+**Choice: partition unit is the chain (fiber); capture chains,
+publish/branch nodes pin to lane 0 (mailbox/branch context),
+memory phases follow their source lane, descriptors fiber-less.
+Greedy heaviest-first assignment + FM best-move refinement.
+A segment splits only if eligible (chains >= 2, live nodes >= 8)
+and predicted makespan proxy `maxload + cut <= 0.85 * total load`
+with imbalance <= 1.4 and reach-feasible; otherwise it declines
+to single-lane unchanged. A failing multi-lane segment falls
+back to single-lane before value homing/block fallback.**
+
+Alternatives: (a) Node-granularity partition — rejected: splitting
+a chain destroys chain-local fiber reads, the cheapest operand
+form, and the allocator places fibers, not nodes (D8 partition
+unit). (b) Split every eligible segment — rejected by measurement:
+73% of eligible corpus segments decline under the acceptance
+rule, and forcing them split is where the density regression
+would come from. (c) Multilevel partitioner — rejected by the
+pre-registered criterion: best-of-8-restart FM improves aggregate
+weighted cut only 3.6% at k=2 (1.6% at k=4), far under the 20%
+that would indict greedy+FM local minima.
+
+### 84. Agreed residence stays lane 0; invariant pinning (stage 4d)
+
+**Choice: cross-block agreed residence (including invariant
+h11/h12) is a single lane-0 slot per value in v1. Values produced
+on another lane join back by establishment republish reading the
+producer lane's hand 0 remotely; entry values consumed cross-lane
+fork-export to lane-0 hand 0 at first cross-lane use. Chains
+consuming an invariant entry value inside a loop pin to lane 0,
+because fork-export would move the value location and force an
+in-loop establishment write to h11/h12. Per-lane invariant hands
+are reserved by the encoding but unused in v1.**
+
+Alternatives: (a) Agreed lane = majority consumer lane — rejected
+for v1: consumer chain lanes are decided per segment after
+residence planning, so the agreed lane would need a second
+planning pass or duplicated slots; priced as future work if
+fork-export counts grow. (b) Duplicate invariant slot per lane —
+rejected: establishment would write every lane's h11/h12 and the
+quiet-hand invariant becomes per-lane bookkeeping for a measured
+fork-export count of 12 on the corpus. (c) Allow in-loop invariant
+fork-export with dual location tracking — rejected: two-location
+values complicate every remedy path for the same small count;
+pinning costs only the partition freedom of those chains.
+
+### 85. Capture fork-export ordering; publish hand-0 accounting (4d)
+
+**Choice: capture values export to a lane-0 free hand, never
+directly to hand 0 (that would shift pending mailbox capture
+slots); a cross-lane consumer of a capture value waits until all
+captures in the segment have read their slots, then fork-exports
+by relay. Publish writes count in the scheduler/emitter/checker
+hand-0 counter and stack, so remote distances across a publish
+burst are exact.**
+
+Alternatives: (a) Capture DUAL-export to hand 0 when consumed
+cross-lane — rejected: mailbox slot distances are positional, a
+hand-0 write between captures renames every later slot.
+(b) Pin capture consumers to lane 0 — rejected: argument values
+are the natural fork inputs; fork-export after captures is one
+relay. (c) Treat publish as not writing hand 0 for distance
+purposes (the 4a-4c single-lane position, where nothing read
+hand 0 across a publish) — rejected once remote reads exist:
+distance is defined by the counter at the consumer program
+point (ruling 1), publishes included.
+
+### 86. Lane count flag and LaneLimit narrowing (stage 4d)
+
+**Choice: `-dagger-alloc-lanes=N` default 2 (D8), capped by the
+implemented lane limit from `-mattr=+lanesN`; 1 is single-lane.
+`DAGGERSubtarget::LaneLimit` initial value fixed from 8 to 0
+(0 = encoding maximum 8, max-combine like FiberBudget): with an
+initial 8, max-combine made `+lanesN` a no-op in codegen, so the
+allocator could not have honoured a narrowed lane count.
+Compiled lane count must not exceed the Sail model parameter
+(nlanes=4); tests compile lanes 2 and 4 against it.**
+
+Alternatives: (a) Lane count only from `+lanesN` — rejected: the
+feature states implemented lanes (a validation bound), the flag
+states allocator policy; sizing experiments need both axes, as
+with fibersN. (b) Default lanes = LaneLimit — rejected: D8 ruled
+default 2, and measurement shows k=4 acceptance is zero on the
+corpus under the acceptance rule (DAGs are narrow; Rent regime
+saturates at 2).
+
+### 87. Import-once threshold and rematerialise-on-import (stage 4d)
+
+**Choice: a cross-lane value imports once when at least two
+remaining consumers sit on the consuming lane and none elsewhere
+(import 1.0 vs remote 0.5 per read, plus hand-0 window relief);
+single remaining consumers remote-read. When the imported value
+is rematerialisable (constants, address arithmetic incl. RIOP
+LIADDR+RIOP and FRAMEADDR forms), the import rematerialises into
+the target hand instead of relaying. Co-location by the
+partitioner is allowed to win over both: in the directed
+rematerialisation shape the producer chain co-locates with its
+consumers and no import fires, which is the priced outcome, not
+a missed optimisation.**
+
+Alternatives: (a) Import at first cross-lane read always —
+rejected: single-consumer values pay 1.0 to save 0.5.
+(b) Never import, remote-read always — rejected: repeated remote
+reads hold hand-0 window slots and pay per consumer; the
+directed import test fires imports=1. (c) Clone rematerialisable
+producers per consuming lane at partition time (multi-lane
+fan-out) — deferred: single-location value tracking cannot hold
+per-lane clones without a value-duplication pass; the objective
+caps cut at clone cost, so partition decisions already price it,
+and the allocator realises it when consumers sit on one lane.
+
+### 88. Lane checker corruption mode and DAG dump flag (stage 4d)
+
+**Choice: `-dagger-alloc-corrupt=lane` flips one remote
+operand's lane field; the per-lane checker (hand stacks and fiber
+registers per lane, remote locality/lane/distance validation,
+placement lane legality against the implemented count) must
+reject it and execution succeeds via fallback, joining the
+distance/ordinal/contract corruption tests.
+`-dagger-alloc-dump-dag` dumps segment DAGs for the cut-vs-k
+measurement (`llvm/tests/lane_measure.py`); both are test/
+measurement hooks, not codegen policy.**
