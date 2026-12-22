@@ -44,8 +44,9 @@ function mem_write8(addr : xlenbits, value : bits(8)) -> unit = {
    did that would loop in zeroed memory, so the skeleton instead
    reports the trap and halts with exit code 128 + cause. With a
    handler installed the architectural path is taken exactly. */
-function raise_trap(cause : int, fault_addr : xlenbits, epc : xlenbits) -> unit = {
-  trap_entry(cause, fault_addr, epc);
+function raise_trap_cursor(cause : int, fault_addr : xlenbits,
+                           epc : xlenbits, saved_cursor : bits(8)) -> unit = {
+  trap_entry_saved(cause, fault_addr, epc, saved_cursor);
   if tvec == 0x0000000000000000 then {
     print_endline("dagger: trap with no handler installed");
     print_int("  tcause = ", cause);
@@ -55,6 +56,9 @@ function raise_trap(cause : int, fault_addr : xlenbits, epc : xlenbits) -> unit 
     exit_code = 128 + cause
   } else ()
 }
+
+function raise_trap(cause : int, fault_addr : xlenbits, epc : xlenbits) -> unit =
+  raise_trap_cursor(cause, fault_addr, epc, cursor)
 
 /* ECALL (S7.12 ABI): number at cursor-lane hand-0 distance 0,
    args at distances 1-6, one return value published to hand 0

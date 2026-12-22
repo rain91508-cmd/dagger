@@ -47,14 +47,27 @@ register remote_anchor_valid : vector(256, bool)
    the most recent allocation is at combined distance 0. */
 register result_slots : vector(96, xlenbits)
 register result_fault : vector(96, bool)
+register result_ready : vector(96, bool)
 register result_W     : int
 
 /* Global memory hands 13/14/15 allocation counters. STA/STD
    positions are modulo 64 with epoch (S9.2); the counters here
    are monotonic and positions/epochs are derived. */
-register lda_W : int   /* hand-13 phase ordinals (incl. kind = 3) */
-register sta_W : int
-register std_W : int
+register lda_W : int   /* non-reuse load descriptors (phase ordinals, incl. kind = 3) */
+register sta_W : int   /* store positions (descriptors + PAD 14 null pairs) */
+register std_W : int   /* STD positions; paired with STA, so std_W == sta_W */
+
+/* Unified descriptor order for retire/fault delivery: desc_queue
+   holds load-descriptor indices (>= 0) and encoded STA positions
+   (-1 - pos < 0) in allocation order, ring depth 160 = 96 load
+   entries + 64 store entries (S9.2 window depths). */
+register desc_queue    : vector(160, int)
+register desc_W        : int
+register desc_retire_W : int
+register load_desc_W   : int  /* load descriptors + PAD 13 null entries */
+register store_commit_W : int /* next STA position to commit */
+register last_load_desc  : int /* reuse predecessor, -1 = none */
+register last_store_desc : int
 
 /* LSQ entries: load entries bounded by the 96-deep result window,
    store entries by the 64-deep STA. Indexed by allocation order
@@ -151,13 +164,23 @@ function pad_ring(lane : int, hand : int, n : int) -> unit = {
   }
 }
 
+/* Result reads do not resolve loads: resolution happens in the
+   memory progress cascade after descriptor allocation / phase
+   arrival (memory.sail). Reading a slot whose load has not
+   resolved yet means its phase or contract inputs are not
+   program-order before the consumer, which the sequential model
+   flags instead of stalling (see README ambiguities). */
 function read_result(combined_dist : int) -> xlenbits = {
   if combined_dist >= result_W
   then contract_breach("load-result read beyond allocated window")
   else {
     let i = fmod_int(result_W - 1 - combined_dist, 96);
     assert (0 <= i & i < 96);
-    result_slots[i]
+    if result_fault[i]
+    then contract_breach("load-result read from a faulting load")
+    else if not_bool(result_ready[i])
+    then contract_breach("load-result read before resolution (phase/contract inputs not program-order before consumer)")
+    else result_slots[i]
   }
 }
 
@@ -195,28 +218,9 @@ function read_src_short(lane : int, src : bits(7)) -> xlenbits = {
   else read_ring(lane, hand, dist)
 }
 
-/* Destination write (S1.3). Phase writes to hands 13-15 are memory
-   execution and are stubbed with descriptor execution. SPEC is
-   decode-validated to the stack-adjust pattern (SP only). */
-function write_dst(lane : int, fiber : int, dst : dstbits, value : xlenbits) -> unit = {
-  let mode = dst[5 .. 4];
-  let payload = unsigned(dst[3 .. 0]);
-  match mode {
-    0b00 => set_fiber(lane, fiber, value),
-    0b01 => {
-      set_fiber(lane, fiber, value);
-      if payload >= 13
-      then not_implemented("memory phase write (DUAL to hand 13-15)")
-      else write_ring(lane, payload, value)
-    },
-    0b10 => {
-      if payload >= 13
-      then not_implemented("memory phase write (HAND to hand 13-15)")
-      else write_ring(lane, payload, value)
-    },
-    _ => SP = value   /* 0b11 SPEC/SP, decode-validated (S7.2) */
-  }
-}
+/* Destination write (S1.3) lives in memory.sail: DUAL/HAND writes
+   to hands 13-15 are memory phase writes and need the LSQ machinery
+   defined after the platform memory interface. */
 
 function default_lsq_entry() -> lsq_entry =
   struct {
@@ -227,7 +231,10 @@ function default_lsq_entry() -> lsq_entry =
     reuse = false,
     addr_arrived = false, addr = 0x0000000000000000,
     data_arrived = false, data = 0x0000000000000000,
-    result_index = 0, fault = false, desc_pc = 0x0000000000000000
+    result_index = -1, fault = false, desc_pc = 0x0000000000000000,
+    pos = -1, seq = -1, is_null = false, is_prefetch = false,
+    offset = 0, reuse_pred = -1, resolved = false, retired = false,
+    fault_addr = 0x0000000000000000, desc_cursor = 0x00
   }
 
 function default_stream_desc() -> stream_desc =
@@ -261,12 +268,20 @@ function reset_state(entry : xlenbits) -> unit = {
   foreach (i from 0 to 95) {
     result_slots[i] = 0x0000000000000000;
     result_fault[i] = false;
+    result_ready[i] = false;
     lsq_loads[i] = default_lsq_entry()
   };
   result_W = 0;
   lda_W = 0;
   sta_W = 0;
   std_W = 0;
+  foreach (i from 0 to 159) { desc_queue[i] = 0 };
+  desc_W = 0;
+  desc_retire_W = 0;
+  load_desc_W = 0;
+  store_commit_W = 0;
+  last_load_desc = -1;
+  last_store_desc = -1;
   foreach (i from 0 to 63) { lsq_stores[i] = default_lsq_entry() };
   foreach (i from 0 to 15) { frontier_pos[i] = 0; frontier_valid[i] = false };
   foreach (i from 0 to 6) { stream_window[i] = default_stream_desc() };
@@ -291,11 +306,15 @@ function reset_state(entry : xlenbits) -> unit = {
    table. With no handler installed (tvec = 0) the platform layer
    reports and halts instead -- see platform.sail; this function
    is only the architectural state transition. */
-function trap_entry(cause : int, fault_addr : xlenbits, epc : xlenbits) -> unit = {
+function trap_entry_saved(cause : int, fault_addr : xlenbits,
+                          epc : xlenbits, saved_cursor : bits(8)) -> unit = {
   tcause = to_bits64(cause);
   tfaddr = fault_addr;
   tepc = epc;
-  tcursor = zero_extend(cursor);
+  tcursor = zero_extend(saved_cursor);
   cursor = 0x00;
   nextPC = tvec
 }
+
+function trap_entry(cause : int, fault_addr : xlenbits, epc : xlenbits) -> unit =
+  trap_entry_saved(cause, fault_addr, epc, cursor)

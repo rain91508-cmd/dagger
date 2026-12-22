@@ -1,6 +1,6 @@
 /* Decode: parcel-length classes 16/32/48/64 (encoding doc S0, S2-S6).
    Decode covers the whole format space structurally; execute stubs
-   what the skeleton does not implement. Illegal encodings (S10)
+   what the model does not implement. Illegal encodings (S10)
    decode to ILLEGAL, which execute turns into the architectural
    illegal-instruction trap (tcause = 0) -- never a Sail failure.
    Field positions are exactly the doc's format tables. */

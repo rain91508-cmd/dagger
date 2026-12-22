@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hand-encode the DAGGER Sail skeleton tests and wrap them in ELF64.
+"""Hand-encode the DAGGER Sail model tests and wrap them in ELF64.
 
 Encodings follow docs/design/isa-encoding.md format tables. This is
 a test fixture encoder, not an assembler.
@@ -120,9 +120,550 @@ def build_illegal():
     return setf(0, 0) + struct.pack("<H", 0x09 << 2)
 
 
-def write_elf(path, payload):
+# --- Memory descriptor/phase/contract tests -------------------------
+# Each program checks exact values in-program: a failed check exits
+# with a distinct nonzero code (the fail argument), success exits 0
+# (mem_basic also prints "mem-ok"). Fault/breach programs are
+# expected to trap/breach; the Makefile checks cause and exit code.
+# Data segment at DATA (0x20000) carries initial patterns.
+
+HAND13 = dst(2, 13)
+HAND14 = dst(2, 14)
+HAND15 = dst(2, 15)
+
+
+def pad_enc(hand, n):
+    return struct.pack("<H", ((n & 0x1F) << 11) | ((hand & 0xF) << 7)
+                       | (0x01 << 2))
+
+
+def ldop16(size, mode, stream, kind):
+    v = (size << 14) | (mode << 12) | (stream << 9) | (kind << 7) | (0x02 << 2)
+    return struct.pack("<H", v)
+
+
+def stop16(size, link, cls):
+    v = (size << 14) | (link << 12) | (cls << 8) | (0x03 << 2)
+    return struct.pack("<H", v)
+
+
+def ldopx(size, mode, stream, kind, dep, reuse, offset):
+    v = (((offset & 0x1FF) << 23) | (reuse << 22) | (dep << 16)
+         | (size << 14) | (mode << 12) | (stream << 9) | (kind << 7)
+         | (0x1A << 2) | 0b01)
+    return struct.pack("<I", v)
+
+
+def stopx(size, cls, link, reuse, offset):
+    v = (((offset & 0x1FF) << 23) | (reuse << 22) | (link << 16)
+         | (size << 14) | (cls << 8) | (0x1B << 2) | 0b01)
+    return struct.pack("<I", v)
+
+
+def li64_enc(absfiber, d, imm42):
+    v = ((imm42 & ((1 << 42) - 1)) << 22) | (d << 16) | (absfiber << 8) | 0b11
+    return struct.pack("<Q", v)
+
+
+def tap_enc(hand):
+    return struct.pack("<H", ((hand & 0xF) << 8) | (0x06 << 2))
+
+
+def brs_enc(nz, delta, off_parcels):
+    op = 0x05 if nz else 0x08
+    return struct.pack("<H", ((off_parcels & 0xFF) << 8) | (delta << 7)
+                       | (op << 2))
+
+
+def br32_enc(nz, pred, off_parcels):
+    op = 0x19 if nz else 0x18
+    v = ((off_parcels & 0x7FFF) << 17) | (pred << 7) | (op << 2) | 0b01
+    return struct.pack("<I", v)
+
+
+def result_src(dist):
+    return src(0, 13 + dist // 32, dist % 32)
+
+
+class Prog:
+    """Tiny label-resolving emitter over the hand encoders."""
+
+    def __init__(self):
+        self.items = []    # (size, fn(addr, labels) -> bytes)
+        self.labels = {}   # name -> item index
+
+    def emit(self, size, fn):
+        self.items.append((size, fn))
+        return self
+
+    def fixed(self, data):
+        return self.emit(len(data), lambda a, L, d=data: d)
+
+    def label(self, name):
+        self.labels[name] = len(self.items)
+        return self
+
+    def build(self):
+        addrs = []
+        a = BASE
+        for size, _ in self.items:
+            addrs.append(a)
+            a += size
+        labels = {name: (addrs[i] if i < len(addrs) else a)
+                  for name, i in self.labels.items()}
+        code = b"".join(fn(addrs[i], labels)
+                        for i, (_, fn) in enumerate(self.items))
+        assert len(code) == a - BASE
+        return code
+
+    def setf0(self):
+        return self.fixed(setf(0, 0))
+
+    def li48(self, d, imm):
+        return self.fixed(li48(0, d, imm))
+
+    def set_fiber(self, imm):
+        return self.fixed(ri32(0x0B, 0, FIBER, ZERO, imm))
+
+    def brs(self, nz, label):
+        return self.emit(2, lambda a, L: brs_enc(nz, 0, (L[label] - a) // 2))
+
+    def br_always(self, label):
+        return self.emit(4, lambda a, L: br32_enc(False, ZERO,
+                                                  (L[label] - a) // 2))
+
+    def exit_code(self, code):
+        self.li48(DUAL_H0, code)
+        self.li48(DUAL_H0, 93)
+        return self.fixed(ecall())
+
+    def load_const(self, value):
+        """Fiber = hand1.0 = value (arbitrary 64-bit, via hi/lo)."""
+        value &= (1 << 64) - 1
+        self.fixed(li64_enc(0, DUAL_H1, value >> 32))
+        self.fixed(ri32(16, 0, DUAL_H1, src(0, 1, 0), 32))   # SLLI 32
+        self.fixed(li64_enc(0, DUAL_H1, value & 0xFFFFFFFF))
+        self.fixed(rr32(3, 0, DUAL_H1, src(0, 1, 1), short(1, 0)))  # OR
+        return self
+
+    def check_result(self, dist, expected, fail):
+        ok = "ok_%d_%d" % (len(self.items), fail)
+        self.load_const(expected)
+        self.fixed(rr32(1, 0, FIBER, result_src(dist), short(1, 0)))  # SUB
+        self.brs(False, ok)
+        self.exit_code(fail)
+        return self.label(ok)
+
+    def ldop(self, size, mode, kind=1, stream=0, dep=0, reuse=0, offset=0):
+        if dep or reuse or offset:
+            return self.fixed(ldopx(size, mode, stream, kind, dep,
+                                    reuse, offset))
+        return self.fixed(ldop16(size, mode, stream, kind))
+
+    def stop(self, size, cls, link=0, reuse=0, offset=0):
+        if link > 2 or reuse or offset:
+            return self.fixed(stopx(size, cls, link, reuse, offset))
+        return self.fixed(stop16(size, link, cls))
+
+    def lda(self, addr):
+        return self.li48(HAND13, addr)
+
+    def sta(self, addr):
+        return self.li48(HAND14, addr)
+
+    def std(self, value):
+        self.load_const(value)
+        return self.fixed(tap_enc(15))
+
+    def pad(self, hand, n):
+        return self.fixed(pad_enc(hand, n))
+
+
+def make_data(qwords, size=0x100):
+    data = bytearray(size)
+    for off, value in qwords.items():
+        struct.pack_into("<Q", data, off, value & ((1 << 64) - 1))
+    return bytes(data)
+
+
+NONE, UNKNOWN, GUARANTEED, CHAINED = 0, 1, 2, 3
+SEXT, ZEXT, FP, PREFETCH = 0, 1, 2, 3
+B, H, W, D = 0, 1, 2, 3
+
+
+def build_mem_basic():
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1122334455667788)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.check_result(0, 0x1122334455667788, 11)
+    p.stop(H, 1, link=1).sta(DATA + 16).std(0x80FF)
+    p.ldop(H, UNKNOWN, kind=SEXT).lda(DATA + 16)
+    p.check_result(0, 0xFFFFFFFFFFFF80FF, 12)
+    p.ldop(B, UNKNOWN, kind=ZEXT).lda(DATA + 17)
+    p.check_result(0, 0x80, 13)
+    p.ldop(W, UNKNOWN, kind=FP).lda(DATA + 16)
+    p.check_result(0, 0x000080FF, 14)
+    p.stop(D, 1, link=1).std(0xDEADBEEFCAFEF00D).sta(DATA + 32)
+    p.ldop(D, UNKNOWN).lda(DATA + 32)
+    p.check_result(0, 0xDEADBEEFCAFEF00D, 15)
+    p.stop(D, 1, link=1).stop(D, 1, link=1)
+    p.sta(DATA + 48).sta(DATA + 56)
+    p.std(0x1111222233334444).std(0x5555666677778888)
+    p.ldop(D, UNKNOWN).ldop(D, UNKNOWN)
+    p.lda(DATA + 48).lda(DATA + 56)
+    p.check_result(1, 0x1111222233334444, 16)
+    p.check_result(0, 0x5555666677778888, 17)
+    # Byte store truncation, then a DUAL destination phase write
+    # (fiber register and LDA phase in one write).
+    p.stop(B, 1, link=1).sta(DATA + 80).std(0x1FF)
+    p.ldop(B, UNKNOWN, kind=ZEXT).lda(DATA + 80)
+    p.check_result(0, 0xFF, 18)
+    p.load_const(DATA)
+    p.ldop(D, UNKNOWN)
+    p.li48(dst(1, 13), DATA)
+    p.fixed(rr32(1, 0, FIBER, src(0, 0, 30), short(1, 0)))
+    p.brs(False, "dual_ok")
+    p.exit_code(19)
+    p.label("dual_ok")
+    p.check_result(0, 0x1122334455667788, 20)
+    p.stop(D, 1, link=1).sta(DATA + 64)
+    p.std(int.from_bytes(b"mem-ok\n\0", "little"))
+    p.li48(DUAL_H0, 7).li48(DUAL_H0, DATA + 64)
+    p.li48(DUAL_H0, 1).li48(DUAL_H0, 64).fixed(ecall())
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_mem_guaranteed():
+    pat0 = 0xA7A6A5A4A3A2A1A0
+    pat48 = 0x3F3E3D3C3B3A3938
+    pat64 = 0x4F4E4D4C4B4A4948
+    p = Prog().setf0()
+    p.stop(W, 1).sta(DATA + 2).std(0x11223344)
+    p.ldop(D, GUARANTEED).lda(DATA)
+    p.check_result(0, 0xA7A611223344A1A0, 21)
+    p.stop(D, 1, link=1).sta(DATA + 16).std(0xAAAA000000000001)
+    p.stop(D, 1, link=1).sta(DATA + 32).std(0xBBBB000000000002)
+    p.ldop(D, GUARANTEED, dep=1).lda(DATA + 16)
+    p.check_result(0, 0xAAAA000000000001, 22)
+    p.ldop(D, GUARANTEED).lda(DATA + 48)
+    p.check_result(0, pat48, 23)
+    p.pad(14, 1)
+    p.ldop(D, GUARANTEED).lda(DATA + 64)
+    p.check_result(0, pat64, 24)
+    p.stop(D, 1, link=1)
+    p.ldop(D, GUARANTEED).lda(DATA + 80)
+    p.sta(DATA + 80).std(0xCCCC000000000003)
+    p.check_result(0, 0xCCCC000000000003, 25)
+    # Anchor snapshot: a younger store to the same address,
+    # allocated after the load, is not the named store.
+    p.stop(D, 1, link=1).sta(DATA + 96).std(0x1111000000000001)
+    p.ldop(D, GUARANTEED)
+    p.stop(D, 1, link=1)
+    p.lda(DATA + 96).sta(DATA + 96).std(0x2222000000000002)
+    p.check_result(0, 0x1111000000000001, 26)
+    p.exit_code(0)
+    return p.build(), make_data({0: pat0, 48: pat48, 64: pat64})
+
+
+def build_mem_chained():
+    pat80 = 0x5F5E5D5C5B5A5958
+    p = Prog().setf0()
+    # S5/S7 shadowing shape (O14): older class-1 D store, newer
+    # class-0 W store over bytes 0-3; merge-walk takes bytes 0-3
+    # from class 0 and 4-7 from class 1. The class-2 store between
+    # them is a different chain, not walked for a class-1 load.
+    p.stop(D, 1).sta(DATA).std(0x1111111111111111)
+    p.stop(D, 2).sta(DATA + 16).std(0x2222222222222222)
+    p.stop(W, 0).sta(DATA).std(0x33333333)
+    p.ldop(D, CHAINED, dep=1).lda(DATA)
+    p.check_result(0, 0x1111111133333333, 31)
+    p.ldop(D, CHAINED, dep=2).lda(DATA + 16)
+    p.check_result(0, 0x2222222222222222, 32)
+    p.ldop(D, CHAINED).lda(DATA)
+    p.check_result(0, 0x1111111133333333, 33)
+    p.stop(W, 1, link=3).sta(DATA + 32).std(0xAAAAAAAA)
+    p.stop(W, 1, link=1).sta(DATA + 36).std(0xBBBBBBBB)
+    p.ldop(D, CHAINED, dep=1).lda(DATA + 32)
+    p.check_result(0, 0xBBBBBBBBAAAAAAAA, 34)
+    p.ldop(D, CHAINED, dep=2).lda(DATA + 80)
+    p.check_result(0, pat80, 35)
+    p.stop(D, 1, link=1)
+    p.ldop(D, CHAINED, dep=1).lda(DATA + 96)
+    p.sta(DATA + 96).std(0xDDDD000000000004)
+    p.check_result(0, 0xDDDD000000000004, 36)
+    # Frontier snapshot: a younger class-1 store allocated after
+    # the chained load is never walked.
+    p.ldop(D, CHAINED, dep=1)
+    p.stop(D, 1, link=1)
+    p.lda(DATA + 96).sta(DATA + 96).std(0xEEEE000000000009)
+    p.check_result(0, 0xDDDD000000000004, 37)
+    p.exit_code(0)
+    return p.build(), make_data({80: pat80})
+
+
+def build_mem_unknown_none():
+    pat32 = 0x6F6E6D6C6B6A6968
+    pat48 = 0x7F7E7D7C7B7A7978
+    pat64 = 0x8F8E8D8C8B8A8988
+    p = Prog().setf0()
+    p.stop(D, 1)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.sta(DATA).std(0x9999000000000005)
+    p.check_result(0, 0x9999000000000005, 41)
+    p.ldop(D, NONE).lda(DATA + 32)
+    p.check_result(0, pat32, 42)
+    p.ldop(D, NONE)
+    p.stop(D, 1, link=1)
+    p.lda(DATA + 48).sta(DATA + 48).std(0xEEEE000000000006)
+    p.check_result(0, pat48, 43)
+    p.ldop(D, UNKNOWN).lda(DATA + 48)
+    p.check_result(0, 0xEEEE000000000006, 44)
+    p.ldop(D, NONE).lda(DATA + 64)
+    p.check_result(0, pat64, 45)
+    # Unknown anchor bounds the drain: a younger store allocated
+    # after the load does not affect its value, but a later load
+    # sees it through memory.
+    p.ldop(D, UNKNOWN)
+    p.stop(D, 1, link=1)
+    p.lda(DATA + 80).sta(DATA + 80).std(0xFFFF00000000000A)
+    p.check_result(0, 0, 46)
+    p.ldop(D, UNKNOWN).lda(DATA + 80)
+    p.check_result(0, 0xFFFF00000000000A, 47)
+    p.exit_code(0)
+    return p.build(), make_data({32: pat32, 48: pat48, 64: pat64})
+
+
+def build_mem_reuse():
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1000000000000001)
+    p.stop(D, 1, link=1, reuse=1, offset=8).std(0x1000000000000002)
+    p.stop(D, 1, link=1, reuse=1, offset=8).std(0x1000000000000003)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.check_result(0, 0x1000000000000001, 51)
+    p.ldop(D, UNKNOWN, reuse=1, offset=8)
+    p.check_result(0, 0x1000000000000002, 52)
+    p.ldop(D, UNKNOWN, reuse=1, offset=8)
+    p.check_result(0, 0x1000000000000003, 53)
+    p.ldop(D, UNKNOWN, reuse=1, offset=-16)
+    p.check_result(0, 0x1000000000000001, 54)
+    p.ldop(D, GUARANTEED, reuse=1, offset=16)
+    p.check_result(0, 0x1000000000000003, 55)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_mem_cond():
+    pat = 0x9F9E9D9C9B9A9998
+    val = 0x7777000000000007
+    p = Prog().setf0()
+    # Conditional store, PAD path (branch+PAD, O12): STPAD
+    # equalises the STA count; guaranteed load naming the null
+    # pair reads memory.
+    p.set_fiber(0).brs(False, "pad_store1")
+    p.stop(D, 1).sta(DATA).std(val)
+    p.br_always("join1")
+    p.label("pad_store1").pad(14, 1)
+    p.label("join1")
+    p.ldop(D, GUARANTEED).lda(DATA)
+    p.check_result(0, pat, 61)
+    # Conditional store, taken path: real store at the same position.
+    p.set_fiber(1).brs(False, "pad_store2")
+    p.stop(D, 1, link=1).sta(DATA).std(val)
+    p.br_always("join2")
+    p.label("pad_store2").pad(14, 1)
+    p.label("join2")
+    p.ldop(D, GUARANTEED).lda(DATA)
+    p.check_result(0, val, 62)
+    # Chained walk through a null: conditional class-1 W store on
+    # the PAD path, then a class-1 W store at +4 whose link (1)
+    # lands on the null position and passes through to the real
+    # store below it.
+    p.set_fiber(0).brs(False, "pad_store3")
+    p.stop(W, 1, link=1).sta(DATA).std(0xCCCCCCCC)
+    p.br_always("join3")
+    p.label("pad_store3").pad(14, 1)
+    p.label("join3")
+    p.stop(W, 1, link=1).sta(DATA + 4).std(0xDDDDDDDD)
+    p.ldop(D, CHAINED, dep=1).lda(DATA)
+    merged = (0xDDDDDDDD << 32) | (val & 0xFFFFFFFF)
+    p.check_result(0, merged, 63)
+    # Conditional load, PAD path: null result value.
+    p.set_fiber(0).brs(False, "pad_load1")
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.br_always("join_load1")
+    p.label("pad_load1").pad(13, 1)
+    p.label("join_load1")
+    p.check_result(0, 0, 64)
+    # Conditional load, taken path: real value at the same distance.
+    p.set_fiber(1).brs(False, "pad_load2")
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.br_always("join_load2")
+    p.label("pad_load2").pad(13, 1)
+    p.label("join_load2")
+    p.check_result(0, merged, 65)
+    # Multi-entry PADs mint that many null entries/slots.
+    p.pad(13, 3)
+    p.check_result(0, 0, 66)
+    p.check_result(2, 0, 67)
+    p.pad(14, 2)
+    p.ldop(D, GUARANTEED).lda(DATA)
+    p.check_result(0, merged, 68)
+    p.exit_code(0)
+    return p.build(), make_data({0: pat})
+
+
+def build_mem_prefetch():
+    pat0 = 0xA0A0A0A0A0A0A0A0
+    pat16 = 0xB0B0B0B0B0B0B0B0
+    pat32 = 0xC0C0C0C0C0C0C0C0
+    p = Prog().setf0()
+    # Kind=3 to a faulting address drops silently and allocates no
+    # result slot: the next load is still at result distance 0.
+    p.ldop(D, NONE, kind=PREFETCH).lda(0)
+    p.ldop(W, NONE, kind=PREFETCH, stream=1).lda(DATA)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.check_result(0, pat0, 71)
+    # Kind=3 consumes an LDA phase ordinal.
+    p.ldop(D, NONE, kind=PREFETCH)
+    p.ldop(D, UNKNOWN)
+    p.lda(DATA + 16).lda(DATA + 32)
+    p.check_result(0, pat32, 72)
+    # Reuse kind=3 awaits no phase, allocates no result; a reuse
+    # load binds to the prefetch descriptor's address.
+    p.ldop(D, NONE, kind=PREFETCH, reuse=1, offset=8)
+    p.ldop(D, UNKNOWN, reuse=1, offset=-8)
+    p.check_result(0, pat32, 73)
+    p.stop(D, 1).sta(DATA + 48).std(0x1234000000000008)
+    p.ldop(D, GUARANTEED).lda(DATA + 48)
+    p.check_result(0, 0x1234000000000008, 74)
+    # Reuse kind=3 binding to a faulting address drops silently.
+    p.ldop(D, NONE, kind=PREFETCH).lda(8)
+    p.ldop(D, NONE, kind=PREFETCH, reuse=1, offset=-8)
+    p.ldop(D, UNKNOWN).lda(DATA)
+    p.check_result(0, pat0, 75)
+    p.exit_code(0)
+    return p.build(), make_data({0: pat0, 16: pat16, 32: pat32})
+
+
+def build_mem_fault_load():
+    # Descriptor at BASE+2; load fault cause 1, tepc = BASE+2.
+    p = Prog().setf0()
+    p.ldop(D, UNKNOWN).lda(0)
+    p.exit_code(0)   # unreachable
+    return p.build(), make_data({})
+
+
+def build_mem_fault_store():
+    # Descriptor at BASE+2; store fault cause 2, tepc = BASE+2.
+    p = Prog().setf0()
+    p.stop(D, 1).sta(0).std(0x5555)
+    p.exit_code(0)   # unreachable
+    return p.build(), make_data({})
+
+
+def build_mem_breach():
+    # Phase write with no awaiting descriptor: contract breach.
+    p = Prog().setf0()
+    p.lda(DATA)
+    p.exit_code(0)   # unreachable
+    return p.build(), make_data({})
+
+
+
+def sys64_enc(sysop, absfiber, s1, csr):
+    v = ((csr & 0xFFF) << 34) | (s1 << 24) | (sysop << 16) \
+        | (absfiber << 8) | (3 << 2) | 0b11
+    return struct.pack("<Q", v)
+
+
+def build_mem_loop():
+    # 100 store/load iterations: descriptor, STA, result and
+    # retire rings all wrap; each iteration retires before the
+    # next allocates. Fiber register is the counter/value.
+    p = Prog().setf0()
+    p.pad(14, 1)   # equalisation null so link=1 is valid in-loop
+    p.li48(FIBER, 100)
+    p.label("loop")
+    p.stop(D, 1, link=1).sta(DATA).fixed(tap_enc(15))
+    p.ldop(D, UNKNOWN).lda(DATA)
+    # hand2 = counter - result; branch if zero (equal).
+    p.fixed(rr32(1, 0, dst(2, 2), src(0, 0, 30), short(13, 0)))
+    p.emit(4, lambda a, L: br32_enc(False, src(0, 2, 0),
+                                    (L["equal"] - a) // 2))
+    p.exit_code(81)
+    p.label("equal")
+    p.fixed(chain(0, 0, 31))   # counter -= 1
+    p.brs(True, "loop")
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_mem_fault_handler():
+    # Install a handler, fault a load, handler checks tcause == 1
+    # and exits 42 (43 if the cause is wrong).
+    p = Prog().setf0()
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["handler"]))
+    p.fixed(sys64_enc(5, 0, src(0, 1, 0), 1989))   # WRCSR tvec
+    p.ldop(D, UNKNOWN).lda(0)
+    p.exit_code(44)   # unreachable if the trap is delivered
+    p.label("handler")
+    p.fixed(sys64_enc(4, 0, 0, 1986))           # RDCSR tcause
+    p.fixed(ri32(0x0B, 0, FIBER, src(0, 0, 30), -1))
+    p.brs(False, "cause_ok")
+    p.exit_code(43)
+    p.label("cause_ok")
+    # Clear tvec so the exit ECALL is a simulator syscall again.
+    p.li48(DUAL_H1, 0)
+    p.fixed(sys64_enc(5, 0, src(0, 1, 0), 1989))   # WRCSR tvec = 0
+    p.exit_code(42)
+    return p.build(), make_data({})
+
+
+def build_mem_breach_ecall():
+    # Pending descriptor at ECALL: contract breach in the
+    # sequential model (phase not program-order before ECALL).
+    p = Prog().setf0()
+    p.ldop(D, UNKNOWN)
+    p.exit_code(0)   # unreachable
+    return p.build(), make_data({})
+
+
+def build_mem_breach_result():
+    # Result read before the address phase: contract breach.
+    p = Prog().setf0()
+    p.ldop(D, UNKNOWN)
+    p.check_result(0, 0, 91)   # unreachable
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+MEM_TESTS = [
+    ("mem_basic", build_mem_basic),
+    ("mem_guaranteed", build_mem_guaranteed),
+    ("mem_chained", build_mem_chained),
+    ("mem_unknown_none", build_mem_unknown_none),
+    ("mem_reuse", build_mem_reuse),
+    ("mem_cond", build_mem_cond),
+    ("mem_prefetch", build_mem_prefetch),
+    ("mem_fault_load", build_mem_fault_load),
+    ("mem_fault_store", build_mem_fault_store),
+    ("mem_breach", build_mem_breach),
+    ("mem_loop", build_mem_loop),
+    ("mem_fault_handler", build_mem_fault_handler),
+    ("mem_breach_ecall", build_mem_breach_ecall),
+    ("mem_breach_result", build_mem_breach_result),
+]
+
+DATA = 0x20000
+
+
+def write_elf(path, payload, data=None):
     ehdr_size, phdr_size = 64, 56
     load_off = 0x1000
+    data_off = 0x2000
+    phnum = 2 if data is not None else 1
+    assert len(payload) < data_off - load_off
     ehdr = struct.pack(
         "<16sHHIQQQIHHHHHH",
         b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8),  # 64-bit, LE, SysV
@@ -133,9 +674,9 @@ def write_elf(path, payload):
         ehdr_size,  # phoff
         0,          # shoff
         0,          # flags
-        ehdr_size, phdr_size, 1, 0, 0, 0,
+        ehdr_size, phdr_size, phnum, 0, 0, 0,
     )
-    phdr = struct.pack(
+    phdrs = struct.pack(
         "<IIQQQQQQ",
         1,          # PT_LOAD
         7,          # R|W|X
@@ -143,17 +684,34 @@ def write_elf(path, payload):
         len(payload), len(payload),
         0x1000,
     )
+    if data is not None:
+        phdrs += struct.pack(
+            "<IIQQQQQQ",
+            1,          # PT_LOAD
+            6,          # R|W
+            data_off, DATA, DATA,
+            len(data), len(data),
+            0x1000,
+        )
     with open(path, "wb") as f:
-        f.write(ehdr + phdr)
-        f.write(bytes(load_off - ehdr_size - phdr_size))
+        f.write(ehdr + phdrs)
+        f.write(bytes(load_off - ehdr_size - phdr_size * phnum))
         f.write(payload)
+        if data is not None:
+            f.write(bytes(data_off - load_off - len(payload)))
+            f.write(data)
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     write_elf(os.path.join(here, "test.elf"), build_test())
     write_elf(os.path.join(here, "illegal.elf"), build_illegal())
-    print("wrote test.elf, illegal.elf")
+    names = []
+    for name, builder in MEM_TESTS:
+        code, data = builder()
+        write_elf(os.path.join(here, name + ".elf"), code, data)
+        names.append(name + ".elf")
+    print("wrote test.elf, illegal.elf, " + ", ".join(names))
 
 
 if __name__ == "__main__":

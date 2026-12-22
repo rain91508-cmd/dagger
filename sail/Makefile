@@ -1,4 +1,4 @@
-# DAGGER Sail model -- build the C emulator and run skeleton tests.
+# DAGGER Sail model -- build the C emulator and run the tests.
 # Toolchain: source env.sh first (whss5 Sail install), or provide
 # sail/gcc/python3 on PATH.
 
@@ -7,10 +7,18 @@ CC      ?= gcc
 PYTHON  ?= python3
 CFLAGS  ?= -O2 -w
 
-MODEL := types.sail state.sail platform.sail decode.sail execute.sail main.sail
+MODEL := types.sail state.sail platform.sail memory.sail decode.sail execute.sail main.sail
 SAIL_LIB := $(shell $(SAIL) --dir)/lib
 RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
            $(SAIL_LIB)/sail_failure.c $(SAIL_LIB)/elf.c $(SAIL_LIB)/cJSON.c
+
+MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
+            mem_reuse mem_cond mem_prefetch mem_loop
+TEST_ELFS := tests/test.elf tests/illegal.elf \
+             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS))) \
+             tests/mem_fault_load.elf tests/mem_fault_store.elf \
+             tests/mem_fault_handler.elf tests/mem_breach.elf \
+             tests/mem_breach_ecall.elf tests/mem_breach_result.elf
 
 all: dagger-sim
 
@@ -21,10 +29,11 @@ dagger.c dagger.h: $(MODEL)
 dagger-sim: dagger.c dagger.h platform.c
 	$(CC) $(CFLAGS) -I$(SAIL_LIB) -o $@ dagger.c platform.c $(RUNTIME) -lgmp -lz
 
-tests/test.elf tests/illegal.elf: tests/make_test.py
+# One recipe writes every test ELF.
+$(TEST_ELFS) &: tests/make_test.py
 	$(PYTHON) tests/make_test.py
 
-test: dagger-sim tests/test.elf tests/illegal.elf
+test: dagger-sim $(TEST_ELFS)
 	@out="$$(./dagger-sim -e tests/test.elf)"; rc=$$?; \
 	echo "$$out"; \
 	if [ $$rc -ne 0 ]; then echo "FAIL: test.elf exit $$rc"; exit 1; fi; \
@@ -35,9 +44,40 @@ test: dagger-sim tests/test.elf tests/illegal.elf
 	if [ $$rc -eq 0 ]; then echo "FAIL: illegal.elf exited 0"; exit 1; fi; \
 	echo "$$out" | grep -q "tcause = 0" || { echo "FAIL: no tcause=0 report"; exit 1; }; \
 	echo "PASS: illegal.elf (illegal-instruction trap, tcause=0, exit $$rc)"
+	@for t in $(MEM_PASS); do \
+		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
+		if [ -n "$$out" ]; then echo "$$out"; fi; \
+		if [ $$rc -ne 0 ]; then echo "FAIL: $$t.elf exit $$rc"; exit 1; fi; \
+		if [ "$$t" = mem_basic ] && [ "$$out" != "mem-ok" ]; then \
+			echo "FAIL: mem_basic.elf unexpected output"; exit 1; fi; \
+		echo "PASS: $$t.elf"; \
+	done
+	@out="$$(./dagger-sim -e tests/mem_fault_load.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 129 ]; then echo "FAIL: mem_fault_load.elf exit $$rc, want 129"; exit 1; fi; \
+	echo "$$out" | grep -q "tcause = 1" || { echo "FAIL: no tcause=1 report"; exit 1; }; \
+	echo "$$out" | grep -q "tepc   = 0x0000000000010002" || { echo "FAIL: tepc is not the descriptor"; exit 1; }; \
+	echo "PASS: mem_fault_load.elf (load fault at descriptor retire, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/mem_fault_store.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 130 ]; then echo "FAIL: mem_fault_store.elf exit $$rc, want 130"; exit 1; fi; \
+	echo "$$out" | grep -q "tcause = 2" || { echo "FAIL: no tcause=2 report"; exit 1; }; \
+	echo "$$out" | grep -q "tepc   = 0x0000000000010002" || { echo "FAIL: tepc is not the descriptor"; exit 1; }; \
+	echo "PASS: mem_fault_store.elf (store fault at descriptor retire, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/mem_fault_handler.elf 2>&1)"; rc=$$?; \
+	if [ -n "$$out" ]; then echo "$$out"; fi; \
+	if [ $$rc -ne 42 ]; then echo "FAIL: mem_fault_handler.elf exit $$rc, want 42"; exit 1; fi; \
+	echo "PASS: mem_fault_handler.elf (handler saw tcause=1, exit $$rc)"
+	@for t in mem_breach mem_breach_ecall mem_breach_result; do \
+		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
+		echo "$$out"; \
+		if [ $$rc -ne 4 ]; then echo "FAIL: $$t.elf exit $$rc, want 4"; exit 1; fi; \
+		echo "$$out" | grep -q "contract breach" || { echo "FAIL: $$t.elf no breach report"; exit 1; }; \
+		echo "PASS: $$t.elf (contract breach, exit $$rc)"; \
+	done
 
 clean:
-	rm -f dagger.c dagger.h dagger-sim tests/test.elf tests/illegal.elf
+	rm -f dagger.c dagger.h dagger-sim tests/*.elf
 	rm -rf sail_smt_cache
 
 .PHONY: all test clean

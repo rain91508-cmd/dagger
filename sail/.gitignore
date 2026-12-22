@@ -2,5 +2,5 @@
 dagger.c
 dagger.h
 dagger-sim
-sail_smt_cache/
+sail_smt_cache
 tests/*.elf

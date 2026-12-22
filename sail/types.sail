@@ -4,7 +4,7 @@ $include <prelude.sail>
 
 /* DAGGER ISA model -- types and parameters.
    Spec of record: docs/design/isa-encoding.md.
-   This is a functional (program-order) skeleton model: it pins
+   This is a functional (program-order) model: it pins
    architectural state, decode, and the semantics of the implemented
    subset. Microarchitectural behaviour (fiber issue, scoreboards,
    speculation/checkpointing, LSQ timing) is out of scope here; the
@@ -40,10 +40,10 @@ val contract_breach : forall ('a : Type). string -> 'a
 function contract_breach(message) = throw Error_contract_breach(message)
 
 /* LSQ entry state (encoding doc S9.2). One entry shape serves load
-   and store descriptors in the skeleton; fields not used by a kind
-   are held at their reset values. Descriptor execution is stubbed,
-   so entries are currently only minted by PAD 13/14 (null entries)
-   and inventoried for the memory-semantics phase. */
+   and store descriptors; fields not used by a kind are held at
+   their reset values. Entries are minted by LDOP/STOP descriptors
+   and by PAD 13/14 (null entries); see memory.sail for allocation,
+   phase binding, contract resolution and retire. */
 struct lsq_entry = {
   valid        : bool,
   is_store     : bool,
@@ -64,9 +64,19 @@ struct lsq_entry = {
   addr         : xlenbits,
   data_arrived : bool,
   data         : xlenbits,
-  result_index : int,       /* loads (kind != 3): result-window index */
+  result_index : int,       /* loads (kind != 3): result-window index, -1 else */
   fault        : bool,
-  desc_pc      : xlenbits
+  desc_pc      : xlenbits,
+  pos          : int,       /* load-descriptor index / STA position */
+  seq          : int,       /* unified descriptor sequence number */
+  is_null      : bool,      /* PAD-minted null entry */
+  is_prefetch  : bool,      /* kind = 3 load descriptor */
+  offset       : int,       /* reuse byte offset */
+  reuse_pred   : int,       /* predecessor pos for reuse, -1 else */
+  resolved     : bool,      /* load value ready / fill issued / store committed */
+  retired      : bool,      /* descriptor retire pointer has passed it */
+  fault_addr   : xlenbits,
+  desc_cursor  : bits(8)    /* cursor at descriptor allocation (tcursor) */
 }
 
 /* Stream-descriptor window entry (S7.7 configured state + S7.10

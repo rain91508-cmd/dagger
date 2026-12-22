@@ -1,12 +1,13 @@
 /* Execute: working subset end-to-end, everything else an explicit
    not-implemented stub (Sail failure naming the instruction),
    distinct from the illegal-instruction trap.
-   Implemented: CHAIN, RR32/RI32 integer ALU, SETF, PAD, BR.S,
-   BR32, CALL32, JMP48, LI48, LI64, TAP.S, RDSPEC, ECALL/EBREAK,
-   TRET, and (small, state already inventoried) RDCSR/WRCSR,
-   SETTLS/SETSP/SETLR. Stubbed: descriptors and memory execution
-   (incl. phase writes), RR48/RI48, FP48, RR3, BR.CMP, PFCONF,
-   CALL.X, LDESC, PUSH/POP, FENCE. */
+   Implemented: CHAIN, RR32/RI32 integer ALU, SETF, PAD (incl.
+   PAD 13/14 null entries), BR.S, BR32, CALL32, JMP48, LI48, LI64,
+   TAP.S (incl. phase writes), RDSPEC, ECALL/EBREAK, TRET,
+   RDCSR/WRCSR, SETTLS/SETSP/SETLR, and memory descriptors
+   LDOP16/LDOP.X/STOP16/STOP.X with phase writes and contract
+   resolution (memory.sail). Stubbed: RR48/RI48, FP48, RR3,
+   BR.CMP, PFCONF/stream engine, CALL.X, LDESC, PUSH/POP, FENCE. */
 
 function place_delta(delta : int) -> (int, int) = {
   let lane = cursor_lane();
@@ -122,7 +123,9 @@ function csr_write(addr : int, value : xlenbits) -> bool =
   }
 
 function execute_sys(sysop : int) -> unit = {
-  if sysop == 0 then handle_ecall()
+  if sysop == 0 then {
+    if drain_memory() then () else handle_ecall()
+  }
   else if sysop == 1 then handle_ebreak()
   else if sysop == 22 then {
     nextPC = tepc;
@@ -139,35 +142,8 @@ function execute(instr : ast) -> unit = {
       let h = unsigned(hand);
       let cnt = unsigned(n);
       if h < 13 then pad_ring(cursor_lane(), h, cnt)
-      else if h == 13 then {
-        /* Null load entries: born-ready null result slots (S7.6).
-           Null value is not pinned; skeleton uses zero. */
-        var i : int = 0;
-        while i < cnt {
-          let idx = fmod_int(result_W, 96);
-          assert (0 <= idx & idx < 96);
-          result_slots[idx] = 0x0000000000000000;
-          result_fault[idx] = false;
-          lsq_loads[idx] = {default_lsq_entry() with
-            valid = true, addr_arrived = true, result_index = result_W};
-          result_W = result_W + 1;
-          i = i + 1
-        }
-      } else {
-        /* PAD 14 / STPAD: null STA/STD pairs, no class/link,
-           no frontier update (S7.6). */
-        var i : int = 0;
-        while i < cnt {
-          let sidx = fmod_int(sta_W, 64);
-          assert (0 <= sidx & sidx < 64);
-          lsq_stores[sidx] = {default_lsq_entry() with
-            valid = true, is_store = true,
-            addr_arrived = true, data_arrived = true};
-          sta_W = sta_W + 1;
-          std_W = std_W + 1;
-          i = i + 1
-        }
-      }
+      else if h == 13 then alloc_pad_loads(cnt)
+      else alloc_pad_stores(cnt)   /* hand 14; 15 is decode-illegal */
     },
     CHAIN(delta, funct, imm) => {
       let (lane, fiber) = place_delta(unsigned(delta));
@@ -184,7 +160,7 @@ function execute(instr : ast) -> unit = {
     TAPS(delta, hand) => {
       let (lane, fiber) = place_delta(unsigned(delta));
       if unsigned(hand) >= 13
-      then not_implemented("TAP.S phase write to hand 13-15")
+      then phase_write(unsigned(hand), get_fiber(lane, fiber))
       else write_ring(lane, unsigned(hand),
                       get_fiber(lane, fiber))
     },
@@ -241,7 +217,9 @@ function execute(instr : ast) -> unit = {
     },
     SYS64(sysop, absfiber, src1, csr) => {
       let op = unsigned(sysop);
-      if op == 0 then handle_ecall()
+      if op == 0 then {
+        if drain_memory() then () else handle_ecall()
+      }
       else if op == 1 then handle_ebreak()
       else if op == 22 then {
         nextPC = tepc;
@@ -266,12 +244,16 @@ function execute(instr : ast) -> unit = {
         else raise_trap(0, 0x0000000000000000, cur_pc)
       } else not_implemented("FENCE (semantics deferred, O5)")
     },
-    LDOP16(_, _, _, _) => not_implemented("LDOP16 descriptor/memory execution"),
-    STOP16(_, _, _)    => not_implemented("STOP16 descriptor/memory execution"),
-    LDOPX(_, _, _, _, _, _, _) =>
-      not_implemented("LDOP.X descriptor/memory execution"),
-    STOPX(_, _, _, _, _) =>
-      not_implemented("STOP.X descriptor/memory execution"),
+    LDOP16(size, mode, stream, kind) =>
+      alloc_load(size, mode, stream, kind, 0b000000, false, 0),
+    STOP16(size, link, class_id) =>
+      alloc_store(size, class_id, unsigned(link), false, 0),
+    LDOPX(size, mode, stream, kind, dep, reuse, offset) =>
+      alloc_load(size, mode, stream, kind, dep, reuse == 0b1,
+                 signed(offset)),
+    STOPX(size, class_id, dep, reuse, offset) =>
+      alloc_store(size, class_id, unsigned(dep), reuse == 0b1,
+                  signed(offset)),
     FENCE32() => not_implemented("FENCE32 (semantics deferred, O5)"),
     RR48(_, _, _, _, _) => not_implemented("RR48"),
     RI48(_, _, _, _, _) => not_implemented("RI48"),
