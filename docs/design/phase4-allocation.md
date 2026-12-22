@@ -992,6 +992,48 @@ reasons re-censused per attack; no attack ships on
 mode-distribution movement alone without checked-simulator
 cleanliness (D11).
 
+#### 6.3 exploration record (2026-12-22)
+
+Attack 1 (re-baseline + census) landed first. Tooling:
+`-dagger-alloc-dump-contract` prints one census line per user load
+(mode, downgrade reason, provenance base, loop/accessibility facts,
+may-alias producer shape, gap shape);
+`llvm/tests/contract_census.py` classifies every unknown load by
+cause; `alloc_metrics.py` now reports the non-volatile distribution alongside all loads. Corpus is
+the alloc_metrics corpus unchanged (94 user loads).
+
+Re-baseline: all loads none=12 (12.8%), unknown=75 (79.8%),
+guaranteed=7 (7.4%), chained=0. Non-volatile headline (57 loads):
+none=12 (21.1%), **unknown=38 (66.7%)**, guaranteed=7 (12.3%),
+chained=0. The volatile denominator is 37 loads, 34 of them fp.c
+volatile locals; unknown is the correct floor there.
+
+Cause census of the 75 unknown loads (priority order in the census
+script; allocator downgrade reasons volatile=37, call/gap=30,
+no-proof=6, link=2):
+
+| cause | count | shape |
+|---|---:|---|
+| volatile | 37 | fp.c volatile locals (34), mem.c volatile sizes (3) |
+| unknown-pointer loop | 12 | memcpy/memmove byte loops (6), mini_printf va_arg/fmt loads (6) |
+| post-call | 10 | sret/intrinsic producer loads (args.ll/mem.ll, 6), mem.c post-libcall global loads (4) |
+| unknown-pointer | 10 | vsum unrolled va_arg loads |
+| template-gap | 4 | abi.c frame/global loads behind the va_start template gap, no may-alias producer |
+| loop-carried | 2 | mini_printf frame byte loads, producer on a conditional loop path |
+
+Two census corrections to the hypotheses above: the call/gap=30
+mass is mostly not post-call in the summary sense -- 22 of the 38
+non-volatile unknowns are abi.c varargs loads behind the va_start
+template gap (vsum 11, mini_printf 11), and the 6 args.ll/mem.ll
+post-call loads have their producer in the callee/intrinsic, where
+none would be an unsound claim and guaranteed dep is unnameable
+across an unknown STA count. The summary-attackable residue is the
+mem.c global loads plus the va_start gap refinement (the gap writes
+only the frame save area). Per-attack results follow in this
+section; the metric is non-volatile unknown share, with all-loads
+reported for continuity. Stop rule per attack: under 2 percentage
+points of movement, record and move on.
+
 ### 6.4 TODO: 4-lane configuration needs investigation (logged 2026-12-22)
 
 TODO (user, 2026-12-22): the 4-lane configuration needs

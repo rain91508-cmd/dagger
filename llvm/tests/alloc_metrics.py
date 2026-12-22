@@ -211,6 +211,13 @@ def main():
     print("  contract mode distribution (user loads): " + " ".join(
         f"{m}={modes[m]} ({100*modes[m]/loads:.1f}%)" for m in modes)
         + f" of {sum(modes.values())}")
+    modes_nv = {m: stats.get(f"mode_{m}_nv", 0)
+                for m in ("none", "unknown", "guaranteed", "chained")}
+    loads_nv = max(sum(modes_nv.values()), 1)
+    print("  contract mode distribution (non-volatile user loads): "
+          + " ".join(f"{m}={modes_nv[m]} ({100*modes_nv[m]/loads_nv:.1f}%)"
+                     for m in modes_nv)
+          + f" of {sum(modes_nv.values())}")
     print(f"  store classes: class0={stats.get('store_class0',0)} "
           f"classn={stats.get('store_classn',0)} "
           f"classes_used_max={stats.get('classes_used',0)} "
