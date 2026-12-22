@@ -1,0 +1,301 @@
+/* DAGGER architectural state (encoding doc S9.2) and operand access.
+   Functional model: execution is program-order, so allocation
+   counters, anchors and frontiers advance exactly as dispatch
+   would; readiness/scoreboard state is microarchitectural and is
+   not modelled (values are simply present when read in program
+   order). */
+
+register PC     : xlenbits
+register nextPC : xlenbits
+register cursor : bits(8)          /* fiber-select: [7:5] lane, [4:0] fiber */
+register cur_pc : xlenbits         /* PC of the executing instruction */
+register cur_len : int             /* its length in bytes */
+
+/* Thread specials (views in every lane's hand 0, S9.2 pin). */
+register LR  : xlenbits
+register SP  : xlenbits
+register TLS : xlenbits
+
+/* Hands 0-12 per lane: shadowed ring slots + write counters W[h].
+   The counters are the state; RP = W mod depth is derived (S9.2).
+   Flat vectors sized for the encoding maximum of 8 lanes:
+   hand_slots index = ((lane * 13) + hand) * 32 + slot,
+   hand_W     index = (lane * 13) + hand.
+   Hand 0 rotating depth is 28 (specials are separate registers);
+   hands 1-12 depth 32. Slots above hand 0's depth are unused. */
+register hand_slots : vector(3328, xlenbits)
+register hand_W     : vector(104, int)
+
+/* Fiber registers (chain values) and head state, 32 per lane.
+   Index = lane * 32 + fiber. */
+register fiber_regs    : vector(256, xlenbits)
+register fiber_head_pc : vector(256, xlenbits)
+
+/* Remote-read anchor snapshot state. The design record (fiber-issue
+   reconciliation) captures the producer lane's RP0 into a new
+   fiber's head state at a cross-lane fork, with remote operands
+   counting back from the snapshot -- but neither isa-encoding.md
+   nor isa-outline.md pins the fork event or the snapshot rule
+   (see README ambiguities). The state is inventoried here; the
+   skeleton reads remote operands from the producer lane's current
+   counter, which is the program-order reading. */
+register remote_anchor       : vector(256, int)
+register remote_anchor_valid : vector(256, bool)
+
+/* Load-result window: 96 slots indexed by descriptor order (S1.1).
+   result_W counts result-allocating descriptors (kind != 3);
+   the most recent allocation is at combined distance 0. */
+register result_slots : vector(96, xlenbits)
+register result_fault : vector(96, bool)
+register result_W     : int
+
+/* Global memory hands 13/14/15 allocation counters. STA/STD
+   positions are modulo 64 with epoch (S9.2); the counters here
+   are monotonic and positions/epochs are derived. */
+register lda_W : int   /* hand-13 phase ordinals (incl. kind = 3) */
+register sta_W : int
+register std_W : int
+
+/* LSQ entries: load entries bounded by the 96-deep result window,
+   store entries by the 64-deep STA. Indexed by allocation order
+   modulo depth. */
+register lsq_loads  : vector(96, lsq_entry)
+register lsq_stores : vector(64, lsq_entry)
+
+/* Per-class frontier table: 16 x (position + valid) (S7.5). */
+register frontier_pos   : vector(16, int)
+register frontier_valid : vector(16, bool)
+
+/* Stream-descriptor window, ids 1-7 at indices 0-6 (S7.10).
+   Hint state; the stack backing store is thread memory at pfsp. */
+register stream_window : vector(7, stream_desc)
+
+/* CSRs (S7.9). */
+register frm     : bits(3)
+register fflags  : bits(5)
+register csr_cycle   : xlenbits
+register csr_time    : xlenbits
+register csr_instret : xlenbits
+register pfsp    : xlenbits
+register pflimit : xlenbits
+register tcause  : xlenbits
+register tfaddr  : xlenbits
+register tepc    : xlenbits
+register tvec    : xlenbits
+register tcursor : xlenbits
+
+register halted    : bool
+register exit_code : int
+
+function hand_depth(hand : int) -> int =
+  if hand == 0 then 28 else 32
+
+function hand_w_index(lane : int, hand : int) -> int = lane * 13 + hand
+
+function hand_slot_index(lane : int, hand : int, slot : int) -> int =
+  ((lane * 13) + hand) * 32 + slot
+
+function fiber_index(lane : int, fiber : int) -> int = lane * 32 + fiber
+
+function cursor_lane() -> int = unsigned(cursor[7 .. 5])
+function cursor_fiber() -> int = unsigned(cursor[4 .. 0])
+
+/* Read the rotating slot at the given distance. Distance 0 is the
+   most recent write: write number W - distance, held in slot
+   (W - distance) mod depth (S9.2). Reading beyond the written
+   depth is a contract breach (S10), flagged by the checked model. */
+function read_ring(lane : int, hand : int, dist : int) -> xlenbits = {
+  let wi = hand_w_index(lane, hand);
+  assert (0 <= wi & wi < 104);
+  let w = hand_W[wi];
+  if dist >= w then contract_breach("hand read beyond written depth")
+  else {
+    let i = hand_slot_index(lane, hand, fmod_int(w - dist, hand_depth(hand)));
+    assert (0 <= i & i < 3328);
+    hand_slots[i]
+  }
+}
+
+/* Destination write to a rotating hand: advance the counter, then
+   store (outline: RP advances, then stores). */
+function write_ring(lane : int, hand : int, value : xlenbits) -> unit = {
+  let idx = hand_w_index(lane, hand);
+  assert (0 <= idx & idx < 104);
+  let w = hand_W[idx] + 1;
+  hand_W[idx] = w;
+  let i = hand_slot_index(lane, hand, fmod_int(w, hand_depth(hand)));
+  assert (0 <= i & i < 3328);
+  hand_slots[i] = value
+}
+
+function get_fiber(lane : int, fiber : int) -> xlenbits = {
+  let i = fiber_index(lane, fiber);
+  assert (0 <= i & i < 256);
+  fiber_regs[i]
+}
+
+function set_fiber(lane : int, fiber : int, value : xlenbits) -> unit = {
+  let i = fiber_index(lane, fiber);
+  assert (0 <= i & i < 256);
+  fiber_regs[i] = value
+}
+
+/* PAD on hands 0-12: mint n null rotating slots (S7.6). The null
+   slot value is not pinned by the encoding doc; the skeleton
+   writes zero for determinism (README ambiguities). */
+function pad_ring(lane : int, hand : int, n : int) -> unit = {
+  var i : int = 0;
+  while i < n {
+    write_ring(lane, hand, 0x0000000000000000);
+    i = i + 1
+  }
+}
+
+function read_result(combined_dist : int) -> xlenbits = {
+  if combined_dist >= result_W
+  then contract_breach("load-result read beyond allocated window")
+  else {
+    let i = fmod_int(result_W - 1 - combined_dist, 96);
+    assert (0 <= i & i < 96);
+    result_slots[i]
+  }
+}
+
+/* Full source operand read (S1.1). lane/fiber are the placement
+   (executing) lane and fiber, for local hands and the fib special.
+   Decode has already rejected remote specials, the locality
+   top-bit violation, and lanes beyond the model parameter. */
+function read_src(lane : int, fiber : int, src : srcbits) -> xlenbits = {
+  let locality = src[9];
+  let field = unsigned(src[8 .. 5]);
+  let dist = unsigned(src[4 .. 0]);
+  if locality == 0b1 then {
+    /* Remote: that lane's hand 0 rotating window only. */
+    read_ring(fmod_int(field, 8), 0, dist)
+  } else if field == 0 & dist >= 28 then {
+    match dist {
+      28 => LR,
+      29 => SP,
+      30 => get_fiber(lane, fiber),
+      _  => 0x0000000000000000   /* const 0 */
+    }
+  } else if field >= 13 then {
+    read_result((field - 13) * 32 + dist)
+  } else {
+    read_ring(lane, field, dist)
+  }
+}
+
+/* Short source operand read (S1.2, RR32 src2): local only,
+   distance <= 7, cannot reach the specials. */
+function read_src_short(lane : int, src : bits(7)) -> xlenbits = {
+  let hand = unsigned(src[6 .. 3]);
+  let dist = unsigned(src[2 .. 0]);
+  if hand >= 13 then read_result((hand - 13) * 32 + dist)
+  else read_ring(lane, hand, dist)
+}
+
+/* Destination write (S1.3). Phase writes to hands 13-15 are memory
+   execution and are stubbed with descriptor execution. SPEC is
+   decode-validated to the stack-adjust pattern (SP only). */
+function write_dst(lane : int, fiber : int, dst : dstbits, value : xlenbits) -> unit = {
+  let mode = dst[5 .. 4];
+  let payload = unsigned(dst[3 .. 0]);
+  match mode {
+    0b00 => set_fiber(lane, fiber, value),
+    0b01 => {
+      set_fiber(lane, fiber, value);
+      if payload >= 13
+      then not_implemented("memory phase write (DUAL to hand 13-15)")
+      else write_ring(lane, payload, value)
+    },
+    0b10 => {
+      if payload >= 13
+      then not_implemented("memory phase write (HAND to hand 13-15)")
+      else write_ring(lane, payload, value)
+    },
+    _ => SP = value   /* 0b11 SPEC/SP, decode-validated (S7.2) */
+  }
+}
+
+function default_lsq_entry() -> lsq_entry =
+  struct {
+    valid = false, is_store = false,
+    size = 0b00, kind = 0b00, mode = 0b00, stream = 0b000,
+    class_id = 0b0000, has_class = false, link = 0, dep = 0b000000,
+    anchor = 0, frontier_k = 0, frontier_0 = 0, has_snapshot = false,
+    reuse = false,
+    addr_arrived = false, addr = 0x0000000000000000,
+    data_arrived = false, data = 0x0000000000000000,
+    result_index = 0, fault = false, desc_pc = 0x0000000000000000
+  }
+
+function default_stream_desc() -> stream_desc =
+  struct {
+    valid = false, form = 0b00, base = 0x0000000000000000,
+    stride = 0x0000, count = 0x000, intent = false,
+    gran = 0b00, gran_valid = false, watermark = 0
+  }
+
+/* Reset state (S7.9): frm = RNE, fflags = 0, pfsp/pflimit = 0
+   (descriptor stack unconfigured), trap CSRs 0 (no handler),
+   cursor 0. SP/LR/TLS reset values are not pinned by the encoding
+   doc; the skeleton zeroes them (runtime setup owns them). */
+function reset_state(entry : xlenbits) -> unit = {
+  PC = entry;
+  nextPC = entry;
+  cursor = 0x00;
+  cur_pc = entry;
+  cur_len = 2;
+  LR = 0x0000000000000000;
+  SP = 0x0000000000000000;
+  TLS = 0x0000000000000000;
+  foreach (i from 0 to 3327) { hand_slots[i] = 0x0000000000000000 };
+  foreach (i from 0 to 103) { hand_W[i] = 0 };
+  foreach (i from 0 to 255) {
+    fiber_regs[i] = 0x0000000000000000;
+    fiber_head_pc[i] = 0x0000000000000000;
+    remote_anchor[i] = 0;
+    remote_anchor_valid[i] = false
+  };
+  foreach (i from 0 to 95) {
+    result_slots[i] = 0x0000000000000000;
+    result_fault[i] = false;
+    lsq_loads[i] = default_lsq_entry()
+  };
+  result_W = 0;
+  lda_W = 0;
+  sta_W = 0;
+  std_W = 0;
+  foreach (i from 0 to 63) { lsq_stores[i] = default_lsq_entry() };
+  foreach (i from 0 to 15) { frontier_pos[i] = 0; frontier_valid[i] = false };
+  foreach (i from 0 to 6) { stream_window[i] = default_stream_desc() };
+  frm = 0b000;
+  fflags = 0b00000;
+  csr_cycle = 0x0000000000000000;
+  csr_time = 0x0000000000000000;
+  csr_instret = 0x0000000000000000;
+  pfsp = 0x0000000000000000;
+  pflimit = 0x0000000000000000;
+  tcause = 0x0000000000000000;
+  tfaddr = 0x0000000000000000;
+  tepc = 0x0000000000000000;
+  tvec = 0x0000000000000000;
+  tcursor = 0x0000000000000000;
+  halted = false;
+  exit_code = 0
+}
+
+/* Precise trap entry (S7.11): write trap CSRs, save cursor,
+   PC := tvec, cursor := 0. The caller supplies tepc per the cause
+   table. With no handler installed (tvec = 0) the platform layer
+   reports and halts instead -- see platform.sail; this function
+   is only the architectural state transition. */
+function trap_entry(cause : int, fault_addr : xlenbits, epc : xlenbits) -> unit = {
+  tcause = to_bits64(cause);
+  tfaddr = fault_addr;
+  tepc = epc;
+  tcursor = zero_extend(cursor);
+  cursor = 0x00;
+  nextPC = tvec
+}

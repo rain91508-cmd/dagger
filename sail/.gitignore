@@ -1,0 +1,6 @@
+# Generated Sail C emulator and test artifacts
+dagger.c
+dagger.h
+dagger-sim
+sail_smt_cache/
+tests/*.elf

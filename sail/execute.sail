@@ -1,0 +1,286 @@
+/* Execute: working subset end-to-end, everything else an explicit
+   not-implemented stub (Sail failure naming the instruction),
+   distinct from the illegal-instruction trap.
+   Implemented: CHAIN, RR32/RI32 integer ALU, SETF, PAD, BR.S,
+   BR32, CALL32, JMP48, LI48, LI64, TAP.S, RDSPEC, ECALL/EBREAK,
+   TRET, and (small, state already inventoried) RDCSR/WRCSR,
+   SETTLS/SETSP/SETLR. Stubbed: descriptors and memory execution
+   (incl. phase writes), RR48/RI48, FP48, RR3, BR.CMP, PFCONF,
+   CALL.X, LDESC, PUSH/POP, FENCE. */
+
+function place_delta(delta : int) -> (int, int) = {
+  let lane = cursor_lane();
+  let fiber = fmod_int(cursor_fiber() + delta, 32);
+  cursor = to_bits8(lane * 32 + fiber);
+  (lane, fiber)
+}
+
+function place_abs(absfiber : bits(8)) -> (int, int) = {
+  cursor = absfiber;
+  (unsigned(absfiber[7 .. 5]), unsigned(absfiber[4 .. 0]))
+}
+
+function bool_to_bits(b : bool) -> xlenbits =
+  if b then 0x0000000000000001 else 0x0000000000000000
+
+/* RR32 operation semantics follow RV64I (S7.1); SEL is the
+   chain-predicate select. */
+function alu_rr(op : int, a : xlenbits, b : xlenbits, chain : xlenbits) -> xlenbits = {
+  let sh = unsigned(b[5 .. 0]);
+  match op {
+    0 => a + b,
+    1 => sub_bits(a, b),
+    2 => a & b,
+    3 => a | b,
+    4 => xor_vec(a, b),
+    5 => sail_shiftleft(a, sh),
+    6 => sail_shiftright(a, sh),
+    7 => sail_arith_shiftright(a, sh),
+    8 => bool_to_bits(signed(a) < signed(b)),
+    9 => bool_to_bits(unsigned(a) < unsigned(b)),
+    _ => if chain != 0x0000000000000000 then a else b   /* SEL */
+  }
+}
+
+/* RI32: imm readings per S1.5 (sign-extended for ADDI/SLTI/SLTIU/
+   SELI, zero-extended for logic, imm[5:0] for shifts). */
+function alu_ri(op : int, a : xlenbits, imm : bits(7), chain : xlenbits) -> xlenbits = {
+  let simm : xlenbits = sign_extend(imm);
+  let zimm : xlenbits = zero_extend(imm);
+  let sh = unsigned(imm[5 .. 0]);
+  match op {
+    11 => a + simm,
+    12 => a & zimm,
+    13 => a | zimm,
+    14 => xor_vec(a, zimm),
+    16 => sail_shiftleft(a, sh),
+    17 => sail_shiftright(a, sh),
+    18 => sail_arith_shiftright(a, sh),
+    19 => bool_to_bits(signed(a) < signed(simm)),
+    20 => bool_to_bits(unsigned(a) < unsigned(simm)),
+    _    => if chain != 0x0000000000000000 then a else simm   /* SELI */
+  }
+}
+
+function chain_alu(funct : int, chain : xlenbits, imm : bits(5)) -> xlenbits = {
+  let simm : xlenbits = sign_extend(imm);
+  let zimm : xlenbits = zero_extend(imm);
+  let sh = unsigned(imm);
+  match funct {
+    0 => chain + simm,
+    1 => sub_bits(chain, simm),
+    2 => chain & zimm,
+    3 => chain | zimm,
+    4 => xor_vec(chain, zimm),
+    5 => sail_shiftleft(chain, sh),
+    6 => sail_shiftright(chain, sh),
+    _ => sail_arith_shiftright(chain, sh)
+  }
+}
+
+/* CSR access (S7.9). Returns (legal, value) / legal; illegal CSR
+   access traps as illegal instruction in execute (S10 item 16). */
+function csr_read(addr : int) -> (bool, xlenbits) =
+  match addr {
+    1 => (true, zero_extend(fflags)),
+    2 => (true, zero_extend(frm)),
+    3 => (true, zero_extend(frm @ fflags)),
+    3072 => (true, csr_cycle),
+    3073 => (true, csr_time),
+    3074 => (true, csr_instret),
+    1984 => (true, pfsp),
+    1985 => (true, pflimit),
+    1986 => (true, tcause),
+    1987 => (true, tfaddr),
+    1988 => (true, tepc),
+    1989 => (true, tvec),
+    1990 => (true, tcursor),
+    _     => (false, 0x0000000000000000)
+  }
+
+function csr_write(addr : int, value : xlenbits) -> bool =
+  match addr {
+    1 => { fflags = value[4 .. 0]; true },
+    2 => if unsigned(value[2 .. 0]) <= 4
+             then { frm = value[2 .. 0]; true } else false,
+    3 => if unsigned(value[7 .. 5]) <= 4
+             then { fflags = value[4 .. 0]; frm = value[7 .. 5]; true }
+             else false,
+    1984 => if value[3 .. 0] == 0b0000
+             then { pfsp = value; true } else false,
+    /* NOTE: writing pfsp refills the descriptor window from stack
+       memory (S7.10); window refill is stubbed with the rest of
+       descriptor-stack execution, so the window is left as-is. */
+    1985 => if value[3 .. 0] == 0b0000
+             then { pflimit = value; true } else false,
+    1986 => { tcause = zero_extend(value[7 .. 0]); true },
+    1987 => { tfaddr = value; true },
+    1988 => { tepc = value; true },
+    1989 => { tvec = value; true },
+    1990 => { tcursor = zero_extend(value[7 .. 0]); true },
+    _     => false   /* read-only counters and undefined CSRs */
+  }
+
+function execute_sys(sysop : int) -> unit = {
+  if sysop == 0 then handle_ecall()
+  else if sysop == 1 then handle_ebreak()
+  else if sysop == 22 then {
+    nextPC = tepc;
+    cursor = tcursor[7 .. 0]
+  } else not_implemented("PUSH/POP descriptor-stack window shift")
+}
+
+function execute(instr : ast) -> unit = {
+  nextPC = cur_pc + to_bits64(cur_len);
+  match instr {
+    ILLEGAL() => raise_trap(0, 0x0000000000000000, cur_pc),
+    SETF(absfiber) => cursor = absfiber,
+    PAD(hand, n) => {
+      let h = unsigned(hand);
+      let cnt = unsigned(n);
+      if h < 13 then pad_ring(cursor_lane(), h, cnt)
+      else if h == 13 then {
+        /* Null load entries: born-ready null result slots (S7.6).
+           Null value is not pinned; skeleton uses zero. */
+        var i : int = 0;
+        while i < cnt {
+          let idx = fmod_int(result_W, 96);
+          assert (0 <= idx & idx < 96);
+          result_slots[idx] = 0x0000000000000000;
+          result_fault[idx] = false;
+          lsq_loads[idx] = {default_lsq_entry() with
+            valid = true, addr_arrived = true, result_index = result_W};
+          result_W = result_W + 1;
+          i = i + 1
+        }
+      } else {
+        /* PAD 14 / STPAD: null STA/STD pairs, no class/link,
+           no frontier update (S7.6). */
+        var i : int = 0;
+        while i < cnt {
+          let sidx = fmod_int(sta_W, 64);
+          assert (0 <= sidx & sidx < 64);
+          lsq_stores[sidx] = {default_lsq_entry() with
+            valid = true, is_store = true,
+            addr_arrived = true, data_arrived = true};
+          sta_W = sta_W + 1;
+          std_W = std_W + 1;
+          i = i + 1
+        }
+      }
+    },
+    CHAIN(delta, funct, imm) => {
+      let (lane, fiber) = place_delta(unsigned(delta));
+      set_fiber(lane, fiber,
+                chain_alu(unsigned(funct), get_fiber(lane, fiber), imm))
+    },
+    BRS(nz, delta, offset) => {
+      let (lane, fiber) = place_delta(unsigned(delta));
+      let chain = get_fiber(lane, fiber);
+      if (chain != 0x0000000000000000) == nz
+      then nextPC = cur_pc + to_bits64(signed(offset) * 2)
+      else ()
+    },
+    TAPS(delta, hand) => {
+      let (lane, fiber) = place_delta(unsigned(delta));
+      if unsigned(hand) >= 13
+      then not_implemented("TAP.S phase write to hand 13-15")
+      else write_ring(lane, unsigned(hand),
+                      get_fiber(lane, fiber))
+    },
+    RDSPEC(delta, spec) => {
+      let (lane, fiber) = place_delta(unsigned(delta));
+      let value : xlenbits = match unsigned(spec) {
+        0 => TLS,
+        1 => to_bits64(lane),
+        2 => cur_pc,
+        _ => zero_extend(cursor)   /* RDCURSOR: placement cursor */
+      };
+      set_fiber(lane, fiber, value)
+    },
+    SYS16(sysop) => execute_sys(unsigned(sysop)),
+    SYS32(sysop) => execute_sys(unsigned(sysop)),
+    RR32(op, delta, dst, src1, src2) => {
+      let (lane, fiber) = place_delta(unsigned(delta));
+      let chain = get_fiber(lane, fiber);
+      let a = read_src(lane, fiber, src1);
+      let b = read_src_short(lane, src2);
+      write_dst(lane, fiber, dst, alu_rr(unsigned(op), a, b, chain))
+    },
+    RI32(op, delta, dst, src1, imm) => {
+      let (lane, fiber) = place_delta(unsigned(delta));
+      let chain = get_fiber(lane, fiber);
+      let a = read_src(lane, fiber, src1);
+      write_dst(lane, fiber, dst, alu_ri(unsigned(op), a, imm, chain))
+    },
+    BR32(nz, pred, offset) => {
+      let v = read_src(cursor_lane(), cursor_fiber(), pred);
+      if (v != 0x0000000000000000) == nz
+      then nextPC = cur_pc + to_bits64(signed(offset) * 2)
+      else ()
+    },
+    CALL32(offset) => {
+      LR = cur_pc + 0x0000000000000004;
+      nextPC = cur_pc + to_bits64(signed(offset) * 2)
+    },
+    JMP48(link, src, offset) => {
+      let target = read_src(cursor_lane(), cursor_fiber(), src)
+                   + sign_extend(offset);
+      if link == 0b1 then LR = cur_pc + 0x0000000000000006 else ();
+      nextPC = target
+    },
+    LI48(absfiber, dst, imm) => {
+      let (lane, fiber) = place_abs(absfiber);
+      let value : xlenbits = sign_extend(imm);
+      write_dst(lane, fiber, dst, value)
+    },
+    LI64(absfiber, dst, imm) => {
+      let (lane, fiber) = place_abs(absfiber);
+      let value : xlenbits = sign_extend(imm);
+      write_dst(lane, fiber, dst, value)
+    },
+    SYS64(sysop, absfiber, src1, csr) => {
+      let op = unsigned(sysop);
+      if op == 0 then handle_ecall()
+      else if op == 1 then handle_ebreak()
+      else if op == 22 then {
+        nextPC = tepc;
+        cursor = tcursor[7 .. 0]
+      } else if op == 3 then {
+        TLS = read_src(cursor_lane(), cursor_fiber(), src1)
+      } else if op == 23 then {
+        SP = read_src(cursor_lane(), cursor_fiber(), src1)
+      } else if op == 24 then {
+        LR = read_src(cursor_lane(), cursor_fiber(), src1)
+      } else if op == 4 then {
+        let (lane, fiber) = place_abs(absfiber);
+        let (legal, value) = csr_read(unsigned(csr));
+        if legal
+        then set_fiber(lane, fiber, value)
+        else raise_trap(0, 0x0000000000000000, cur_pc)
+      } else if op == 5 then {
+        let (lane, fiber) = place_abs(absfiber);
+        let value = read_src(lane, fiber, src1);
+        if csr_write(unsigned(csr), value)
+        then ()
+        else raise_trap(0, 0x0000000000000000, cur_pc)
+      } else not_implemented("FENCE (semantics deferred, O5)")
+    },
+    LDOP16(_, _, _, _) => not_implemented("LDOP16 descriptor/memory execution"),
+    STOP16(_, _, _)    => not_implemented("STOP16 descriptor/memory execution"),
+    LDOPX(_, _, _, _, _, _, _) =>
+      not_implemented("LDOP.X descriptor/memory execution"),
+    STOPX(_, _, _, _, _) =>
+      not_implemented("STOP.X descriptor/memory execution"),
+    FENCE32() => not_implemented("FENCE32 (semantics deferred, O5)"),
+    RR48(_, _, _, _, _) => not_implemented("RR48"),
+    RI48(_, _, _, _, _) => not_implemented("RI48"),
+    FP48(_, _, _, _, _, _) => not_implemented("FP48"),
+    RR3(_, _, _, _, _, _) => not_implemented("RR3 (FMA/SEL)"),
+    BRCMP(_, _, _, _, _) => not_implemented("BR.CMP"),
+    PFCONF(_, _, _, _, _, _, _) => not_implemented("PFCONF stream configuration"),
+    CALLX(_, _, _, _) => not_implemented("CALL.X"),
+    LDESC(_, _, _) => not_implemented("LDESC descriptor-stack load"),
+    _ => not_implemented("future ast clause")
+  }
+}

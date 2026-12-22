@@ -1,0 +1,46 @@
+/* Entry point and step loop. The Sail C runtime loads the ELF
+   named by -e and elf_entry() returns its entry point. Optional
+   per-instruction trace via DAGGER_TRACE=1 in the environment. */
+
+function step() -> unit = {
+  cur_pc = PC;
+  let insn = mem_read64(PC);
+  let instr = decode(insn);
+  if host_trace_enabled() then {
+    print_bits("pc = ", cur_pc);
+    print_int("  len = ", cur_len);
+    print_bits("  insn = ", insn)
+  } else ();
+  execute(instr);
+  PC = nextPC;
+  csr_instret = csr_instret + 0x0000000000000001;
+  csr_cycle = csr_cycle + 0x0000000000000001;
+  csr_time = csr_cycle   /* simulator ties time to cycle (S7.9) */
+}
+
+function main() -> unit = {
+  try {
+    reset_state(to_bits64(elf_entry()));
+    var steps : int = 0;
+    while halted == false {
+      if steps >= 10000000
+      then contract_breach("step limit exceeded (10000000)")
+      else step();
+      steps = steps + 1
+    };
+    host_exit(to_bits64(exit_code))
+  } catch {
+    Error_not_implemented(s) => {
+      print_endline(concat_str("dagger: not implemented: ", s));
+      host_exit(to_bits64(3))
+    },
+    Error_contract_breach(s) => {
+      print_endline(concat_str("dagger: contract breach: ", s));
+      host_exit(to_bits64(4))
+    },
+    Error_internal_error(s) => {
+      print_endline(concat_str("dagger: internal error: ", s));
+      host_exit(to_bits64(5))
+    }
+  }
+}
