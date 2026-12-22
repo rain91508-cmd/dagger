@@ -823,6 +823,82 @@ partitioner) is chosen only after the objective formulation
 and the cut-vs-k measurement above (D8); it is not pre-committed
 here.
 
+**Objective formulation (decided 2026-12-22, before measurement,
+per the D8 amendment).** The mechanism prices a multi-consumer
+value in three distinct parts, so the objective is a mixed
+hypergraph form, neither pure per-consumer directed nor pure
+net cost:
+
+- *Export term (per value, once)*: a value consumed on any lane
+  other than its producer lane must be exported to its producer
+  lane's hand 0 (DUAL/HAND payload 0). Hand-0 write bandwidth
+  and the 28-slot rotating window are the scarce resources, so
+  this is priced once per value regardless of consumer count:
+  1.0 instruction-equivalent.
+- *Per-consuming-lane term (capped)*: each consuming lane
+  either remote-reads per consumer (locality=1 operand; priced
+  0.5, covering the full-operand encoding pressure and the
+  cross-lane scoreboard wait) or imports once (one relay
+  instruction into a local hand, 1.0, after which reads are
+  local). The lane term is therefore
+  `min(1.0, 0.5 * consumers_on_lane)` — the import-once cap is
+  exactly where pure per-consumer pricing would overcharge and
+  pure net pricing would undercharge.
+- *Rematerialisation cap (per value)*: if the value is
+  rematerialisable (D12 scope) at clone cost `r`, the cut price
+  of the value is capped at `r` and the allocator recomputes on
+  the consuming lane instead of crossing lanes.
+- *Activity*: every term is multiplied by the segment activity
+  estimate `10^min(loop_depth,3)` (profile data when available
+  replaces the estimate). Within one segment activity is a
+  common factor; it decides whether a segment is worth
+  splitting at all and weights the aggregate metrics.
+- *Balance*: per-lane slack-weighted load, node weight
+  `latency * (2 - slack/(slack+4))` with
+  `slack = critical_path - (level + height)`, so critical-path
+  nodes weigh up to twice off-path nodes of equal latency.
+- *Scalarisation (the explicit tradeoff)*: minimise
+  `J = activity * (cut + lambda * max(0, max_load - mean_load))`
+  with `lambda = 0.5` instruction-equivalents per unit of
+  slack-weighted imbalance; sensitivity at lambda in
+  {0.25, 0.5, 1.0} is reported with the measurement. Reach
+  (remote distance <= 27 in the producer hand-0 window) is a
+  feasibility constraint on refinement moves and on the final
+  schedule, never a term in J.
+- *Partition unit*: the chain (fiber), which is the granularity
+  at which the allocator places compute; splitting a chain
+  would destroy chain-local fiber reads, the cheapest operand
+  form. Chainless nodes are pinned by mechanism (capture/
+  publish/branch to lane 0, the ABI mailbox lane; memory phases
+  follow their source value's lane, descriptors are fiber-less
+  and hands 13-15 global).
+
+**Pre-registered decision rule (2026-12-22, stated before any
+partitioner or cut-vs-k result).** Benchmarks: the
+`llvm/tests/alloc_metrics.py` corpus (same 15 files as the 4c
+record) plus directed wide-DAG tests (independent chains split
+across lanes, fork/join, remote read, rematerialise-vs-remote).
+Multi-lane ships as the default (2 lanes, D8) if and only if
+all of the following hold on that corpus: (1) every suite in
+the 4d test list is green allocated multi-lane, single-lane,
+and baseline, differentially identical on Sail, checked-contract
+clean; (2) corpus density regression versus the 4c record is at
+most +2% instructions and +2% bytes in total; (3) aggregate
+activity-weighted cut per activity-weighted node at k=2 is at
+most 0.10; (4) activity-weighted slack-load imbalance
+(max/mean over lanes, multi-lane segments) is at most 1.4;
+(5) remote reads per emitted instruction on the corpus are at
+most 0.05. If any condition fails, the default stays 1 lane
+with multi-lane opt-in by flag, and the failing condition is
+recorded in the stage record. Cut at k=4 is measured and
+reported (Rent-regime read: cut-fraction growth from k=2 to
+k=4) but does not change the D8 default. Partitioner
+sophistication: greedy graph-growing + FM refinement is the
+baseline; multilevel is considered only if best-of-8-restart FM
+improves aggregate activity-weighted cut by at least 20% over
+the single greedy+FM run, indicating local-minimum sensitivity
+that sophistication could actually buy back.
+
 ### 6.2 Prefetch streams (4e)
 
 Emission policy is ruled (D9): LDESC-first for regions,
@@ -864,6 +940,57 @@ streams could plausibly pay. Compiler obligations from
   plus emission-cost metrics; performance claims wait for a
   cycle model. This limitation is stated now so 4e is not
   oversold later.
+
+### 6.3 Future exploration: unknown-mode ratio (logged 2026-12-22)
+
+The 4c contract mode distribution over the corpus (94 user
+loads: unknown 79.8%, none 12.8%, guaranteed 7.4%, chained 0%)
+is high enough to name as a future exploration in its own
+right, separate from the 4d/4e stage sequence. Downgrade
+reasons at 4c: volatile=37, call/gap=30, no-proof=6, link=2.
+Hypotheses for the unknown mass, in expected order:
+
+- *Volatile/MMIO denominator*: over a third of the unknown
+  loads are volatile, where unknown is arguably the correct
+  floor and no proof attack applies; the ratio over
+  non-volatile loads is the honest headline and should be
+  reported alongside.
+- *Unknown-pointer loops*: string/memcpy shapes load through
+  pointers with no provenance, so no sole-producer or
+  class-disjointness proof exists in-function; chained mode
+  never fires on the corpus for this reason.
+- *Post-call downgrade*: loads after a call/gap lose their
+  producer proof (call/gap=30) even when the accessed object
+  is frame-private or otherwise provably untouched by the
+  callee.
+- *Loop-carried producers unproved*: MemoryPhi-style aligned
+  producers across joins and per-iteration STA regions
+  (ruling 78) downgrade loop-carried guaranteed/chained
+  proofs that a phi-aware producer identity could carry.
+- *Alias-class granularity*: may-alias components merge to
+  class 0 / overflow coarsely; finer component splitting
+  (field-sensitive, size-sensitive) could admit chained walks
+  that currently downgrade on link/class grounds.
+
+Candidate attacks, cheapest first: (1) report the
+non-volatile mode distribution and enlarge the corpus before
+optimising against 94 loads; (2) MemoryPhi aligned-producer
+proof across joins (producer identity through phi edges where
+every incoming edge names the same STA-relative producer);
+(3) restrict/noalias exploitation — IR `noalias`/`restrict`
+and TBAA metadata as provenance inputs to the component
+analysis, proof-grade only where the metadata semantics are
+contractual; (4) interprocedural summaries (callee
+may-write sets) to retire post-call downgrades for
+frame-private and summary-disjoint objects; (5) runtime
+versioning per D7(b) — guarded fast path with a checked
+producer identity — only if the static attacks leave a
+measured residue worth the code-size and guard cost. Metric
+to move: contract mode distribution (unknown share over
+non-volatile user loads) on a larger corpus, with downgrade
+reasons re-censused per attack; no attack ships on
+mode-distribution movement alone without checked-simulator
+cleanliness (D11).
 
 ## 7. Staged plan 4a–4e
 
