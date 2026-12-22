@@ -2041,6 +2041,165 @@ MEM_TESTS = [
     ("fence_trap", build_fence_trap),
 ]
 
+
+# --- Checked-simulator contract tests (D11, ruling 73) -------------
+# Run by the Makefile both unchecked and with
+# DAGGER_CHECK_CONTRACT=1. check_pass is contract-correct and must
+# exit 0 in both modes. Each check_bad_* program encodes a wrong
+# guaranteed/chained contract: unchecked it silently executes the
+# contract value (exit 77/78 where the program checks the true
+# value, exit 0 where the bytes coincide or the check is deferred
+# past the consumer); checked it must fail loudly with exit 5.
+
+def build_check_pass():
+    pat0 = 0xA7A6A5A4A3A2A1A0
+    pat80 = 0x5F5E5D5C5B5A5958
+    pat96 = 0x6F6E6D6C6B6A6968
+    p = Prog().setf0()
+    # Guaranteed partial coverage, named store sole producer:
+    # bytes 2-5 from the store, the rest from memory.
+    p.stop(W, 1).sta(DATA + 2).std(0x11223344)                    # pos 0
+    p.ldop(D, GUARANTEED).lda(DATA)
+    p.check_result(0, 0xA7A611223344A1A0, 201)
+    # Guaranteed dep distance with a newer non-covering store.
+    p.stop(D, 1, link=1).sta(DATA + 16).std(0xAAAA000000000001)   # pos 1
+    p.stop(D, 1, link=1).sta(DATA + 32).std(0xBBBB000000000002)   # pos 2
+    p.ldop(D, GUARANTEED, dep=1).lda(DATA + 16)
+    p.check_result(0, 0xAAAA000000000001, 202)
+    # Chained dual walk: class-1 D store shadowed on bytes 0-3 by
+    # a newer class-0 W store; the class-2 store does not alias.
+    p.stop(D, 1, link=1).sta(DATA + 48).std(0x1111111111111111)   # pos 3
+    p.stop(D, 2).sta(DATA + 64).std(0x2222222222222222)           # pos 4
+    p.stop(W, 0).sta(DATA + 48).std(0x33333333)                   # pos 5
+    p.ldop(D, CHAINED, dep=1).lda(DATA + 48)
+    p.check_result(0, 0x1111111133333333, 203)
+    # Chained walk exhausting both chains to live-in memory.
+    p.ldop(D, CHAINED, dep=2).lda(DATA + 80)
+    p.check_result(0, pat80, 204)
+    # Unknown and none are unaffected by checked mode.
+    p.ldop(D, UNKNOWN).lda(DATA + 48)
+    p.check_result(0, 0x1111111133333333, 205)
+    p.ldop(D, NONE).lda(DATA + 96)
+    p.check_result(0, pat96, 206)
+    # Deferred guaranteed check: an unrelated older store's phases
+    # are program-order after the consumer. Checked mode must not
+    # stall the consumer (no false readiness breach); the check
+    # completes when the address phase arrives.
+    p.stop(D, 1, link=3).sta(DATA + 112).std(0x4444000000000004)  # pos 6
+    p.stop(D, 2, link=3)                                          # pos 7
+    p.ldop(D, GUARANTEED, dep=1).lda(DATA + 112)
+    p.check_result(0, 0x4444000000000004, 207)
+    p.sta(DATA + 128).std(0x5555000000000005)
+    # Deferred chained check, same shape.
+    p.stop(D, 1, link=2).sta(DATA + 144).std(0x6666000000000006)  # pos 8
+    p.stop(D, 2, link=2)                                          # pos 9
+    p.ldop(D, CHAINED, dep=1).lda(DATA + 144)
+    p.check_result(0, 0x6666000000000006, 208)
+    p.sta(DATA + 160).std(0x7777000000000007)
+    p.exit_code(0)
+    return p.build(), make_data({0: pat0, 80: pat80, 96: pat96})
+
+
+def build_check_bad_guaranteed():
+    # Wrong dep distance: dep=1 names the older store, but the
+    # newer store is the true producer. Unchecked the load returns
+    # the named store's stale value and the true-value check exits
+    # 77; checked mode flags it (exit 5) before the consumer.
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1111000000000001)
+    p.stop(D, 1, link=1).sta(DATA).std(0x2222000000000002)
+    p.ldop(D, GUARANTEED, dep=1).lda(DATA)
+    p.check_result(0, 0x2222000000000002, 77)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_check_bad_guaranteed_claim():
+    # False sole-producer claim with coinciding bytes: both stores
+    # write the same value, so unchecked execution is value-correct
+    # (exit 0), but the named store is not the producer. Checked
+    # mode flags the claim itself (exit 5).
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1111000000000001)
+    p.stop(D, 1, link=1).sta(DATA).std(0x1111000000000001)
+    p.ldop(D, GUARANTEED, dep=1).lda(DATA)
+    p.check_result(0, 0x1111000000000001, 77)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_check_bad_chained():
+    # Wrong alias class: the producing store is class 2, the load
+    # walks class 1 union 0 and misses it. Unchecked the load
+    # returns the class-1 value and the true-value check exits 78;
+    # checked mode flags the incomplete walk (exit 5).
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1111000000000001)
+    p.stop(D, 2).sta(DATA).std(0x2222000000000002)
+    p.ldop(D, CHAINED, dep=1).lda(DATA)
+    p.check_result(0, 0x2222000000000002, 78)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_check_bad_chained_claim():
+    # Incomplete walk with coinciding bytes: the missed class-2
+    # producer wrote the same value, so unchecked execution is
+    # value-correct (exit 0); checked mode flags the walk (exit 5).
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1111000000000001)
+    p.stop(D, 2).sta(DATA).std(0x1111000000000001)
+    p.ldop(D, CHAINED, dep=1).lda(DATA)
+    p.check_result(0, 0x1111000000000001, 78)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_check_bad_deferred():
+    # Wrong guaranteed contract whose check is deferred past the
+    # consumer by an unrelated older store's late address phase.
+    # The consumer accepts the contract (stale) value, so unchecked
+    # exits 0; checked mode flags it when the phase arrives,
+    # before the exit ECALL.
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1111000000000001)                # pos 0
+    p.stop(D, 1, link=1).sta(DATA).std(0x2222000000000002)        # pos 1
+    p.stop(D, 2)                                                  # pos 2
+    p.ldop(D, GUARANTEED, dep=2).lda(DATA)
+    p.check_result(0, 0x1111000000000001, 79)
+    p.sta(DATA + 64).std(0x3333000000000003)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+
+def build_check_bad_overwritten():
+    # False sole-producer claim whose true producer has been
+    # overwritten in the 64-deep STA ring: pos 0 produces DATA,
+    # 64 intervening stores to DATA+64 push it out of the ring,
+    # and dep=63 names a non-covering store. Unchecked the load
+    # reads the committed value from memory and exits 0; checked
+    # mode judges the producer by history identity and flags it.
+    p = Prog().setf0()
+    p.stop(D, 1).sta(DATA).std(0x1111000000000001)                # pos 0
+    for i in range(64):
+        p.stop(D, 1, link=1).sta(DATA + 64).std(i)                # pos 1..64
+    p.ldop(D, GUARANTEED, dep=63).lda(DATA)
+    p.check_result(0, 0x1111000000000001, 80)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+CHECK_TESTS = [
+    ("check_pass", build_check_pass),
+    ("check_bad_guaranteed", build_check_bad_guaranteed),
+    ("check_bad_guaranteed_claim", build_check_bad_guaranteed_claim),
+    ("check_bad_chained", build_check_bad_chained),
+    ("check_bad_chained_claim", build_check_bad_chained_claim),
+    ("check_bad_deferred", build_check_bad_deferred),
+    ("check_bad_overwritten", build_check_bad_overwritten),
+]
+
 DATA = 0x20000
 
 
@@ -2116,7 +2275,8 @@ def main():
             ("stream_overflow_limit", build_stream_overflow_limit)]:
         write_elf(os.path.join(here, name + ".elf"), builder())
     names = []
-    for name, builder in MEM_TESTS + CORE_TESTS + FP_TESTS + STREAM_TESTS:
+    for name, builder in (MEM_TESTS + CORE_TESTS + FP_TESTS
+                          + STREAM_TESTS + CHECK_TESTS):
         code, data = builder()
         write_elf(os.path.join(here, name + ".elf"), code, data)
         names.append(name + ".elf")

@@ -39,6 +39,14 @@ MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
 CORE_PASS := rr48_ri48 m_ext brcmp_callx
 FP_PASS := fp_arith fp_flags fp_cvt fp_chain
 STREAM_PASS := stream_basic stream_stack stream_trap
+# Checked-simulator contract tests (D11): check_pass must pass in
+# both modes; each check_bad_* must silently execute unchecked
+# and fail with the distinct checked-contract exit 5 under
+# DAGGER_CHECK_CONTRACT=1.
+CHECK_TESTS := check_pass check_bad_guaranteed \
+               check_bad_guaranteed_claim check_bad_chained \
+               check_bad_chained_claim check_bad_deferred \
+               check_bad_overwritten
 TEST_ELFS := tests/test.elf tests/illegal.elf \
              $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS) $(CORE_PASS) $(FP_PASS) $(STREAM_PASS))) \
              tests/mem_fault_load.elf tests/mem_fault_store.elf \
@@ -50,7 +58,8 @@ TEST_ELFS := tests/test.elf tests/illegal.elf \
              tests/illegal_fp_chain.elf tests/illegal_frm.elf \
              tests/stream_breach_gran.elf tests/stream_breach_invalid.elf \
              tests/stream_breach_unconf.elf tests/stream_breach_pop.elf \
-             tests/stream_overflow_reset.elf tests/stream_overflow_limit.elf
+             tests/stream_overflow_reset.elf tests/stream_overflow_limit.elf \
+             $(addprefix tests/,$(addsuffix .elf,$(CHECK_TESTS)))
 
 all: dagger-sim
 
@@ -137,6 +146,88 @@ test: dagger-sim $(TEST_ELFS)
 	echo "$$out" | grep -q "tcause = 5" || { echo "FAIL: stream_overflow_limit.elf no tcause=5 report"; exit 1; }; \
 	echo "$$out" | grep -q "tfaddr = 0x00000000000206F0" || { echo "FAIL: stream_overflow_limit.elf tfaddr is not the attempted pfsp"; exit 1; }; \
 	echo "PASS: stream_overflow_limit.elf (descriptor-stack overflow below pflimit, exit $$rc)"
+
+	@out="$$(./dagger-sim -e tests/check_pass.elf 2>&1)"; rc=$$?; \
+	if [ -n "$$out" ]; then echo "$$out"; fi; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: check_pass.elf unchecked exit $$rc"; exit 1; fi; \
+	echo "PASS: check_pass.elf (unchecked)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_pass.elf 2>&1)"; rc=$$?; \
+	if [ -n "$$out" ]; then echo "$$out"; fi; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: check_pass.elf checked exit $$rc"; exit 1; fi; \
+	echo "PASS: check_pass.elf (checked full-CAM, incl. deferred checks)"
+	@for t in mem_guaranteed mem_reuse mem_prefetch ambig_core; do \
+		out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
+		if [ -n "$$out" ]; then echo "$$out"; fi; \
+		if [ $$rc -ne 0 ]; then echo "FAIL: $$t.elf checked exit $$rc"; exit 1; fi; \
+		echo "PASS: $$t.elf (checked full-CAM)"; \
+	done
+	@out="$$(./dagger-sim -e tests/check_bad_guaranteed.elf 2>&1)"; rc=$$?; \
+	if [ $$rc -ne 77 ]; then echo "FAIL: check_bad_guaranteed.elf unchecked exit $$rc, want 77 (silent wrong value)"; exit 1; fi; \
+	echo "PASS: check_bad_guaranteed.elf (unchecked silently wrong, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_bad_guaranteed.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: check_bad_guaranteed.elf checked exit $$rc, want 5"; exit 1; fi; \
+	echo "$$out" | grep -q "checked contract failure" || { echo "FAIL: check_bad_guaranteed.elf no checked-failure report"; exit 1; }; \
+	echo "$$out" | grep -q "mode = guaranteed" || { echo "FAIL: check_bad_guaranteed.elf report does not name guaranteed mode"; exit 1; }; \
+	echo "PASS: check_bad_guaranteed.elf (checked catches wrong dep, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/check_bad_guaranteed_claim.elf 2>&1)"; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: check_bad_guaranteed_claim.elf unchecked exit $$rc, want 0 (bytes coincide)"; exit 1; fi; \
+	echo "PASS: check_bad_guaranteed_claim.elf (unchecked value-correct, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_bad_guaranteed_claim.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: check_bad_guaranteed_claim.elf checked exit $$rc, want 5"; exit 1; fi; \
+	echo "$$out" | grep -q "mode = guaranteed" || { echo "FAIL: check_bad_guaranteed_claim.elf report does not name guaranteed mode"; exit 1; }; \
+	echo "PASS: check_bad_guaranteed_claim.elf (checked catches false sole-producer claim, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/check_bad_chained.elf 2>&1)"; rc=$$?; \
+	if [ $$rc -ne 78 ]; then echo "FAIL: check_bad_chained.elf unchecked exit $$rc, want 78 (silent wrong value)"; exit 1; fi; \
+	echo "PASS: check_bad_chained.elf (unchecked silently wrong, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_bad_chained.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: check_bad_chained.elf checked exit $$rc, want 5"; exit 1; fi; \
+	echo "$$out" | grep -q "mode = chained" || { echo "FAIL: check_bad_chained.elf report does not name chained mode"; exit 1; }; \
+	echo "PASS: check_bad_chained.elf (checked catches wrong class, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/check_bad_chained_claim.elf 2>&1)"; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: check_bad_chained_claim.elf unchecked exit $$rc, want 0 (bytes coincide)"; exit 1; fi; \
+	echo "PASS: check_bad_chained_claim.elf (unchecked value-correct, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_bad_chained_claim.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: check_bad_chained_claim.elf checked exit $$rc, want 5"; exit 1; fi; \
+	echo "$$out" | grep -q "mode = chained" || { echo "FAIL: check_bad_chained_claim.elf report does not name chained mode"; exit 1; }; \
+	echo "PASS: check_bad_chained_claim.elf (checked catches incomplete walk, exit $$rc)"
+	@out="$$(./dagger-sim -e tests/check_bad_deferred.elf 2>&1)"; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: check_bad_deferred.elf unchecked exit $$rc, want 0 (stale value accepted)"; exit 1; fi; \
+	echo "PASS: check_bad_deferred.elf (unchecked silently wrong, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_bad_deferred.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: check_bad_deferred.elf checked exit $$rc, want 5"; exit 1; fi; \
+	echo "$$out" | grep -q "mode = guaranteed" || { echo "FAIL: check_bad_deferred.elf report does not name guaranteed mode"; exit 1; }; \
+	echo "PASS: check_bad_deferred.elf (checked catches deferred, exit $$rc)"
+
+	@# mem_chained/mem_cond are contract-mechanics tests, not
+	@# contract-valid programs: mem_chained's class-0-only load and
+	@# mem_cond's guaranteed load naming PAD nulls over older
+	@# producers return correct bytes only because those producers
+	@# already committed to memory. Checked mode must flag both
+	@# false claims (producer identity, bytes equal), exit 5.
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/mem_chained.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: mem_chained.elf checked exit $$rc, want 5 (false class-0 claim)"; exit 1; fi; \
+	echo "$$out" | grep -q "mode = chained" || { echo "FAIL: mem_chained.elf checked report does not name chained mode"; exit 1; }; \
+	echo "PASS: mem_chained.elf (checked flags false class-0 claim, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/mem_cond.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: mem_cond.elf checked exit $$rc, want 5 (false null-producer claim)"; exit 1; fi; \
+	echo "$$out" | grep -q "mode = guaranteed" || { echo "FAIL: mem_cond.elf checked report does not name guaranteed mode"; exit 1; }; \
+	echo "PASS: mem_cond.elf (checked flags false null-producer claim, exit $$rc)"
+
+	@out="$$(./dagger-sim -e tests/check_bad_overwritten.elf 2>&1)"; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: check_bad_overwritten.elf unchecked exit $$rc, want 0 (committed value)"; exit 1; fi; \
+	echo "PASS: check_bad_overwritten.elf (unchecked value-correct, exit $$rc)"
+	@out="$$(DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_bad_overwritten.elf 2>&1)"; rc=$$?; \
+	echo "$$out"; \
+	if [ $$rc -ne 5 ]; then echo "FAIL: check_bad_overwritten.elf checked exit $$rc, want 5"; exit 1; fi; \
+	echo "$$out" | grep -q "true_producer = 0" || { echo "FAIL: check_bad_overwritten.elf report does not name overwritten producer"; exit 1; }; \
+	echo "PASS: check_bad_overwritten.elf (checked catches overwritten producer, exit $$rc)"
 
 clean:
 	rm -f dagger.c dagger.h dagger-sim tests/*.elf

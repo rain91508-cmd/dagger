@@ -48,6 +48,8 @@ make              # typecheck, generate C, build ./dagger-sim
 make test         # build and run the hand-encoded tests
 ./dagger-sim -e tests/test.elf
 DAGGER_TRACE=1 ./dagger-sim -e tests/test.elf   # per-instruction trace
+DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_pass.elf
+# checked-simulator full-CAM contract verification (below)
 ```
 
 The C emulator is linked manually against the Sail runtime
@@ -71,11 +73,11 @@ test ELFs) are git-ignored.
 | `types.sail` | parameters (`nlanes`, default 4, encoding max 8), LSQ/stream entry types, model exceptions |
 | `state.sail` | architectural state inventory and operand read semantics |
 | `platform.sail` | memory interface, trap entry, ECALL simulator syscalls |
-| `memory.sail` | descriptor allocation, phase binding, contract resolution, store commit, descriptor retire/fault delivery, destination writes, stream descriptors + descriptor stack (PFCONF/LDESC/PUSH/POP, trigger, spill/refill) |
+| `memory.sail` | descriptor allocation, phase binding, contract resolution, store commit, descriptor retire/fault delivery, destination writes, stream descriptors + descriptor stack (PFCONF/LDESC/PUSH/POP, trigger, spill/refill), checked-simulator full-CAM contract verification |
 | `decode.sail` | parcel-length decode, AST, field extraction, illegal-encoding checks |
 | `fp.sail` | FP48/RR3 semantics over Berkeley SoftFloat foreign calls |
 | `execute.sail` | execute semantics for every defined encoding (exhaustive match, no stubs) |
-| `platform.c` | host hooks: putchar, exit, trace flag |
+| `platform.c` | host hooks: putchar, exit, trace and checked-contract environment flags |
 | `softfloat.c` / `fp_foreign.h` | SoftFloat wrappers and their C prototypes |
 | `main.sail` | reset, fetch/decode/execute step loop |
 | `tests/make_test.py` | hand encoder + ELF writer for the test programs |
@@ -169,6 +171,83 @@ phase/contract inputs must be program-order before the consumer /
 ECALL, where hardware would stall. Sizes B/H/W/D and kinds
 sign-extend / zero-extend / FP bit pattern are implemented; store
 data truncates to the access size, little-endian.
+
+## Checked-simulator contract verification
+
+`DAGGER_CHECK_CONTRACT=1` enables the checked-simulator mode
+ruled by D11 (`docs/design/phase4-allocation.md` §5.2/§8):
+simulation-only full-CAM verification of guaranteed and chained
+loads, landed before guaranteed mode is default-on in the
+compiler (stage 4c). It is off by default; unset, empty, or `0`
+disables it, and with it off no verification state is written or
+read and behaviour is unchanged. Semantics are pinned by
+ambiguity ruling 73.
+
+For every guaranteed/chained load, at contract resolution the
+model records a check obligation: descriptor PC, mode, address,
+size, anchor, dep/class and frontier snapshots, the raw bytes
+the contract delivered, and the memory image at resolution. The
+check then independently computes, per load byte, the true
+producer — the newest non-null, non-faulting store at STA
+position ≤ anchor covering that byte, or memory if there is
+none — by scanning the full STA history newest-first (a
+simulation-only history of every store descriptor and phase, so
+producers already overwritten in the 64-deep STA ring are judged
+by identity, not by the committed memory image alone). The true
+raw bytes are the producers' bytes merged over the captured
+memory image, the same base the contract resolution read. The
+contract producer per byte is the named store (`anchor - dep`)
+on the bytes it covers and memory elsewhere for guaranteed (a
+named PAD null pair, or a position before the first store,
+covers nothing), and the newest covering store the
+`k ∪ 0` merge-walk reaches, or memory where both chains
+exhaust, for chained. A chain walk reaching a wrong-class entry
+is also a failure.
+
+The check fails if any byte's true producer differs from its
+contract producer **or** the delivered raw bytes differ from the
+true raw bytes. A false sole-producer or walk-completeness claim
+is therefore flagged even when the bytes coincide — the claim is
+the compiler's proof obligation (D7: guaranteed on static proof
+only), not the value. Stores shadowed on every byte they cover
+by a newer producer violate neither claim. Unknown loads (drain
+to anchor by construction) and none loads (live-on-entry claim
+outside D11's scope) are not checked.
+
+Completion is deferred, never blocking: the check runs at
+resolution if every older store that could produce a byte
+already has its phases — the usual case, so failure fires before
+any consumer — and otherwise at the earliest progress cascade
+where those phases have arrived, so an unrelated older store
+whose phase is program-order after the consumer does not add a
+false sequential-readiness breach (ruling 16) to a correct
+program. A wrong value may be consumed internally before a
+deferred check fires, but completion is no later than the ECALL
+drain, so failure precedes any ECALL effect or successful exit.
+A check still incompletable at a trap halt (phases the trap
+squashed) does not mask the trap report.
+
+Failure is loud and distinct: a report naming mode, descriptor
+PC, address, size, anchor, dep or class/frontiers, expected
+(full-CAM) vs actual (contract) raw bytes, first mismatch byte,
+and true vs contract producer STA positions (-1 = memory),
+then exit code **5** — distinct from contract breach (4) and
+trap halt (128 + cause). Checked-mode capacities are flagged
+as contract breaches with checked-specific messages: 65,536 STA
+positions of store history and 1,024 simultaneously pending
+checks.
+
+Two existing mechanics tests are not contract-valid programs and
+are expected to flag under checked mode (asserted in
+`make test`): `mem_chained.elf`'s class-0-only load, whose
+bytes 4–7 are produced by a class-1 store the walk never
+visits, and `mem_cond.elf`'s final guaranteed load naming PAD
+nulls over older producers. Both return correct bytes unchecked
+only because the producers already committed to memory — exactly
+the silent-corruption shape checked mode exists to catch.
+Contract-valid existing programs (`mem_guaranteed`, `mem_reuse`,
+`mem_prefetch`, `ambig_core`, and every non-contract test) pass
+checked with unchanged exit codes.
 
 ## Streams and the descriptor stack
 
@@ -280,7 +359,9 @@ illegal. The items below are the complete remainder — sequential-
 model limitations and implementation-defined policies, not
 unimplemented instructions. Contract-breach flags (exit 4) mark
 exactly the compiler-contract violations and the model-limitation
-cases named here, never a defined encoding the model cannot run.
+cases named here, never a defined encoding the model cannot run;
+checked-contract failures (exit 5, checked mode only) mark false
+guaranteed/chained claims against full-CAM semantics.
 
 - **Speculation / checkpoint squash (ruling 16).** No speculation
   or checkpointing: trap entry does not roll back younger
@@ -324,6 +405,11 @@ cases named here, never a defined encoding the model cannot run.
   (known-zero depth, ruling 25) and otherwise executes the
   mechanical refill, so an unbalanced POP's hint garbage is
   observable here exactly as unspecified state.
+- **Checked-simulator capacities (ruling 73).** Checked mode
+  only: store history is bounded at 65,536 STA positions and
+  pending checks at 1,024, flagged loudly on overflow; a check
+  incompletable at a trap halt does not mask the trap. Neither
+  bound is architectural and neither applies unchecked.
 - **FENCE / ordering (O5, ruling 30).** Not a limitation of the
   model but of v1: FENCE32 and SYS64 FENCE are reserved and
   trap illegal until the memory model (with O4 atomics) defines
@@ -458,6 +544,33 @@ and exact output where a program prints.
   (rulings 4, 3, 8). `fetch_odd.elf`: fetch fault cause 6,
   exit 134 (ruling 7).
 
+- `check_pass.elf`: contract-correct guaranteed (partial
+  sole-producer merge, dep distance past a non-covering store),
+  chained (dual-walk shadowing, exhaust to memory), unknown and
+  none loads, plus deferred guaranteed/chained checks whose
+  unrelated older store phases arrive after the consumer; exit 0
+  unchecked and checked.
+- `check_bad_guaranteed.elf` / `check_bad_chained.elf`: wrong
+  dep distance / wrong alias class missing the true producer.
+  Unchecked the load silently returns the stale contract value
+  and the in-program true-value check exits 77/78; checked mode
+  flags it with exit 5 before the consumer.
+- `check_bad_guaranteed_claim.elf` /
+  `check_bad_chained_claim.elf`: false sole-producer /
+  incomplete-walk claims whose bytes coincide with the true
+  value; unchecked exit 0, checked exit 5 on producer identity.
+- `check_bad_deferred.elf`: wrong guaranteed contract deferred
+  past the consumer by an unrelated older store's late phase;
+  unchecked exit 0 (stale value accepted), checked exit 5 when
+  the phase arrives, before the exit ECALL.
+- `check_bad_overwritten.elf`: false sole-producer claim whose
+  true producer was overwritten in the 64-deep STA ring by 64
+  intervening stores; unchecked exit 0 (committed value read
+  from memory), checked exit 5 by history identity.
+- `mem_chained.elf` / `mem_cond.elf` under checked mode: exit 5
+  (false class-0 / null-producer claims in the mechanics tests;
+  see "Checked-simulator contract verification").
+
 The ELF `e_machine` is EM_DAGGER 0xDA66, a provisional private-use
 value (ambiguity ruling 32); the Sail runtime loader ignores it. Memory tests
 use a second PT_LOAD data segment at 0x20000 for initial patterns.
@@ -474,8 +587,10 @@ degree-1 watermark policy; invalid/unconfigured stream use and
 granularity mismatch as flagged contract violations; POP
 underflow; boundary coherence; spill/refill faults and forged
 images; overflow underflow and LDESC trap state) during the
-streams + descriptor-stack execute completion, and ruling 30
-(FENCE traps illegal in v1) during the final leftovers sweep;
+streams + descriptor-stack execute completion, ruling 30
+(FENCE traps illegal in v1) during the final leftovers sweep,
+and ruling 73 (checked-simulator full-CAM contract
+verification, D11) during Phase 4 stage 4c part 1;
 see `docs/design/ambiguity-rulings.md` for alternatives, choice,
 and rationale per item, and `isa-encoding.md` for the pins. The
 model is aligned to every ruling (behaviour flips: FIBER payload
@@ -488,9 +603,10 @@ ambiguity markers remain in the source.
 handler: simulator syscalls write = 64, exit = 93, unknown
 publishes -38 (ENOSYS), using the S7.12 mailbox transport.
 No-handler trap: report and halt with exit 128 + cause.
-Contract breach exit 4 (the only model-internal failure; there
-is no not-implemented exit), step limit 10,000,000 (reported as
-a breach). ELF `e_machine` = 0xDA66
+Contract breach exit 4 (there is no not-implemented exit),
+checked-contract failure exit 5 under `DAGGER_CHECK_CONTRACT=1`
+(ruling 73), step limit 10,000,000 (reported as a breach).
+ELF `e_machine` = 0xDA66
 (EM_DAGGER provisional private value, ruling 32; loader ignores it). Trace via
 `DAGGER_TRACE=1`. Platform memory map (ruling 12): only address 0
 faults, every other address is cacheable RAM, unaligned accesses

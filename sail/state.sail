@@ -95,6 +95,23 @@ register tcursor : xlenbits
 register halted    : bool
 register exit_code : int
 
+/* Checked-simulator verification (D11, ruling 73), simulation
+   only. check_contract_enabled is latched from the environment in
+   main() before the first step; when false the history and check
+   queue are never written or read and behaviour is unchanged.
+   Capacities are checked-mode limitations, flagged loudly on
+   overflow (memory.sail): 65536 STA positions of history, 1024
+   simultaneously pending checks. The producer vectors are scratch
+   for one check evaluation (per load byte, STA position or -1 for
+   memory). */
+register check_contract_enabled : bool
+register store_hist   : vector(65536, store_hist_entry)
+register check_queue  : vector(1024, contract_check_entry)
+register check_W      : int   /* checks ever created */
+register check_pending : int  /* checks awaiting older phases */
+register check_true_prod     : vector(8, int)
+register check_contract_prod : vector(8, int)
+
 function hand_depth(hand : int) -> int =
   if hand == 0 then 28 else 32
 
@@ -232,6 +249,22 @@ function default_lsq_entry() -> lsq_entry =
     fault_addr = 0x0000000000000000, desc_cursor = 0x00
   }
 
+function default_store_hist_entry() -> store_hist_entry =
+  struct {
+    valid = false, is_null = false, fault = false,
+    addr_arrived = false, data_arrived = false,
+    size = 0b00, class_id = 0b0000, link = 0,
+    addr = 0x0000000000000000, data = 0x0000000000000000
+  }
+
+function default_contract_check_entry() -> contract_check_entry =
+  struct {
+    pending = false, desc_pc = 0x0000000000000000,
+    mode = 0b00, size = 0b00, addr = 0x0000000000000000,
+    anchor = -1, dep = 0b000000, frontier_k = -1, frontier_0 = -1,
+    contract_raw = 0x0000000000000000, mem_raw = 0x0000000000000000
+  }
+
 function default_stream_desc() -> stream_desc =
   struct {
     valid = false, form = 0b00, base = 0x0000000000000000,
@@ -291,7 +324,20 @@ function reset_state(entry : xlenbits) -> unit = {
   tvec = 0x0000000000000000;
   tcursor = 0x0000000000000000;
   halted = false;
-  exit_code = 0
+  exit_code = 0;
+  check_contract_enabled = false;
+  foreach (i from 0 to 65535) {
+    store_hist[i] = default_store_hist_entry()
+  };
+  foreach (i from 0 to 1023) {
+    check_queue[i] = default_contract_check_entry()
+  };
+  check_W = 0;
+  check_pending = 0;
+  foreach (i from 0 to 7) {
+    check_true_prod[i] = -1;
+    check_contract_prod[i] = -1
+  }
 }
 
 /* Precise trap entry (S7.11): write trap CSRs, save cursor,

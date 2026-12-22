@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "sail.h"
 
@@ -24,4 +25,16 @@ bool dagger_trace_enabled(unit u)
 {
   (void)u;
   return getenv("DAGGER_TRACE") != NULL;
+}
+
+/* Checked-simulator full-CAM contract verification (D11):
+   DAGGER_CHECK_CONTRACT=1 enables. Unlike DAGGER_TRACE presence,
+   an explicit 0 (or empty) disables, so scripts can force the
+   mode off (ambiguity ruling 73). */
+bool dagger_check_contract_enabled(unit u)
+{
+  const char *v;
+  (void)u;
+  v = getenv("DAGGER_CHECK_CONTRACT");
+  return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
 }

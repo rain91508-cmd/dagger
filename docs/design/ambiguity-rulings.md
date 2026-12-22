@@ -32,6 +32,10 @@ evaluations under the same instruction; they are toolchain/platform
 conventions, not ISA, with ruling 36 (ABI v1) load-bearing for
 every compiled object.
 
+Ruling 73 was added 2026-12-22 during Phase 4 stage 4c part 1
+(checked-simulator mode, D11), under the same instruction; it is
+a simulator convention, not ISA.
+
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
 (contract violations detectable or harmless); compiler/hardware
@@ -1687,3 +1691,63 @@ Alternatives: working around each in the scheduler — rejected in
 every case: these are encoding/liveness truths, and the checkers
 exist to catch exactly this class; fixing the model the checker
 verifies against would have hidden the next instance.
+
+### 73. Checked-simulator full-CAM contract verification (D11)
+
+**Choice: `DAGGER_CHECK_CONTRACT=1` (unset/empty/`0` disables)
+enables simulation-only verification of every guaranteed/chained
+load against full-CAM semantics, with producer-identity
+comparison, deferred completion, and a distinct exit 5 on
+failure. Per load byte the true producer is the newest non-null,
+non-faulting store at STA position ≤ anchor covering that byte,
+or memory; the contract producer is the named store on the bytes
+it covers (guaranteed; PAD null / before-first-store covers
+nothing) or the newest covering store the `k ∪ 0` merge-walk
+reaches (chained), or memory. The check fails if any byte's
+producer identity differs or the delivered raw bytes differ from
+the true raw bytes (producers merged over the memory image
+captured at resolution, the base contract resolution read), and
+if the walk reaches a wrong-class entry. Stores shadowed on
+every byte they cover violate neither claim. The obligation is
+recorded at resolution and completes at the earliest cascade
+where every older store that could produce a byte has its
+phases — usually at resolution, before the consumer, otherwise
+deferred past it, and no later than the ECALL drain. A full STA
+history (65,536 positions) and pending-check queue (1,024) are
+simulation-only state, populated only when enabled; overflow is
+a loud checked-specific contract breach. Unknown and none loads
+are not checked. The failure report names mode, descriptor PC,
+address, size, anchor, dep or class/frontiers, expected vs
+actual raw bytes, first mismatch byte, and true vs contract
+producer positions. Platform convention, recorded in
+`sail/README.md`; no ISA change.**
+
+Alternatives: (a) value-only comparison — rejected: a false
+sole-producer/walk claim whose bytes coincide (same-value
+producer, or producer already committed to memory) is exactly
+the proof failure D7/D11 exist to catch before guaranteed mode
+is default-on; the existing `mem_chained` class-0 load and
+`mem_cond` null-naming guaranteed load are this shape and now
+flag under checked mode while passing unchecked. (b) Blocking
+resolution until all older phases arrive — rejected: an
+unrelated older store's phase program-order after the consumer
+is contract-correct (phase order is ordinal, §5.1), and blocking
+would turn it into a false sequential-readiness breach
+(ruling 16) in the very compiler output checked mode must
+validate; deferred completion keeps failure before any ECALL
+effect or successful exit. (c) Scanning only the live 64-deep
+STA ring — rejected: an overwritten producer's identity is lost
+and its bytes in committed memory make false claims
+undetectable, defeating (a); the bounded history is the price,
+flagged loudly past 65,536 STA positions. (d) Reusing contract
+breach exit 4 — rejected: a wrong contract must not be confused
+with a sequential-model limitation; exit 5 is distinct from
+breach (4) and trap halt (128 + cause). (e) Presence-only env
+flag like `DAGGER_TRACE` — rejected for this flag: scripts must
+be able to force the mode off with `=0`. (f) Checking none loads
+too — deferred: D11 scopes guaranteed/chained, where the silent
+corruption risk concentrates; none's live-on-entry claim is the
+same proof standard (§5.2) and can join later without changing
+the mechanism. A check incompletable at a trap halt (phases the
+trap squashed) does not mask the trap report; reopen if a
+handler-resume flow needs the verdict.

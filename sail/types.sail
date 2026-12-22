@@ -30,7 +30,12 @@ type dstbits  = bits(6)    /* destination field, S1.3 */
    There is no not-implemented exception: every defined encoding
    executes and every reserved encoding traps (ruling 30). */
 union exception = {
-  Error_contract_breach : string
+  Error_contract_breach : string,
+  /* Checked-simulator full-CAM verification failure (D11,
+     ambiguity ruling 73): simulation-only, distinct from a
+     contract breach so a wrong guaranteed/chained contract is
+     never confused with a sequential-model limitation. */
+  Error_checked_contract : string
 }
 
 val contract_breach : forall ('a : Type). string -> 'a
@@ -74,6 +79,42 @@ struct lsq_entry = {
   retired      : bool,      /* descriptor retire pointer has passed it */
   fault_addr   : xlenbits,
   desc_cursor  : bits(8)    /* cursor at descriptor allocation (tcursor) */
+}
+
+/* Checked-simulator state (D11, ruling 73). Simulation-only:
+   populated only when DAGGER_CHECK_CONTRACT enables checked mode,
+   never read by architectural semantics. store_hist_entry is the
+   full STA history (the 64-deep STA ring forgets committed
+   producers whose identity the sole-producer / walk-completeness
+   claim still turns on); contract_check_entry is one deferred
+   verification obligation for a resolved guaranteed/chained load,
+   completed once every older store that could produce a byte has
+   its phases. */
+struct store_hist_entry = {
+  valid        : bool,
+  is_null      : bool,      /* PAD 14 null pair: non-producer */
+  fault        : bool,      /* faulting store: never commits */
+  addr_arrived : bool,
+  data_arrived : bool,
+  size         : bits(2),
+  class_id     : bits(4),
+  link         : int,
+  addr         : xlenbits,
+  data         : xlenbits
+}
+
+struct contract_check_entry = {
+  pending      : bool,
+  desc_pc      : xlenbits,
+  mode         : bits(2),   /* 0b10 guaranteed, 0b11 chained */
+  size         : bits(2),
+  addr         : xlenbits,
+  anchor       : int,
+  dep          : bits(6),   /* guaranteed dep / chained class */
+  frontier_k   : int,
+  frontier_0   : int,
+  contract_raw : xlenbits,  /* raw bytes the contract delivered */
+  mem_raw      : xlenbits   /* memory image at resolution */
 }
 
 /* Stream-descriptor window entry (S7.7 configured state + S7.10

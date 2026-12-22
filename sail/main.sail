@@ -33,6 +33,7 @@ function step() -> unit = {
 function main() -> unit = {
   try {
     reset_state(to_bits64(elf_entry()));
+    check_contract_enabled = host_check_contract_enabled();
     var steps : int = 0;
     while halted == false {
       if steps >= 10000000
@@ -40,11 +41,21 @@ function main() -> unit = {
       else step();
       steps = steps + 1
     };
+    /* A completable checked-contract obligation fires even on a
+       trap-halt exit path; an incompletable one (phases the trap
+       squashed) does not mask the trap report. ECALL exits are
+       already gated by the drain in drain_memory(). */
+    evaluate_pending_checks();
     host_exit(to_bits64(exit_code))
   } catch {
     Error_contract_breach(s) => {
       print_endline(concat_str("dagger: contract breach: ", s));
       host_exit(to_bits64(4))
+    },
+    Error_checked_contract(s) => {
+      print_endline(concat_str(
+        "dagger: checked contract failure: ", s));
+      host_exit(to_bits64(5))
     }
   }
 }

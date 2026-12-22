@@ -26,6 +26,10 @@ val host_exit = impure { c: "dagger_exit", _: "dagger_exit" }
   : bits(64) -> unit
 val host_trace_enabled = impure { c: "dagger_trace_enabled", _: "dagger_trace_enabled" }
   : unit -> bool
+val host_check_contract_enabled
+  = impure { c: "dagger_check_contract_enabled",
+             _: "dagger_check_contract_enabled" }
+  : unit -> bool
 
 function mem_read8(addr : xlenbits) -> bits(8) =
   __read_mem(Read_plain, 64, addr, 1)

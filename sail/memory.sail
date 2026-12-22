@@ -363,6 +363,86 @@ function pop_window(n : int) -> unit = {
   refill_window()
 }
 
+/* Checked-mode store-history recording (evaluation is below,
+   after the coverage helpers; recording hooks sit with the
+   allocation/phase paths they mirror). */
+function hist_as_lsq(h : store_hist_entry) -> lsq_entry =
+  {default_lsq_entry() with
+    size = h.size, class_id = h.class_id, link = h.link,
+    addr = h.addr, data = h.data}
+
+/* Indexed accessors: Sail range-checks vector indices from the
+   assert on an immutable argument, not on a mutated loop var. */
+function get_hist(pos : int) -> store_hist_entry = {
+  assert (0 <= pos & pos < 65536);
+  store_hist[pos]
+}
+function set_hist(pos : int, h : store_hist_entry) -> unit = {
+  assert (0 <= pos & pos < 65536);
+  store_hist[pos] = h
+}
+function set_true_prod(i : int, pos : int) -> unit = {
+  assert (0 <= i & i < 8);
+  check_true_prod[i] = pos
+}
+function set_contract_prod(i : int, pos : int) -> unit = {
+  assert (0 <= i & i < 8);
+  check_contract_prod[i] = pos
+}
+
+function get_true_prod(i : int) -> int = {
+  assert (0 <= i & i < 8);
+  check_true_prod[i]
+}
+function get_contract_prod(i : int) -> int = {
+  assert (0 <= i & i < 8);
+  check_contract_prod[i]
+}
+
+function hist_record_alloc(pos : int, size : bits(2),
+                           class_id : bits(4), link : int,
+                           is_null : bool) -> unit =
+  if check_contract_enabled then {
+    if pos >= 65536
+    then contract_breach(
+      "checked contract store history exceeded (65536 STA positions)")
+    else {
+      assert (0 <= pos & pos < 65536);
+      set_hist(pos, struct {
+        valid = true, is_null = is_null, fault = false,
+        addr_arrived = is_null, data_arrived = is_null,
+        size = size, class_id = class_id, link = link,
+        addr = 0x0000000000000000, data = 0x0000000000000000
+      })
+    }
+  } else ()
+
+function hist_record_addr(pos : int, addr : xlenbits,
+                          fault : bool) -> unit =
+  if check_contract_enabled then {
+    if pos >= 65536
+    then contract_breach(
+      "checked contract store history exceeded (65536 STA positions)")
+    else {
+      assert (0 <= pos & pos < 65536);
+      let h = get_hist(pos);
+      set_hist(pos, {h with addr_arrived = true, addr = addr,
+                                fault = fault})
+    }
+  } else ()
+
+function hist_record_data(pos : int, data : xlenbits) -> unit =
+  if check_contract_enabled then {
+    if pos >= 65536
+    then contract_breach(
+      "checked contract store history exceeded (65536 STA positions)")
+    else {
+      assert (0 <= pos & pos < 65536);
+      let h = get_hist(pos);
+      set_hist(pos, {h with data_arrived = true, data = data})
+    }
+  } else ()
+
 function fill_load_addr(pos : int, addr : xlenbits) -> unit = {
   let e = get_load(pos);
   /* Kind = 3 drops silently on fault: no fault record (S7.5). */
@@ -380,7 +460,8 @@ function fill_store_addr(pos : int, addr : xlenbits) -> unit = {
   let e = get_store(pos);
   set_store(pos, {e with addr_arrived = true, addr = addr,
                          fault = mem_access_fault(addr),
-                         fault_addr = addr})
+                         fault_addr = addr});
+  hist_record_addr(pos, addr, mem_access_fault(addr))
 }
 
 /* Byte coverage of a store over a load's byte range, as a mask
@@ -427,7 +508,289 @@ function mask_has_uncovered(mask : int, covered : int, lbytes : int) -> bool = {
   found
 }
 
+/* Checked-simulator full-CAM contract verification (D11,
+   ambiguity ruling 73). Simulation-only: with
+   DAGGER_CHECK_CONTRACT unset/0 none of this state is written or
+   read and architectural behaviour is unchanged. When enabled,
+   every guaranteed/chained load resolution records a check
+   obligation (record_contract_check, from finish_load) and the
+   check completes at the earliest progress cascade where every
+   older store that could produce a byte has its phases -- often
+   immediately at resolution, before any consumer, but deferred
+   past the consumer when an unrelated older store's phase is
+   program-order after it, so checked mode never adds a false
+   sequential-readiness breach (ruling 16) to a correct program.
+   Completion is no later than the ECALL drain: a check still
+   incomplete there means a descriptor phase is missing, which
+   the drain already flags. A wrong value may therefore be
+   consumed internally before a deferred check fires, but the
+   failure is loud (exit 5, main.sail) before any ECALL effect or
+   successful exit.
+
+   Semantics: per load byte, the true producer is the newest
+   non-null, non-faulting store at STA position <= anchor covering
+   that byte, or memory if there is none; the true raw bytes are
+   that producer's bytes merged over the memory image captured at
+   resolution (the same base the contract resolution read, so the
+   comparison is exactly the older-store contract). The contract
+   producer is, for guaranteed, the named store (anchor - dep) on
+   the bytes it covers and memory elsewhere (a named PAD null pair
+   or a position before the first store covers nothing), and for
+   chained, the newest covering store the k union 0 merge-walk
+   reaches per byte and memory where both chains exhaust. The
+   check fails if any byte's true producer differs from its
+   contract producer OR the delivered raw bytes differ from the
+   true raw bytes: a false sole-producer / walk-completeness claim
+   is flagged even when the bytes coincide, because the claim is
+   the compiler's proof obligation (D7), not the value. Stores
+   shadowed on every byte they cover by a newer producer do not
+   violate either claim and the scan stops once every byte has a
+   producer. A chain walk reaching a wrong-class entry (possible
+   here past an overwritten entry the live walk stopped at) is
+   likewise a checked failure. Unknown and none loads are not
+   checked: unknown drains to the anchor by construction and
+   none's live-on-entry claim is outside D11's scope. */
+
+val fail_checked_contract : forall ('a : Type).
+  (contract_check_entry, xlenbits, int, int) -> 'a
+function fail_checked_contract(c, expected_raw, bad_byte, walk_bad) = {
+  print_endline("dagger: checked contract failure");
+  if c.mode == 0b10 then print_endline("  mode = guaranteed")
+  else print_endline("  mode = chained");
+  print_bits("  desc_pc = ", c.desc_pc);
+  print_bits("  addr = ", c.addr);
+  print_int("  size_bytes = ", size_bytes(c.size));
+  print_int("  anchor = ", c.anchor);
+  if c.mode == 0b10 then print_int("  dep = ", unsigned(c.dep))
+  else {
+    print_int("  class = ", unsigned(c.dep[3 .. 0]));
+    print_int("  frontier_k = ", c.frontier_k);
+    print_int("  frontier_0 = ", c.frontier_0)
+  };
+  print_bits("  expected_raw = ", expected_raw);
+  print_bits("  actual_raw = ", c.contract_raw);
+  print_int("  first_mismatch_byte = ", bad_byte);
+  assert (0 <= bad_byte & bad_byte < 8);
+  print_int("  true_producer = ", check_true_prod[bad_byte]);
+  print_int("  contract_producer = ",
+            check_contract_prod[bad_byte]);
+  if walk_bad >= 0
+  then print_int("  walk_reached_wrong_class_store = ", walk_bad)
+  else ();
+  print_endline("  producer -1 = memory (no older store)");
+  throw Error_checked_contract(
+    "guaranteed/chained contract does not match full-CAM semantics")
+}
+
+/* Attempt one pending check. Returns true iff it completed (and
+   passed); false means an older store phase that could change
+   the verdict has not arrived yet. Failure throws. */
+function try_check_contract(idx : int) -> bool = {
+  assert (0 <= idx & idx < 1024);
+  let c = check_queue[idx];
+  if not_bool(c.pending) then false
+  else {
+    let lbytes = size_bytes(c.size);
+    let full = pow2_int(lbytes) - 1;
+    foreach (i from 0 to 7) {
+      check_true_prod[i] = -1;
+      check_contract_prod[i] = -1
+    };
+    /* Full CAM: scan older stores newest-first to the anchor,
+       per-byte newest covering producer wins, uncovered bytes
+       from the resolution-time memory image. */
+    var true_raw = c.mem_raw;
+    var found : int = 0;
+    var incomplete : bool = false;
+    var pos : int = c.anchor;
+    while pos >= 0 & found != full & not_bool(incomplete) {
+      assert (0 <= pos & pos < 65536);
+      let h = get_hist(pos);
+      if not_bool(h.valid) then incomplete = true
+      else if h.is_null then ()
+      else if not_bool(h.addr_arrived) then incomplete = true
+      else if h.fault then ()
+      else {
+        let cov = store_coverage(c.addr, lbytes, hist_as_lsq(h));
+        if mask_has_uncovered(cov, found, lbytes) then {
+          if not_bool(h.data_arrived) then incomplete = true
+          else {
+            var i : int = 0;
+            while i < lbytes {
+              if bit_set(cov, i)
+                 & not_bool(bit_set(found, i)) then {
+                assert (0 <= i & i < 8);
+                set_true_prod(i, pos)
+              } else ();
+              i = i + 1
+            };
+            let (raw2, cov2) = merge_store_bytes(
+              true_raw, c.addr, lbytes, hist_as_lsq(h), found);
+            true_raw = raw2;
+            found = cov2
+          }
+        } else ()
+      };
+      pos = pos - 1
+    };
+    var walk_bad : int = -1;
+    var covered : int = 0;
+    if incomplete then false
+    else {
+      /* Contract producer per byte, from history so overwritten
+         named/walked entries are judged by identity, not by the
+         committed memory image alone. */
+      if c.mode == 0b10 then {
+        let named = c.anchor - unsigned(c.dep);
+        if named >= 0 then {
+          assert (0 <= named & named < 65536);
+          let h = get_hist(named);
+          if not_bool(h.valid) then incomplete = true
+          else if h.is_null then ()
+          else if not_bool(h.addr_arrived) then incomplete = true
+          else {
+            let cov = store_coverage(c.addr, lbytes,
+                                     hist_as_lsq(h));
+            var i : int = 0;
+            while i < lbytes {
+              if bit_set(cov, i) then {
+                assert (0 <= i & i < 8);
+                set_contract_prod(i, named)
+              } else ();
+              i = i + 1
+            }
+          }
+        } else ()
+      } else {
+        var hk : int = c.frontier_k;
+        var h0 : int = c.frontier_0;
+        while covered != full & (hk >= 0 | h0 >= 0)
+              & not_bool(incomplete) & walk_bad < 0 {
+          var spos : int = 0;
+          var chain_class : int = 0;
+          var advance_k : bool = false;
+          if hk > h0 then {
+            spos = hk;
+            chain_class = unsigned(c.dep[3 .. 0]);
+            advance_k = true
+          } else {
+            spos = h0;
+            chain_class = 0;
+            advance_k = false
+          };
+          assert (0 <= spos & spos < 65536);
+          let h = get_hist(spos);
+          if not_bool(h.valid) then incomplete = true
+          else if h.is_null then {
+            if advance_k then hk = spos - 1 else h0 = spos - 1
+          } else if unsigned(h.class_id) != chain_class then
+            walk_bad = spos
+          else if not_bool(h.addr_arrived) then incomplete = true
+          else {
+            let cov = store_coverage(c.addr, lbytes,
+                                     hist_as_lsq(h));
+            if mask_has_uncovered(cov, covered, lbytes)
+               & not_bool(h.data_arrived)
+            then incomplete = true
+            else {
+              var i : int = 0;
+              while i < lbytes {
+                if bit_set(cov, i)
+                   & not_bool(bit_set(covered, i)) then {
+                  assert (0 <= i & i < 8);
+                  set_contract_prod(i, spos)
+                } else ();
+                i = i + 1
+              };
+              let (_, cov2) = merge_store_bytes(
+                c.mem_raw, c.addr, lbytes, hist_as_lsq(h),
+                covered);
+              covered = cov2;
+              let nxt = if h.link == 0 then -1 else spos - h.link;
+              if advance_k then hk = nxt else h0 = nxt
+            }
+          }
+        }
+      };
+      if incomplete then false
+      else {
+        var bad : int = -1;
+        var i : int = 0;
+        while i < lbytes {
+          assert (0 <= i & i < 8);
+          if get_true_prod(i) != get_contract_prod(i)
+             | extract_byte(true_raw, i)
+               != extract_byte(c.contract_raw, i) then {
+            if bad < 0 then bad = i else ()
+          } else ();
+          i = i + 1
+        };
+        if walk_bad >= 0 & bad < 0 then {
+          var j : int = 0;
+          while j < lbytes & bad < 0 {
+            if not_bool(bit_set(covered, j)) then bad = j
+            else ();
+            j = j + 1
+          };
+          if bad < 0 then bad = 0 else ();
+          assert (0 <= bad & bad < 8);
+          set_contract_prod(bad, walk_bad)
+        } else ();
+        if bad >= 0
+        then fail_checked_contract(c, true_raw, bad, walk_bad)
+        else {
+          assert (0 <= idx & idx < 1024);
+          check_queue[idx] = {c with pending = false};
+          check_pending = check_pending - 1;
+          true
+        }
+      }
+    }
+  }
+}
+
+function evaluate_pending_checks() -> unit =
+  if not_bool(check_contract_enabled) | check_pending == 0 then ()
+  else {
+    var p : int = check_W - 1024;
+    if p < 0 then p = 0 else ();
+    while p < check_W {
+      let idx = fmod_int(p, 1024);
+      assert (0 <= idx & idx < 1024);
+      let _ = try_check_contract(idx);
+      p = p + 1
+    }
+  }
+
+/* Record (and, when older phases are already complete, run) the
+   check for one resolved guaranteed/chained load. Called from
+   finish_load before the result is delivered, so an immediately
+   completable failure fires before any consumer reads the value. */
+function record_contract_check(e : lsq_entry, raw : xlenbits)
+                              -> unit =
+  if check_contract_enabled
+     & (e.mode == 0b10 | e.mode == 0b11) then {
+    let idx = fmod_int(check_W, 1024);
+    assert (0 <= idx & idx < 1024);
+    if check_queue[idx].pending
+    then contract_breach(
+      "checked contract pending-check window exceeded (1024 pending checks)")
+    else ();
+    check_queue[idx] = struct {
+      pending = true, desc_pc = e.desc_pc, mode = e.mode,
+      size = e.size, addr = e.addr, anchor = e.anchor,
+      dep = e.dep, frontier_k = e.frontier_k,
+      frontier_0 = e.frontier_0, contract_raw = raw,
+      mem_raw = mem_read_raw(e.addr, size_bytes(e.size))
+    };
+    check_W = check_W + 1;
+    check_pending = check_pending + 1;
+    let _ = try_check_contract(idx);
+    ()
+  } else ()
+
 function finish_load(pos : int, e : lsq_entry, raw : xlenbits) -> bool = {
+  record_contract_check(e, raw);
   let ri = result_slot(e.result_index);
   assert (0 <= ri & ri < 96);
   result_slots[ri] = extend_load(raw, size_bytes(e.size), e.kind);
@@ -724,7 +1087,10 @@ function progress_memory() -> bool = {
         if try_resolve_load(p) then changed = true else ();
         p = p + 1
       };
-      if try_commit_stores() then changed = true else ()
+      if try_commit_stores() then changed = true else ();
+      /* Deferred checked-contract obligations complete as soon
+         as the older phases they wait on have arrived. */
+      evaluate_pending_checks()
     }
   };
   trapped
@@ -789,6 +1155,7 @@ function phase_write(hand : int, value : xlenbits) -> unit = {
     else {
       let e = get_store(found);
       set_store(found, {e with data_arrived = true, data = value});
+      hist_record_data(found, value);
       let _ = progress_memory();
       ()
     }
@@ -928,6 +1295,7 @@ function alloc_store(size : bits(2), class_id : bits(4), link : int,
     reuse = reuse_flag, desc_pc = cur_pc,
     pos = pos, seq = desc_W, offset = offset,
     reuse_pred = reuse_pred, desc_cursor = cursor});
+  hist_record_alloc(pos, size, class_id, link, false);
   { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = 0 - 1 - pos };
   desc_W = desc_W + 1;
   sta_W = sta_W + 1;
@@ -996,6 +1364,7 @@ function alloc_pad_stores(n : int) -> unit = {
       addr_arrived = true, data_arrived = true, resolved = true,
       desc_pc = cur_pc, pos = pos, seq = desc_W,
       desc_cursor = cursor});
+    hist_record_alloc(pos, 0b00, 0b0000, 0, true);
     { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = 0 - 1 - pos };
     desc_W = desc_W + 1;
     sta_W = sta_W + 1;
