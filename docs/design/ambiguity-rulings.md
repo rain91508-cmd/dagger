@@ -2104,3 +2104,65 @@ distance/ordinal/contract corruption tests.
 `-dagger-alloc-dump-dag` dumps segment DAGs for the cut-vs-k
 measurement (`llvm/tests/lane_measure.py`); both are test/
 measurement hooks, not codegen policy.**
+
+### 89. Captures precede every lane-0 hand-0 write (post-4d fix)
+
+**Choice: no lane-0 hand-0 write -- mailbox publish, cross-lane
+export produced on lane 0, relay/fork-export to hand 0, PAD --
+schedules while a mailbox capture is pending in the segment, and
+the segment checker verifies capture-before-hand-0-write plus the
+encoded h0.<slot> source exactly. Found by a private benchmark
+test (not in repo): a two-argument table-load chain function
+misexecuted at 2 lanes because constants exported to hand 0 for
+remote reads scheduled before the second argument's capture,
+shifting it from h0.1 to a constant; 1-lane and baseline were
+correct. Ruling 36 ordered captures before publishes only, and
+the checker exempted capture sources, so neither caught it.
+Regression: clean-room table-load chain plus
+`-dagger-alloc-corrupt=capture` in `run_alloc_tests.sh`.**
+
+Alternatives: (a) Adjust capture distance by intervening hand-0
+writes -- rejected: capture distance then depends on scheduling
+history, reach (<=27) needs a second constraint, and the checker
+must model mailbox identity through exports; ordering is the
+ruling-36 shape generalised and captures are ready at segment
+entry, so the cost is only delaying exports past them.
+(b) Capture all slots at segment entry unconditionally --
+rejected as a scheduler policy: same effect with worse issue
+shape for segments where captures are genuinely late consumers;
+the ordering constraint already forces the minimum.
+
+### 90. Runtime entry primes mailbox depth (post-4d)
+
+**Choice: crt0 mints eight null hand-0 slots (`pad h0, 8`) at
+entry. Varargs callees capture all eight mailbox slots into the
+save area unconditionally (ABI v1), and reading beyond written
+depth is a contract breach in the Sail model; on the first call
+with fewer than eight published slots that breach fired. The
+hand counter is monotonic, so priming once at entry makes every
+later capture defined (null/stale for unpublished slots).**
+
+Alternatives: (a) Sail model returns zero beyond written depth
+-- rejected: weakens the distance checker that catches real
+capture bugs (ruling 89). (b) Varargs prologue captures only
+named slots -- rejected: callee cannot know the published count;
+the save area contract is all eight slots.
+
+### 91. Checked-contract history capacity; publish ordering ledger
+
+**Choice: checked-simulator store history raised 65536 ->
+1048576 STA positions after a long checked run exceeded it.
+The history is a flat vector scanned to position 0 per check, so
+this is a capacity raise, not a design: a ring/epoch history
+(producer identity only needed back to the oldest pending check's
+anchor/walk) is the recorded follow-up, reopening when checked
+runs approach the new bound or checked-mode runtime matters.**
+
+Ledgered, not fixed here: an allocated %f formatting path
+(private test) store-faults through a publish whose slot-load
+reads a homed pointer slot before the gap template stores it
+(publish/slot-store ordering across a segment boundary in the
+caller), and the baseline digit output is garbled on the same
+path. That is a segment/gap ordering investigation separate
+from ruling 89; reopening condition is a clean-room reproducer
+for publish-of-homed-value ordering.

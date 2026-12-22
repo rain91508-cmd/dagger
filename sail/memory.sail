@@ -374,11 +374,11 @@ function hist_as_lsq(h : store_hist_entry) -> lsq_entry =
 /* Indexed accessors: Sail range-checks vector indices from the
    assert on an immutable argument, not on a mutated loop var. */
 function get_hist(pos : int) -> store_hist_entry = {
-  assert (0 <= pos & pos < 65536);
+  assert (0 <= pos & pos < 1048576);
   store_hist[pos]
 }
 function set_hist(pos : int, h : store_hist_entry) -> unit = {
-  assert (0 <= pos & pos < 65536);
+  assert (0 <= pos & pos < 1048576);
   store_hist[pos] = h
 }
 function set_true_prod(i : int, pos : int) -> unit = {
@@ -403,11 +403,11 @@ function hist_record_alloc(pos : int, size : bits(2),
                            class_id : bits(4), link : int,
                            is_null : bool) -> unit =
   if check_contract_enabled then {
-    if pos >= 65536
+    if pos >= 1048576
     then contract_breach(
-      "checked contract store history exceeded (65536 STA positions)")
+      "checked contract store history exceeded (1048576 STA positions)")
     else {
-      assert (0 <= pos & pos < 65536);
+      assert (0 <= pos & pos < 1048576);
       set_hist(pos, struct {
         valid = true, is_null = is_null, fault = false,
         addr_arrived = is_null, data_arrived = is_null,
@@ -420,11 +420,11 @@ function hist_record_alloc(pos : int, size : bits(2),
 function hist_record_addr(pos : int, addr : xlenbits,
                           fault : bool) -> unit =
   if check_contract_enabled then {
-    if pos >= 65536
+    if pos >= 1048576
     then contract_breach(
-      "checked contract store history exceeded (65536 STA positions)")
+      "checked contract store history exceeded (1048576 STA positions)")
     else {
-      assert (0 <= pos & pos < 65536);
+      assert (0 <= pos & pos < 1048576);
       let h = get_hist(pos);
       set_hist(pos, {h with addr_arrived = true, addr = addr,
                                 fault = fault})
@@ -433,11 +433,11 @@ function hist_record_addr(pos : int, addr : xlenbits,
 
 function hist_record_data(pos : int, data : xlenbits) -> unit =
   if check_contract_enabled then {
-    if pos >= 65536
+    if pos >= 1048576
     then contract_breach(
-      "checked contract store history exceeded (65536 STA positions)")
+      "checked contract store history exceeded (1048576 STA positions)")
     else {
-      assert (0 <= pos & pos < 65536);
+      assert (0 <= pos & pos < 1048576);
       let h = get_hist(pos);
       set_hist(pos, {h with data_arrived = true, data = data})
     }
@@ -604,7 +604,7 @@ function try_check_contract(idx : int) -> bool = {
     var incomplete : bool = false;
     var pos : int = c.anchor;
     while pos >= 0 & found != full & not_bool(incomplete) {
-      assert (0 <= pos & pos < 65536);
+      assert (0 <= pos & pos < 1048576);
       let h = get_hist(pos);
       if not_bool(h.valid) then incomplete = true
       else if h.is_null then ()
@@ -643,7 +643,7 @@ function try_check_contract(idx : int) -> bool = {
       if c.mode == 0b10 then {
         let named = c.anchor - unsigned(c.dep);
         if named >= 0 then {
-          assert (0 <= named & named < 65536);
+          assert (0 <= named & named < 1048576);
           let h = get_hist(named);
           if not_bool(h.valid) then incomplete = true
           else if h.is_null then ()
@@ -678,7 +678,7 @@ function try_check_contract(idx : int) -> bool = {
             chain_class = 0;
             advance_k = false
           };
-          assert (0 <= spos & spos < 65536);
+          assert (0 <= spos & spos < 1048576);
           let h = get_hist(spos);
           if not_bool(h.valid) then incomplete = true
           else if h.is_null then {

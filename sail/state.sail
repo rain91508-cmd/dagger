@@ -100,12 +100,14 @@ register exit_code : int
    main() before the first step; when false the history and check
    queue are never written or read and behaviour is unchanged.
    Capacities are checked-mode limitations, flagged loudly on
-   overflow (memory.sail): 65536 STA positions of history, 1024
+   overflow (memory.sail): 1048576 STA positions of history
+   (raised from 65536 after a long checked run exceeded it,
+   2026-12-22; a ring/epoch history is the recorded follow-up), 1024
    simultaneously pending checks. The producer vectors are scratch
    for one check evaluation (per load byte, STA position or -1 for
    memory). */
 register check_contract_enabled : bool
-register store_hist   : vector(65536, store_hist_entry)
+register store_hist   : vector(1048576, store_hist_entry)
 register check_queue  : vector(1024, contract_check_entry)
 register check_W      : int   /* checks ever created */
 register check_pending : int  /* checks awaiting older phases */

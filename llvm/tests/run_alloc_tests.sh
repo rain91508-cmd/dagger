@@ -641,4 +641,75 @@ grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt4.stats || {
 run_elf $TMP/corrupt4.o corrupt-lane
 
 
+
+# Capture-slot shift regression (2026-12-22): mailbox captures read
+# fixed hand-0 distances, so a lane-0 hand-0 export (cross-lane
+# value produced on lane 0) scheduled before a pending capture
+# shifts its argument slot. Clean-room table-load chain: two
+# rounds of byte-indexed u16 table lookup chained through the
+# second argument, plus independent wide chains forcing a
+# multi-lane segment with hand-0 exports. The checker must also
+# reject a deliberately capture-shifted segment (corrupt=capture),
+# falling back to a correct execution.
+python3 - "$TMP/capturetab.ll" <<'PYGEN'
+import sys
+tab = [((i * 0x9e37 + 0x1234) & 0xffff) for i in range(256)]
+def step(nv, crc):
+    crc = tab[((crc >> 8) ^ (nv & 0xff)) & 0xff] ^ ((crc << 8) & 0xffff)
+    crc = tab[((crc >> 8) ^ ((nv >> 8) & 0xff)) & 0xff] ^ ((crc << 8) & 0xffff)
+    return crc
+crc = 0
+for v in [0, 0, 0x66, 666]:
+    crc = step(v, crc)
+lines = ['target triple = "dagger64-unknown-elf"',
+         '@tab = private unnamed_addr constant [256 x i16] [' +
+         ', '.join(f'i16 {x}' for x in tab) + ']',
+         'define i64 @step(i64 %nv, i64 %crc) {']
+for i in range(6):
+    lines.append(f'  %k{i} = add i64 %nv, {0x123456789 + i * 0x1111111}')
+    lines.append(f'  %x{i} = mul i64 %k{i}, {3 + i * 2}')
+    lines.append(f'  %y{i} = xor i64 %x{i}, {0x5a5a5a5a + i}')
+    lines.append(f'  %z{i} = add i64 %y{i}, %x{i}')
+lines += [
+    '  %c1 = lshr i64 %crc, 8', '  %n1 = and i64 %nv, 255',
+    '  %i1 = xor i64 %c1, %n1', '  %i1m = and i64 %i1, 255',
+    '  %p1 = getelementptr [256 x i16], ptr @tab, i64 0, i64 %i1m',
+    '  %t1 = load i16, ptr %p1', '  %t1z = zext i16 %t1 to i64',
+    '  %s1 = shl i64 %crc, 8', '  %crc1 = xor i64 %t1z, %s1',
+    '  %crc1m = and i64 %crc1, 65535',
+    '  %c2 = lshr i64 %crc1m, 8', '  %n2 = lshr i64 %nv, 8',
+    '  %n2m = and i64 %n2, 255', '  %i2 = xor i64 %c2, %n2m',
+    '  %i2m = and i64 %i2, 255',
+    '  %p2 = getelementptr [256 x i16], ptr @tab, i64 0, i64 %i2m',
+    '  %t2 = load i16, ptr %p2', '  %t2z = zext i16 %t2 to i64',
+    '  %s2 = shl i64 %crc1m, 8', '  %crc2 = xor i64 %t2z, %s2',
+    '  %crc2m = and i64 %crc2, 65535',
+    '  %f0 = xor i64 %z0, %z1']
+for i in range(2, 6):
+    lines.append(f'  %f{i-1} = xor i64 %f{i-2}, %z{i}')
+lines += ['  %fmask = and i64 %f4, 0', '  %r = xor i64 %crc2m, %fmask',
+          '  ret i64 %r', '}',
+          'define i64 @main() {',
+          '  %a = call i64 @step(i64 0, i64 0)',
+          '  %b = call i64 @step(i64 0, i64 %a)',
+          '  %c = call i64 @step(i64 102, i64 %b)',
+          '  %d = call i64 @step(i64 666, i64 %c)',
+          f'  %ok = icmp eq i64 %d, {crc}',
+          '  br i1 %ok, label %pass, label %fail',
+          'pass:', '  ret i64 0', 'fail:', '  ret i64 1', '}']
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PYGEN
+echo "== capture-slot shift regression (table-load chain, 2 lanes) =="
+run_both $TMP/capturetab.ll capturetab \
+  'captures=[1-9].*segments_multi=[1-9].*hand0_exports=[1-9]'
+echo "== checker corruption: capture =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs \
+  -dagger-alloc-corrupt=capture -dagger-alloc-stats \
+  -filetype=obj $TMP/capturetab.ll -o $TMP/corrupt5.o \
+  2> $TMP/corrupt5.stats
+cat $TMP/corrupt5.stats
+grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt5.stats || {
+  echo "FAIL: capture corruption not rejected"; exit 1; }
+run_elf $TMP/corrupt5.o corrupt-capture
+
 echo "ALL ALLOC TESTS PASS"

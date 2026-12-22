@@ -11,6 +11,13 @@
 	.type	_start,@function
 _start:
 	setf	0.0
+	# Prime mailbox depth: varargs callees capture all eight mailbox
+	# slots into the save area unconditionally (ABI v1), and reading
+	# a hand slot beyond its written depth is a contract breach.
+	# Eight null writes at entry make every later slot capture
+	# defined (stale/null for unpublished slots); the counter is
+	# monotonic, so this once is enough (2026-12-22).
+	pad	h0, 8
 	# SP := __stack_top (16-byte aligned by the linker script).
 	li.64	@0.0, &h1, __stack_top
 	setsp	h1.0
