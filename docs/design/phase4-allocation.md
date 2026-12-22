@@ -992,6 +992,28 @@ reasons re-censused per attack; no attack ships on
 mode-distribution movement alone without checked-simulator
 cleanliness (D11).
 
+### 6.4 TODO: 4-lane configuration needs investigation (logged 2026-12-22)
+
+TODO (user, 2026-12-22): the 4-lane configuration needs
+more investigation and improvement. Private benchmark
+evidence (numbers only; no benchmark source in this repo):
+CoreMark 4-lane uptake 1.8% (5 accepted segments) vs
+39.3% at 2 lanes, Dhrystone 4-lane 0 accepted segments;
+both validate correctly, and the few accepted 4-lane
+segments genuinely use lanes 2-3, so this is not a silent
+cap. Prime suspect: the acceptance imbalance gate
+Max/Mean(K) <= 1.4 does not rescale with K (heaviest lane
+must be <=70% of load at K=2 but <=35% at K=4) and counts
+pinned lane-0 work against it; decline reasons are lumped
+in one counter, so which gate binds is not proven. This
+measures the gate, not 4-lane potential (benchmark DAG max
+widths 31 and 15). Prerequisites before 4-lane potential
+is measurable: rescale the imbalance gate with K, exclude
+pinned lane-0 work from it, split decline counters per
+gate, then re-measure uptake/balance/cut on the corpus
+plus private benchmarks. 2 lanes remains the shipped
+default until that evidence exists.
+
 ## 7. Staged plan 4a–4e
 
 Each stage: scope, exit criteria, tests. Stages are cumulative
