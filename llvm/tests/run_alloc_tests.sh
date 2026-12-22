@@ -769,8 +769,25 @@ sed 's/call i64 @pure(i64 1)/call void @writer(ptr @g)/; s/%r = //; s/icmp eq i6
 echo "== 6.3 writer of this global (downgrades) =="
 run_both $TMP/summary3.ll summary-this 'mode_unknown=[1-9]'
 
-sed 's/call i64 @pure(i64 1)/call i64 @ext(i64 1)/' $TMP/summary.ll > $TMP/summary4.ll
-echo "== 6.3 unknown callee (downgrades) =="
+cat > $TMP/summary4.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 42
+@fp = global ptr @pure
+define i64 @pure(i64 %a) {
+  %b = add i64 %a, 1
+  ret i64 %b
+}
+define i64 @main() {
+  %f = load ptr, ptr @fp
+  %r = call i64 %f(i64 1)
+  %v = load i64, ptr @g
+  %ok = icmp eq i64 %v, 42
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 unknown (indirect) callee (downgrades) =="
 run_both $TMP/summary4.ll summary-ext 'mode_unknown=[1-9]'
 
 cat > $TMP/vastart.ll <<'EOF'
