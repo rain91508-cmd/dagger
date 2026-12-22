@@ -547,11 +547,61 @@ crossing into stack slots, minimal printf (`abi ok -42 123456789
 codegen suite's libcalls case now executes FP and checks only
 `__divti3` remains a libcall.
 
+## Implementation record (Phase 4 stage 4a, implemented)
+
+Single-lane intra-block allocation (`phase4-allocation.md` sections
+2-3, 7.1; rulings D1-D5, ambiguity rulings 55-62). LLVM fork branch
+`dagger`, local commits; dagger tests/docs committed and pushed.
+
+- Virtual MI: the selector decomposes eligible generic operations
+  into `VOP` pseudos carrying operation, virtual operands, and
+  descriptor ordinal only — no hand, distance, delta, or width
+  (D1). Skeleton templates (calls, phis, branches, ABI transport,
+  varargs, traps, s128) bound segments; cross-segment values are
+  memory-homed in frame slots and republished at boundaries.
+  `-dagger-alloc=off` emits the original skeleton templates and the
+  allocator pass is a no-op: the permanent baseline (D2).
+- Allocator pass (`DAGGERAllocPass.cpp`, after instruction selection,
+  before PEI; it is the scheduler, no second scheduling pass may
+  run): greedy critical-path fiber formation (variable-latency and
+  control producers are tails, cross-fiber operands consumed at
+  heads), hand assignment under the D4 soft partition (free pool
+  h1/h2/h4-h10; h0 mailbox, h3 frame-address, h11/h12 invariant-
+  reserved, h13-h15 phases), breadth-first list scheduling with
+  per-use distance deadlines (D5), relay before reach/window expiry,
+  destination mode (FIBER/DUAL/HAND) and width chosen last. Fiber
+  budget `-mattr=+fibersN`, default 32 (D3); colour reuse under
+  overlap is counted as false chaining.
+- Memory stays unknown-mode/class-0 (ruling 37): descriptors may
+  dispatch early, phases serialise in descriptor-ordinal order
+  across kinds, slot pseudos are atomic (ruling 58). Fiber-safe
+  frame pseudos (`LOAD_SLOT2`/`STORE_SLOT2`/`ADDR_SLOT_DST`) do not
+  write a fiber register, so allocated chain values survive slot
+  traffic; `ADDR_SLOT_DST` always expands to exactly two writes.
+- Fallback is layered value -> block (function floor discussed in
+  ruling 62): value homing under reach pressure, whole-block
+  memory-home expansion on scheduler/emission/checker failure.
+  Distance and ordinal checkers re-walk every emitted segment
+  against allocator intent; `-dagger-alloc-corrupt=distance|ordinal`
+  proves they fire. `-dagger-alloc-stats` prints per-function
+  `DAGGER-ALLOC-STATS` lines.
+- Evidence: IR codegen and C suites green allocated and with
+  `-dagger-alloc=off`, identical outputs/exit codes; directed
+  allocator tests (`llvm/tests/run_alloc_tests.sh`) cover relay
+  under reach exhaustion, false chaining at `+fibers2`, and both
+  checker corruptions; density metrics
+  (`llvm/tests/alloc_metrics.py`) are recorded in
+  `phase4-allocation.md` stage records. Sail is functional: counts
+  and bytes, not cycles.
+
 ## Skeleton limitations (explicit, not silent)
 
-- Single lane, single fiber, memory-home: correct, slow, no PAD,
-  no streams/prefetch, no guaranteed-mode forwarding, alias
-  class 0 only. All Phase 4 policy, none of it ABI.
+- Single lane; stage 4a allocates within blocks only. Cross-block,
+  phi, loop, and call-boundary values still memory-home/republish at
+  segment boundaries; no PAD, no join agreement, no loop-invariant
+  quiet-hand allocation yet, no streams/prefetch, no guaranteed-mode
+  forwarding, alias class 0 only. Frame slots are retained for every
+  virtual value. All Phase 4 policy, none of it ABI.
 - No tail-call emission (ABI permits; `musttail` rejected), no
   VLA/dynamic alloca (rejected), fixed frames only.
 - No exceptions/unwinding story in the skeleton (no frame

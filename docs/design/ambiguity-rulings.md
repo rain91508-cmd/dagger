@@ -1269,3 +1269,155 @@ the need, and i128 division got a real implementation instead.
 Implementing the runtime in IR like `libc.ll` — rejected for the C
 path: C is the surface being proved, and the runtime must be what a
 C user links.
+
+### 55. Stage 4a allocation flag and fiber-budget spelling
+
+**Choice: `-dagger-alloc=off` is the permanent memory-home baseline;
+`on`, `block`, `function`, and `full` all enable the stage 4a layered
+allocator, defaulting to `on` now that the 4a exit criteria pass. The
+fiber budget is `-mattr=+fibersN` for N in 1..31, with no feature
+meaning the encoding maximum 32 (ruling D3).** The subtarget field
+defaults to 0 and the allocator interprets 0 as 32 because LLVM
+subtarget features max-combine into the field; defaulting the field to
+32 would make `+fibers2` unable to lower the budget.
+
+Alternatives: distinct semantics for `block`/`function`/`full` in 4a —
+rejected: design section 7.1 exercises fallback at value/block scope
+in this stage, so separate spellings would promise granularity the
+stage does not yet implement; they are accepted as aliases so scripts
+written against the design flag shape keep working. A separate
+`-dagger-fibers=N` compiler flag — rejected: D3 parameterises through
+`-mattr`, matching how lane count is expected to be sized.
+
+### 56. Segment/barrier model and retained frame slots in 4a
+
+**Choice: within a block, skeleton-template instructions (calls,
+phis, branches, ABI capture/publish, varargs, traps, s128 and other
+barrier forms) bound allocation segments. Eligible generic operations
+become virtual `VOP` pseudos carrying operation, virtual operands,
+and descriptor ordinal only — no hand, distance, delta, or width
+(ruling D1). Values crossing a segment boundary are memory-homed in
+their existing frame slots and republished/reloaded at the boundary.
+Every virtual value keeps its frame slot in 4a; frame-size shrink is
+deferred.** Canonical-form maintenance (mask/sign-extend, f32
+widen/narrow, compare composition, load sign-extension, merge/unmerge
+up to 64 bits) is explicit virtual nodes so the allocator sees the
+true DAG.
+
+Alternatives: allocating across calls/branches in 4a — rejected: that
+is stage 4b scope (joins, loops, call boundaries), and boundary homing
+is the designed 4a entry state. Dropping frame slots for chain-local
+values immediately — rejected for 4a: the slot is the fallback and
+boundary home; removing it couples frame layout to allocator success
+before cross-block allocation exists to price the saving.
+
+### 57. Reserved hands and free pool (D4 soft partition, pinned)
+
+**Choice: h0 is the mailbox, h3 is frame-address scratch for slot
+pseudos, h11/h12 are reserved invariant hands, h13-h15 are memory
+phases, and the free export pool is h1, h2, h4-h10. Exported values
+are assigned greedily by live-interval length, minimising overlapping
+writes/write density on the chosen hand.**
+
+Alternatives: freeing h11/h12 in 4a because loop invariants are 4b —
+rejected: D4 reserves invariant hands so quietness is structural, and
+4a metrics should be measured under the partition 4b will inherit.
+Using h3 as a general export hand — rejected: slot descriptor/address
+sequences need a scratch whose writes the allocator can account
+exactly without expiring an exported value.
+
+### 58. Descriptor/phase sequencing under unknown mode
+
+**Choice: user load/store descriptors may dispatch early, at
+address-computation start, but phases serialise in descriptor-ordinal
+order across kinds. Frame-slot load/store pseudos are atomic actions
+and never interleave between a user descriptor and its awaiting
+phases. Descriptor ordinals are pre-assigned in program order during
+selector setup.** Unknown-mode resolution is program-order: a load
+phase issued before an older store's phases can resolve against stale
+memory, and a store phase before an older load's phase can change that
+load's result, so phase order is an ordinal constraint, not a
+scheduling freedom, until contract selection (4c). GISel selection
+runs bottom-up, so assigning ordinals in `select()` would reverse
+store/load pairing.
+
+Alternatives: fully interleaved phases for issue shape — rejected by
+Sail contract breach evidence during bring-up. Splitting slot pseudos
+into descriptor/phase actions like user memory — rejected: the slot
+sequence needs h3 frame-address computation between descriptor and
+phases, and atomicity keeps oldest-first phase binding unambiguous.
+
+### 59. COPY aliasing, dead nodes, and immediate folding
+
+**Choice: COPY destinations are alias members of their source value,
+not separate values. Dead pure virtual nodes are dropped iteratively.
+A single-use LI operand folds into the consuming RI form when the
+immediate fits. Block fallback expands every virtual node except
+folded LI drops, including COPY and otherwise-dead nodes.**
+
+Alternatives: treating COPY as a real move node — rejected: it would
+export values that never leave their fiber and break live-out
+detection for branch conditions. Skipping dead/COPY nodes in fallback
+expansion — rejected: a consumer can name the COPY destination slot,
+so fallback must write every slot a later template may load.
+
+### 60. Relay cost model, chain colouring order, scheduler throttles
+
+**Choice: a value is relayed before hand-reach (31) or window (95)
+expiry onto the quietest free hand whose relay write expires no other
+pending value; relay moves use HAND destination, never DUAL, so the
+placement fiber's chain value survives. After eight relays, or when
+every relay target would expire another value, the value is
+memory-homed as value fallback. Deadline slack at or below 16 makes a
+candidate urgent; above 180 pending exported values, consumers are
+preferred over new export-producing nodes. Chains are coloured onto
+fiber registers in chain-dependency topological order (producers
+first), so a false-chain colour edge cannot close a data-dependency
+cycle and deadlock the scheduler under a reduced fiber budget.**
+Rematerialisation beyond
+immediate folding is not in 4a; constants/address arithmetic
+rematerialisation is ruled to 4b (D12).
+
+Alternatives: relaying until reach forces homing with no relay cap —
+rejected: unbounded relay chains tax density and can cascade expiry
+across hands; eight relays price a relay (one instruction) against
+homing (store plus reload descriptors). DUAL relay destination —
+rejected: it clobbers the placement fiber register, which the distance
+checker caught during bring-up.
+
+### 61. Allocator checkers, stats, and corruption hooks
+
+**Choice: every allocated segment is re-walked by distance and
+ordinal checkers against allocator intent (hand stacks, load-result
+window, fiber registers, cursor/placement, descriptor/phase queues)
+before the block is accepted; rejection falls back the block to
+memory-home. `-dagger-alloc-stats` prints one parseable
+`DAGGER-ALLOC-STATS` line per function. `-dagger-alloc-corrupt=
+distance|ordinal` is a test-only hook that corrupts the first
+segment (a hand distance forced to 31, or two same-hand phases of
+different descriptors swapped) so directed tests prove the checkers
+fire and execution still succeeds via fallback.**
+
+Alternatives: trusting scheduler simulation without an emission
+re-walk — rejected: scheduler/emission accounting diverged during
+bring-up (export-hand mutation by relay), and the checker is the
+designed guard (section 2.5). Corrupting by distance+1 — rejected:
+double-write accounting can put the same value at distance+1, making
+the corruption ineffective.
+
+### 62. Fallback floor in 4a
+
+**Choice: value fallback memory-homes one value; scheduler, emission,
+or checker failure memory-homes the whole block by expanding every
+virtual node in program order. That block expansion is the 4a floor:
+it is total over the virtual node set, so a separate function-scope
+retry in 4a could only re-expand the same nodes. The
+`function_fallback` statistic is retained and reported as zero in 4a;
+function-scope retry becomes meaningful when cross-block allocation
+(4b) can fail at a scope wider than one block.**
+
+Alternatives: implementing a nominal function retry that re-runs the
+same expansion — rejected: it would claim D2 layering that does no
+work. Failing compilation when allocation fails — rejected outright
+by the fallback contract (section 1.4): Phase 4 must never regress
+below memory-home correctness.

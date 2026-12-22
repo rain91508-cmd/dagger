@@ -1142,3 +1142,90 @@ cost model.
 
 (Appended as stages land: commit hashes, metrics tables,
 fallback rates, decisions taken under the ambiguity rule.)
+
+### Stage 4a record (2026-12-22)
+
+Implemented: virtual DAGGER MI (`VOP` pseudos, D1), single-lane
+intra-block allocator (fiber formation, D4 hand assignment,
+breadth-first deadline scheduling, relay remedy, destination-mode
+and width selection last), unknown-mode/class-0 memory with
+ordinal-correct phase placement, distance/ordinal checkers, layered
+value/block fallback with `-dagger-alloc=off` permanent baseline
+(D2), fiber budget `-mattr=+fibersN` default 32 (D3). Ambiguity
+rulings 55-62 record the small pins. No joins reasoning, no PAD, no
+contract selection, no rematerialisation beyond immediate folding
+(D12 places that in 4b).
+
+Commits: LLVM fork branch `dagger` `ab51444ba` (local-only);
+dagger tests/metrics `5c83ae9` plus this docs commit (pushed).
+
+Density metrics (`llvm/tests/alloc_metrics.py`, IR + C corpus,
+allocated vs `-dagger-alloc=off`; Sail is functional, so counts and
+bytes, not cycles):
+
+| corpus | insns alloc | insns base | bytes alloc | bytes base | B/insn alloc | B/insn base |
+|---|---:|---:|---:|---:|---:|---:|
+| arith.ll | 431 | 471 | 1874 | 2096 | 4.35 | 4.45 |
+| fib.ll | 415 | 397 | 1698 | 1624 | 4.09 | 4.09 |
+| args.ll | 795 | 1080 | 3212 | 4356 | 4.04 | 4.03 |
+| varargs.ll | 434 | 437 | 1720 | 1770 | 3.96 | 4.05 |
+| mem.ll | 622 | 844 | 2626 | 3566 | 4.22 | 4.23 |
+| indirect.ll | 515 | 552 | 2120 | 2274 | 4.12 | 4.12 |
+| libcalls.ll | 407 | 416 | 1658 | 1710 | 4.07 | 4.11 |
+| libc.ll | 2514 | 3100 | 10198 | 12726 | 4.06 | 4.11 |
+| hello.c | 95 | 98 | 368 | 386 | 3.87 | 3.94 |
+| fib.c | 462 | 517 | 1832 | 2088 | 3.97 | 4.04 |
+| mem.c | 1066 | 1165 | 4380 | 4844 | 4.11 | 4.16 |
+| fp.c | 1170 | 1351 | 4864 | 5706 | 4.16 | 4.22 |
+| abi.c | 2907 | 3759 | 11808 | 15418 | 4.06 | 4.10 |
+| string.c | 1601 | 1835 | 6416 | 7368 | 4.01 | 4.02 |
+| divti3.c | 5706 | 7271 | 23410 | 30334 | 4.10 | 4.17 |
+| **total** | **19140** | **23293** | **78184** | **96266** | **4.08** | **4.13** |
+
+Total: 18% fewer instructions, 19% fewer text bytes, bytes/instruction
+4.08 vs 4.13. `fib.ll` is the one regression (+18 instructions):
+loop-carried values memory-home/republish at segment boundaries,
+which is exactly the 4b scope. Width histogram allocated
+16b=4939 32b=8961 48b=4729 64b=511; baseline 16b=5729 32b=10799
+48b=6254 64b=511.
+
+Allocator aggregate over the corpus: 314 segments, 2545 virtual
+nodes, chain-local 1273 (fraction 0.500), exports 241, relays 0,
+PADs 0, SETFs 127, descriptors 1027, boundary homes 1155, folded
+immediates 113, delta histogram +0=1174 +1=154 other=2, absolute
+forms 659. Fallback events 0 on the corpus: value/block/function
+fallback all zero, failure-mode breakdown reach=0 fiber=0 join=0
+loop-drift=0 window=0 cursor=0; checker rejections/failures 0.
+Maximum observed hand distance 1 and window distance 21 on the
+corpus: reach pressure is not binding at this scale.
+
+Directed tests (`llvm/tests/run_alloc_tests.sh`) exercise the remedy
+paths the corpus does not reach: 320 live values summed in reverse
+force 121 relays and 338 value homes under reach exhaustion with no
+block fallback and a clean checker; `-mattr=+fibers2` forces 6 false
+chains (121 relays, 338 reach value homes, no block fallback) and
+still executes correctly; `-dagger-alloc-corrupt=
+distance` and `=ordinal` are each rejected by the checkers
+(`checker_rejected` 9 and 1 respectively on `mem.ll`) and execution
+succeeds via block fallback. The reach test also prices the current
+scheduler honestly: under extreme pressure it homes far more values
+than the nine-hand reach capacity strictly requires, because relay
+targets saturate and production runs ahead of consumption. That is a
+sequencing-quality limitation, not a correctness one.
+
+Verification: MC parity (`run_parity.sh`) pass; Sail `make test`
+42/42; IR codegen suite pass allocated and with `-dagger-alloc=off`
+with identical exit lines; C suite (-O2/-O0) pass allocated and
+baseline with identical exit/output lines; directed allocator tests
+pass (relay, `+fibers2`, both checker corruptions, baseline).
+
+Limitations feeding 4b: cross-block/phi/loop/call-boundary values
+memory-home at segment boundaries (boundary homes 1155 on the
+corpus; `fib.ll` regression); no PAD or join agreement; reserved
+invariant hands h11/h12 unused until loop allocation; frame slots
+retained for every virtual value, so frame size does not shrink;
+phase serialisation in descriptor order limits descriptor/phase
+interleaving until contract selection (4c); s128 and barrier forms
+remain skeleton templates; scheduler homing under extreme reach
+pressure is heavier than capacity requires; function-scope fallback
+retry is not yet a distinct path (ruling 62).
