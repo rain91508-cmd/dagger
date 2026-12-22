@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DAGGER Phase 4 stage 4a density metrics (design section 7.3).
+"""DAGGER Phase 4 stage 4b density metrics (design section 7.3).
 
 Compiles the C/IR test corpus allocated and with -dagger-alloc=off
 (memory-home baseline, ruling D2), measures static text bytes,
@@ -129,6 +129,35 @@ def main():
     print(f"  chain_local_fraction={stats.get('chain_local',0)/nodes:.3f}")
     print(f"  relays_per_100_nodes={100*stats.get('relays',0)/nodes:.2f}")
     print(f"  pads_per_100_nodes={100*stats.get('pads',0)/nodes:.2f}")
+    joins = max(stats.get("joins", 0), 1)
+    phis = max(stats.get("phis", 0), 1)
+    print(f"  republishes_per_phi={stats.get('republishes',0)/phis:.2f}")
+    print(f"  pads_per_join={stats.get('pads',0)/joins:.2f}")
+    print(f"  pad_plus_republish_per_join="
+          f"{(stats.get('pads',0)+stats.get('republishes',0))/joins:.2f}")
+    print(f"  agreements={stats.get('agreements',0)} "
+          f"pad_agreements={stats.get('pad_agreements',0)} "
+          f"(agreement-by-construction saving vs republish baseline)")
+    cross = max(stats.get("cross_values", 0), 1)
+    print(f"  hand_resident_fraction="
+          f"{stats.get('hand_resident',0)/cross:.3f} "
+          f"homed={stats.get('homed_values',0)} remats={stats.get('remats',0)}")
+    print(f"  boundary_homes={stats.get('boundary_homes',0)} "
+          f"(call={stats.get('boundary_call',0)} "
+          f"barrier={stats.get('boundary_barrier',0)} "
+          f"reach={stats.get('boundary_reach',0)} "
+          f"phi={stats.get('boundary_phi',0)} "
+          f"other={stats.get('boundary_other',0)})")
+    print(f"  invariant_exports={stats.get('invariant_exports',0)} "
+          f"invariant_loop_writes={stats.get('invariant_loop_writes',0)} "
+          f"backedge_pads={stats.get('backedge_pads',0)} "
+          f"backedge_republishes={stats.get('backedge_republishes',0)} "
+          f"induction_chains={stats.get('induction_chains',0)}")
+    print(f"  captures={stats.get('captures',0)} "
+          f"publishes={stats.get('publishes',0)} "
+          f"publish_bursts={stats.get('publish_bursts',0)} "
+          f"call_live_across_homed={stats.get('call_live_across_homed',0)} "
+          f"call_live_across_remat={stats.get('call_live_across_remat',0)}")
     fb = (stats.get("value_fallback", 0) + stats.get("block_fallback", 0)
           + stats.get("function_fallback", 0))
     print(f"  fallback_events={fb} "

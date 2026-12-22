@@ -1229,3 +1229,134 @@ interleaving until contract selection (4c); s128 and barrier forms
 remain skeleton templates; scheduler homing under extreme reach
 pressure is heavier than capacity requires; function-scope fallback
 retry is not yet a distinct path (ruling 62).
+
+### Stage 4b record (2026-12-22)
+
+Implemented: function/CFG-wide allocation over the 4a segment
+scheduler/emitter/checker cores. Cross-block values (producer
+values, phi destinations, phi-edge sources) get a globally agreed
+`(hand, distance)` slot; predecessor segments establish it by
+agreement, PAD equalisation, or republish (D6 baseline priced by the
+agreement counters). Loops: top-two function-level invariants in
+reserved h11/h12 at distance 0 with checker-enforced zero invariant
+writes inside loops, back-edge agreement through the same machinery,
+induction chains counted. Call boundaries (ruling 36): capture/
+publish virtualised with scheduler+checker ordering (captures before
+publishes, stack publishes before the mailbox burst, mailbox
+publishes descending so slot `i` lands at hand-0 distance `i`);
+live-across values home or rematerialise, nothing hand/fiber/window
+resident survives a call. Rematerialisation (D12): constants and
+address arithmetic in consumer segments, in the relay remedy ladder,
+and directly into phi agreed slots. Checkers extended across blocks
+(per-segment distance/ordinal re-walk from agreed entry stacks, exit
+agreement, predecessor/successor agreement, PAD, capture/publish
+order, invariant-loop-write). Layered fallback is now function-scope
+retry: home touching cross-block values, then block, then function
+(D2). Ambiguity rulings 63-72 record the small pins, including two
+skeleton defect fixes (homed-phi parallel-copy semantics, ruling 71;
+SEL3/FMA delta placement and phi/call liveness, ruling 72).
+
+Commits: LLVM fork branch `dagger` `950ab171a` (local commit only,
+not pushed in this stage); dagger tests/metrics/docs committed and
+pushed (this commit).
+
+Density metrics (`llvm/tests/alloc_metrics.py`, same corpus;
+allocated vs current `-dagger-alloc=off` baseline. The baseline
+itself moved since 4a — 22055 insns / 91408 bytes now vs 23293 /
+96266 then — because the homed-phi semantics fix and selector
+changes apply to the skeleton too; 4a allocated numbers are the
+stage 4a record above):
+
+| corpus | insns alloc | insns base | bytes alloc | bytes base | B/insn alloc | B/insn base |
+|---|---:|---:|---:|---:|---:|---:|
+| arith.ll | 178 | 471 | 902 | 2096 | 5.07 | 4.45 |
+| fib.ll | 148 | 367 | 674 | 1512 | 4.55 | 4.12 |
+| args.ll | 336 | 1080 | 1446 | 4356 | 4.30 | 4.03 |
+| varargs.ll | 192 | 417 | 806 | 1700 | 4.20 | 4.08 |
+| mem.ll | 294 | 844 | 1354 | 3566 | 4.61 | 4.23 |
+| indirect.ll | 230 | 552 | 1044 | 2274 | 4.54 | 4.12 |
+| libcalls.ll | 221 | 416 | 966 | 1710 | 4.37 | 4.11 |
+| libc.ll | 1579 | 2996 | 6472 | 12322 | 4.10 | 4.11 |
+| hello.c | 39 | 98 | 176 | 386 | 4.51 | 3.94 |
+| fib.c | 169 | 467 | 692 | 1896 | 4.09 | 4.06 |
+| mem.c | 281 | 1057 | 1348 | 4420 | 4.80 | 4.18 |
+| fp.c | 489 | 1229 | 2154 | 5218 | 4.40 | 4.25 |
+| abi.c | 1061 | 3366 | 4428 | 13846 | 4.17 | 4.11 |
+| string.c | 480 | 1634 | 2068 | 6612 | 4.31 | 4.05 |
+| divti3.c | 4376 | 7061 | 17986 | 29494 | 4.11 | 4.18 |
+| **total** | **10073** | **22055** | **42516** | **91408** | **4.22** | **4.14** |
+
+Total vs baseline: 54% fewer instructions, 53% fewer text bytes,
+bytes/instruction 4.22 vs 4.14 (allocated code is wider per
+instruction — more 48-bit absolute forms — and much shorter). Vs 4a
+allocated (19140 insns / 78184 bytes): 47% fewer instructions, 46%
+fewer bytes. The 4a `fib.ll` regression is closed: 415 insns /
+1698 bytes allocated in 4a (+18 vs its baseline) is now 148 / 674,
+219 instructions under the current baseline. Width histogram
+allocated 16b=2378 32b=4731 48b=2438 64b=526; baseline 16b=5363
+32b=10246 48b=5935 64b=511.
+
+Allocator aggregate over the corpus: 442 segments, 3066 virtual
+nodes, chain-local 834 (fraction 0.272), exports 857, relays 0
+(0.00 per 100 nodes), PADs 7 (amount 7; 0.23 per 100 nodes, 0.12
+per join), SETFs 295, descriptors 431, folded immediates 114,
+delta histogram +0=1411 +1=486 other=39, absolute forms 824.
+Joins 56, phis 69, republishes 361 (5.23 per phi; PAD+republish
+6.57 per join), agreements 1838, pad-agreements 34 — agreement by
+construction absorbs most join cost against the D6 republish
+baseline. Cross-block values 716, hand-resident 349 (fraction
+0.487), homed 367, rematerialisations 185. Invariant exports 34,
+invariant loop writes 0, loop headers 29, back-edge PADs 4,
+back-edge republishes 50, induction chains 39. Captures 75,
+publishes 188 in 121 bursts, call live-across homed 6 /
+rematerialised 117. Maximum hand distance 7, window distance 11.
+Fallback events 0 on the corpus at every level: value/block/
+function fallback all zero, failure-mode breakdown reach=0 fiber=0
+join=0 loop-drift=0 window=0 cursor=0; checker rejections/failures
+0.
+
+Boundary homes: 253, down from 1155 in 4a (-78%). Remaining classes:
+barrier 156 (s128/byval/vararg/jump-table skeleton forms and other
+barrier uses), other 88, phi 6, call 3, reach 0. The barrier class
+is now the dominant remainder and is a selector-coverage question,
+not an allocator one.
+
+Directed tests (`llvm/tests/run_alloc_tests.sh`) add 4b cases, each
+allocated and baseline with identical exit and a stats signature:
+diamond join (phi + live-through), loop-carried induction with
+back-edge agreement, nested loops with invariants in h11/h12 and
+zero invariant loop writes, call live-across (home + rematerialise),
+switch join, PAD equalisation at a 16-live-through join
+(`pads>=1`, `pad_agreements>=1`), and loop phis live across a
+recursive call (ruling 72 regression). The 4a directed tests still
+pass: relay reach exhaustion, `+fibers2` fiber exhaustion, both
+checker corruptions rejected with execution succeeding via block
+fallback, baseline `-dagger-alloc=off`.
+
+Verification: MC parity (`run_parity.sh`) pass; Sail `make test`
+42/42; IR codegen suite pass allocated and with `-dagger-alloc=off`
+with identical exit lines; C suite (-O2/-O0) pass allocated and
+baseline with identical exit/output lines; directed allocator tests
+pass allocated and baseline. Differential allocated vs
+`-dagger-alloc=off` is clean on every suite (identical output/exit
+on the Sail ISS).
+
+Limitations feeding 4c: memory contract selection is untouched —
+unknown-mode/class-0 loads, phase serialisation in descriptor
+order, no guaranteed/chained modes, no reuse+offset chaining;
+frame slots retained for every virtual value, so frame size does
+not shrink; s128, byval, vararg VA_START/VAARG, and jump-table
+branch remain skeleton barriers (boundary barrier homes 156 of
+253); invariant hands take only the top two function-level
+invariants — nested-loop invariants defined in an outer loop body
+use normal residence; agreed-slot assignment is greedy with
+distance cap 15 and duplicate-slot escalation homes a value rather
+than recolouring; establishment source-expiry relaying does not
+solve arbitrary parallel-copy cycles beyond distance tracking;
+publish bursts are allocator-sequenced within a segment but other
+segment actions may still schedule after publishes if they do not
+write h0 (checker verifies capture/publish order, not full burst
+atomicity); scheduler homing under extreme reach pressure remains
+heavier than capacity requires (4a note, corpus relays still 0);
+no cycle/performance claim — Sail is functional, metrics are
+instruction/byte counts and allocator statistics.

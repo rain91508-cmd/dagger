@@ -1421,3 +1421,269 @@ same expansion — rejected: it would claim D2 layering that does no
 work. Failing compilation when allocation fails — rejected outright
 by the fallback contract (section 1.4): Phase 4 must never regress
 below memory-home correctness.
+
+### 63. Cross-block agreed slots and the phi live-out exception (4b)
+
+**Choice: every hand-resident cross-block value (producer value, phi
+destination, or phi-edge source) gets one globally agreed
+`(hand, distance)` slot for the whole function. Every predecessor
+segment establishes that slot at exit; every consumer segment enters
+with the value at that distance. Assignment is greedy by live span,
+avoiding `(hand, distance)` collisions among values whose live
+segment sets overlap, hands written by gaps the value crosses, and
+distances above 15. The one exception is a phi value live out of its
+own latch to an exit block: the latch establishes the next
+iteration's value in the agreed slot while the old value is preserved
+deeper in the same hand ring, and the exit successor's entry
+distance for that value is the preserved final distance, tracked
+per segment (`EntryDist`/`ExitDist`) rather than the agreed
+distance.**
+
+Alternatives: per-edge slots with a join shuffle — rejected: it
+reintroduces a parallel-copy problem at every join and makes the
+join entry state predecessor-dependent, which is exactly what
+agreement-by-construction (D6) prices against. Giving the phi
+live-out value its own second agreed slot — rejected: the old and
+next values are the same SSA value on different edges; a second slot
+would need its own establishment on every edge, while ring
+preservation costs nothing when the back-edge write sequence does
+not expire it, and expiry escalates to homing under D2. Unbounded
+agreed distances — rejected: distance is reach; capping at 15 keeps
+establishment write sequences short and leaves headroom under the
+31 reach limit for in-segment writes.
+
+### 64. Establishment write sequences: agreement, PAD, republish (4b)
+
+**Choice: exit establishment is planned per hand as a write sequence
+of length `W`. A republished value with target distance `D` is
+written at position `W-1-D`; unfilled positions are PAD fills; a
+value already on the hand at distance `d` agrees without its own
+write when `d + W == D` (PAD equalisation where write counts
+diverge, plain agreement when `W == 0`). Candidate `W` values are
+the all-republish baseline (`maxD+1`, the D6 baseline) and each
+pad-agreement `W`; the plan minimises writes, then maximises
+agreements. Sources that establishment writes would expire are
+relayed first. Duplicate agreed distance within one hand group, an
+infeasible `W`, or a non-zero `W` on h11/h12 inside a loop fails
+the segment and escalates under ruling 70.**
+
+Alternatives: always republish (pure D6 baseline) — rejected as the
+implementation, retained as the priced baseline: the corpus shows
+1838 agreements and 34 pad-agreements against 361 republishes, so
+agreement-by-construction is where most of the join cost went.
+Searching all `W` up to reach — rejected: candidate `W` values from
+pad-agreement are the only ones that can beat the baseline, and the
+search stays linear in group size. PAD on h13/h14 (load/store null
+forms) or h15 (illegal) — rejected: 4b equalisation is general-hand
+only; memory-hand null forms belong to contract selection (4c).
+
+### 65. Loop invariant selection for h11/h12 (4b)
+
+**Choice: the top two eligible function-level invariant cross-block
+values take h11/h12 at distance 0, ranked by consumer-segment count.
+Eligible means produced outside every loop, consumed inside a loop,
+no barrier use, no call crossing, not forced homed. The allocator
+never writes h11/h12 inside a loop except invariant agreement, and
+the checker counts invariant-hand writes inside loops and rejects
+any. All other invariants use normal hand residence and
+republish/agreement. Back-edge establishment for loop-carried phis
+uses the same agreed-slot machinery as joins, with back-edge pads
+and republishes counted separately; induction chains (phi latch
+input produced by an RIOP/BINOP consuming the phi value) are
+detected and counted, not specially scheduled.**
+
+Alternatives: reserving h11/h12 per loop nest level — rejected for
+4b: nested-loop invariants defined in an outer loop body are not
+function-level invariants, and per-nest reservation needs a
+write-count budget proof per iteration that the corpus does not yet
+demand; it is recorded as a 4c-era limitation. Putting every
+invariant on a quiet hand by spilling the pool — rejected: D4
+reserves exactly two hands; quietness is structural or it is not
+quiet. Special induction-variable scheduling — rejected: the
+agreed-slot back-edge path already keeps induction values resident;
+a dedicated form would be an encoding question, not an allocator
+one.
+
+### 66. ABI capture/publish virtualisation and ordering (4b)
+
+**Choice: under allocation, mailbox capture/publish decompose into
+virtual capture/publish nodes plus explicit shift/mask/sign-extend/
+or part-packing nodes replicating the skeleton template semantics
+exactly (capture: shift right by byte offset, kind 1 sign-extends
+from 32, kind != 2 sign-extends from width, kind 2 raw; publish:
+single-part mask by kind, shift left by byte offset, multi-part OR
+accumulation from LI 0). Stack argument capture/publish are atomic
+descriptor actions (`LOAD_INCOMING2`/`STORE_OUTGOING2` frame
+pseudos, fiber-safe h3 frame-address sequences). The scheduler and
+checker enforce ruling 36 order: captures before publishes, stack
+publishes before the mailbox burst, mailbox publishes descending by
+slot so slot `i` lands at hand-0 distance `i`. Wide parts, nonzero
+addends, s128, byval, and vararg VA_START/VAARG forms remain
+skeleton barriers.**
+
+Alternatives: keeping capture/publish as template gaps — rejected:
+that was the 4a boundary-home source at every call; virtualising is
+what lets live-across values home/rematerialise selectively instead
+of everything homing. Splitting stack capture/publish into
+descriptor/phase actions — rejected for the same reason as ruling
+58: atomicity keeps phase binding unambiguous until 4c. Treating
+publish order as a scheduling preference — rejected: descending
+publication is an ABI correctness condition (slot `i` at distance
+`i`), so it is a hard constraint in scheduler and checker alike.
+
+### 67. Capture chains, exported chain producers, fiber colour truth (4b)
+
+**Choice: a mailbox capture forms a singleton fiber chain — it gets
+a colour and colour sequencing, but no chain edges into or out of
+it. A chain successor reads the fiber register only when its chain
+producer did not export to a hand; a non-tail live-out producer
+exports with HAND destination, leaves the fiber register unchanged,
+and its successor reads the hand. The emitter records a value's
+fiber colour from the placement colour of the instruction that
+actually wrote the fiber register (chainless and capture producers
+included), and clears it for hand-only exports.**
+
+Alternatives: chaining capture into its consumer chain — rejected by
+evidence: capture -> adds -> sum chain containing the capture closes
+a chain-level dependency cycle that breaks colouring order under
+fiber exhaustion (the relay directed test deadlocked). Truly
+chainless capture writing at the cursor — rejected by evidence: it
+clobbered a live fiber value in `varargs.ll` entry, caught by the
+distance checker. DUAL destination for non-tail live-out producers
+so successors can still read fiber — rejected: DUAL writes both
+fiber and hand, which is the relay-clobber failure of ruling 60 in
+another form; reading the hand is one source-operand choice, not an
+extra instruction.
+
+### 68. Branch virtualisation and the unconditional-jump gap (4b)
+
+**Choice: under allocation, `G_BRCOND` becomes a virtual branch node
+(condition use plus true/false block extras, only when a distinct
+false successor exists) and `G_BRINDIRECT` a virtual indirect-branch
+node; both schedule after exit establishments, and the conditional
+branch emits SETF to the condition value's fiber before BRNZ/JMP48
+because Sail `SrcFib` reads the cursor/placement fiber. The
+unconditional `JMPX`/`JMP48` template gap remains, including the
+existing extra unconditional jump after a conditional branch
+sequence; jump-table branch forms remain barriers. Phis travel as
+generic `PHI` pseudos, not a custom VPHI: TableGen has no `isPHI`
+instruction property, and a custom pseudo made the verifier treat
+incoming uses as ordinary uses and report dominance errors. Block
+entry SETF is emitted after any `G_PHI` instructions, which must
+lead the block.**
+
+Alternatives: virtualising unconditional jumps too — deferred: the
+gap is transparent to general hands, costs one instruction the
+skeleton already paid, and removing it is a selector-shape change
+with no allocator-state benefit in 4b. A custom VPHI pseudo —
+rejected by verifier evidence above. Reading the branch condition
+from a hand instead of SETF-to-fiber — rejected: the branch forms
+read SrcFib; the SETF is the honest encoding of that constraint and
+is counted in SETF metrics.
+
+### 69. Rematerialisation eligibility and phi-edge clones (4b)
+
+**Choice: rematerialisable producers are LI, LIADDR, FRAMEADDR,
+RDSPEC of SP only, and RIOP recursively over a rematerialisable
+producer, depth-limited (D12: constants + address arithmetic).
+Consumer segments clone the producer computation internally; no
+extra MIR def is emitted. In the relay remedy ladder, an LI/LIADDR/
+RDSPEC-SP value rematerialises into the relay target hand instead of
+a relay move when that is no more expensive. A phi-edge
+rematerialisation clones directly into the phi's agreed slot, so
+establishment agrees with zero extra writes — including when the
+source is produced in the predecessor segment itself, because the
+original producer is dropped when every consumer rematerialises and
+establishment must read the clone. The producer-drop pass never
+drops a remat clone that reuses the source value index in the
+producer segment. Values crossing a call rematerialise when eligible
+and home otherwise (ruling 36: nothing hand/fiber/window-resident
+survives a call).**
+
+Alternatives: rematerialising any cheap pure recomputation —
+rejected per D12: evaluated by relay-rate metrics before admission;
+corpus relays are 0, so the wider class is unpriced. Rematerialising
+RDSPEC of any special — rejected: SP is the only special whose value
+is stable across the segment; LR/pfsp/TLS/tvec/frm are callee-
+preserved but not segment-stable in general. Cloning into a scratch
+hand then republishing to the phi slot — rejected: direct-to-slot
+clone makes the common constant-phi edge free, which is most loop
+entries.
+
+### 70. Function-level fallback escalation (4b)
+
+**Choice: allocation retries at function scope with cumulative
+fallback/checker counters. Escalation homes the cross-block values
+touching the failing segment first; if none remain hand-resident,
+the failing block falls back to memory-home expansion; then the
+whole function. Checker rejection under the corruption hook goes
+straight to block fallback, preserving the 4a directed-test
+signature, and the corruption hook searches segments until the
+corruption actually applies before claiming rejection. Fallback
+expansion covers capture/publish/stack/branch nodes and homed-phi
+edge copies, with phi edge copies expanded before branch nodes in
+fallback blocks.**
+
+Alternatives: block fallback on first failure (4a floor) — rejected
+for 4b: a duplicate agreed slot or one expiring source should home
+one value, not a block; the corpus reaches zero fallback at every
+level, so escalation granularity is priced by directed tests, not
+corpus need. Recolouring agreed slots on collision instead of
+homing — deferred: greedy assignment with distance cap 15 has not
+needed it on the corpus; recorded as a limitation. Restarting the
+whole function with a different hand partition — rejected: no
+evidence the partition, rather than one value's residence, is ever
+the failure cause.
+
+### 71. Homed phi parallel-copy semantics (4b, skeleton defect fix)
+
+**Choice: a homed phi's incoming value is stored by the predecessor
+to a per-phi temporary frame slot only; the join block copies
+temp -> phi home at entry. This applies in the selector template,
+the allocator's homed-phi path, and fallback expansion. The previous
+skeleton stored the incoming value directly to the phi home slot in
+the predecessor, so on a loop exit edge the latch overwrote the phi
+home with the next iteration's value and the exit block read the
+wrong iteration. `llvm/tests/fib.ll` encoded that wrong behaviour;
+its done compare is corrected 10 -> 11, preserving check values
+x=1, y=2 after 10 back-edge swaps over 11 iterations. Hand-resident
+phis already implemented correct SSA semantics via ring preservation
+(ruling 63).**
+
+Alternatives: keeping direct-to-home stores and documenting
+exit-edge clobber as skeleton semantics — rejected outright: it is a
+miscompile of ordinary SSA, and the baseline must be correct for
+differential testing to mean anything. Edge-split blocks for every
+phi edge — rejected: the temp slot is one store plus one join copy,
+only on the homed path, with no CFG change.
+
+### 72. Emitter/checker defect fixes carried by 4b
+
+**Choice: four pre-existing or 4a-latent defects are fixed at source
+and recorded here rather than silently absorbed. (1) RR3 SEL3/FMA
+operand 0 is a 3-bit delta field: the emitter passes
+`deltaTo(colour)` (SETF first if delta > 7) and the checker derives
+placement as `(cursor + operand) % 32`; previously both treated it
+as an absolute colour, landing select results in the wrong fiber.
+(2) Chain colour reuse walks producer-chain reachability through
+chainless memory/capture-stack nodes, and descriptor/phase ordinal
+order adds chain precedence edges (earlier memory node's producer
+chains precede later memory node's consumer chains); without both,
+colour reuse closed dependency cycles through load nodes. (3) Phi
+cross-block live segment sets include each predecessor's last
+segment, so agreed-slot assignment cannot collide a phi slot with a
+latch live-out source established in the same segment. (4) Direct
+calls select to `CALLX`, not the `CALL` pseudo: gap classification
+treats `CALL`/`CALLX`/`CALLR48` as writing all hands, so no value is
+ever hand-resident across a call by misclassification. (5) Phi
+liveness exclusion applies only at block entry: an intra-block
+segment successor (e.g. after a call gap inside a loop block) still
+carries phi values live, and gap crossing checks apply to every
+segment's gap-before, not only the first segment in a block; without
+this, loop phis stayed hand-resident across a recursive call and
+`fib.c` looped forever, now covered by a directed regression test.**
+
+Alternatives: working around each in the scheduler — rejected in
+every case: these are encoding/liveness truths, and the checkers
+exist to catch exactly this class; fixing the model the checker
+verifies against would have hidden the next instance.

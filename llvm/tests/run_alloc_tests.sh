@@ -110,4 +110,269 @@ $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc=off \
   -filetype=obj llvm/tests/mem.ll -o $TMP/off.o
 run_elf $TMP/off.o alloc-off
 
+# ---- Stage 4b directed cross-block tests ----
+# Each test: compile allocated with stats + verifier, assert the
+# mechanism's stats signature and a clean checker, run on Sail;
+# compile -dagger-alloc=off and run again (identical exit 0).
+run_both() {
+  # $1 = .ll file, $2 = label, $3 = stats grep -E pattern
+  $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc-stats \
+    -filetype=obj "$1" -o $TMP/directed.o 2> $TMP/directed.stats
+  cat $TMP/directed.stats
+  grep -Eq 'checker_failed=0' $TMP/directed.stats || {
+    echo "FAIL: $2 checker failure"; exit 1; }
+  grep -Eq "$3" $TMP/directed.stats || {
+    echo "FAIL: $2 stats signature not found: $3"; exit 1; }
+  run_elf $TMP/directed.o "$2-alloc"
+  $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc=off \
+    -filetype=obj "$1" -o $TMP/directed-off.o
+  run_elf $TMP/directed-off.o "$2-baseline"
+}
+
+cat > $TMP/diamond.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 7
+define i64 @main() {
+entry:
+  %v = load i64, ptr @g
+  %c = icmp sgt i64 %v, 0
+  br i1 %c, label %then, label %else
+then:
+  %t = add i64 %v, 1
+  br label %join
+else:
+  %e = add i64 %v, 2
+  br label %join
+join:
+  %p = phi i64 [%t, %then], [%e, %else]
+  %s = add i64 %p, %v
+  %ok = icmp eq i64 %s, 15
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4b diamond join (phi + live-through) =="
+run_both $TMP/diamond.ll diamond 'phis=[1-9].*hand_resident=[1-9]'
+
+cat > $TMP/loopcarried.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %acc = phi i64 [0, %entry], [%accnext, %loop]
+  %prev = phi i64 [1, %entry], [%acc, %loop]
+  %accnext = add i64 %acc, %i
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 10
+  br i1 %done, label %check, label %loop
+check:
+  ; last iteration i=9: acc = sum 0..8 = 36; prev = acc at i=8 = 28.
+  %ok1 = icmp eq i64 %acc, 36
+  %ok2 = icmp eq i64 %prev, 28
+  %both = and i1 %ok1, %ok2
+  br i1 %both, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4b loop-carried (induction + back-edge agreement) =="
+run_both $TMP/loopcarried.ll loopcarried \
+  'induction_chains=[1-9].*backedge_(pads|republishes)=[1-9]|backedge_(pads|republishes)=[1-9].*induction_chains=[1-9]'
+
+cat > $TMP/nested.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 7
+@h = global i64 3
+define i64 @main() {
+entry:
+  %a = load i64, ptr @g
+  %b = load i64, ptr @h
+  br label %outer
+outer:
+  %i = phi i64 [0, %entry], [%inext, %outerlatch]
+  %acc0 = phi i64 [0, %entry], [%accnext, %outerlatch]
+  br label %inner
+inner:
+  %j = phi i64 [0, %outer], [%jnext, %inner]
+  %acc = phi i64 [%acc0, %outer], [%accnext, %inner]
+  %prod = mul i64 %a, %b
+  %t = add i64 %prod, %j
+  %accnext = add i64 %acc, %t
+  %jnext = add i64 %j, 1
+  %jdone = icmp eq i64 %jnext, 4
+  br i1 %jdone, label %outerlatch, label %inner
+outerlatch:
+  %inext = add i64 %i, 1
+  %idone = icmp eq i64 %inext, 3
+  br i1 %idone, label %check, label %outer
+check:
+  ; per outer iteration: sum_j (21 + j) j=0..3 = 90; three iterations: 270.
+  %ok = icmp eq i64 %accnext, 270
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4b nested loops (invariants in h11/h12) =="
+run_both $TMP/nested.ll nested 'invariant_exports=[1-9].*invariant_loop_writes=0'
+
+cat > $TMP/calllive.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 7
+@arr = global [4 x i64] [i64 10, i64 20, i64 30, i64 40]
+define i64 @id(i64 %x) {
+  %y = add i64 %x, 1
+  ret i64 %y
+}
+define i64 @main() {
+entry:
+  %v = load i64, ptr @g
+  %p = getelementptr [4 x i64], ptr @arr, i64 0, i64 2
+  %r = call i64 @id(i64 41)
+  %w = load i64, ptr %p
+  %s1 = add i64 %v, %r
+  %s = add i64 %s1, %w
+  %ok = icmp eq i64 %s, 79
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4b call live-across (home + rematerialise) =="
+run_both $TMP/calllive.ll calllive \
+  'call_live_across_homed=[1-9].*call_live_across_remat=[1-9]'
+
+cat > $TMP/switchjoin.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 2
+define i64 @main() {
+entry:
+  %v = load i64, ptr @g
+  switch i64 %v, label %dflt [
+    i64 0, label %c0
+    i64 1, label %c1
+    i64 2, label %c2
+  ]
+c0:
+  %a = add i64 %v, 10
+  br label %join
+c1:
+  %b = add i64 %v, 20
+  br label %join
+c2:
+  %c = add i64 %v, 30
+  br label %join
+dflt:
+  %d = add i64 %v, 40
+  br label %join
+join:
+  %p = phi i64 [%a, %c0], [%b, %c1], [%c, %c2], [%d, %dflt]
+  %s = add i64 %p, %v
+  %ok = icmp eq i64 %s, 34
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4b switch join =="
+run_both $TMP/switchjoin.ll switchjoin 'joins=[1-9].*phis=[1-9]'
+
+# PAD equalisation: 16 live-through values force agreed distances > 0;
+# the join segment's establishment write sequence has an unfilled
+# position, filled by a PAD instruction, and several values agree by
+# pad-equalisation instead of republishing.
+python3 - "$TMP/padjoin.ll" <<'PYEOF'
+import sys
+n, live = 16, 15
+lines = ['target triple = "dagger64-unknown-elf"']
+for i in range(n):
+    lines.append(f'@g{i} = global i64 {i + 1}')
+lines.append('define i64 @main() {')
+lines.append('entry:')
+for i in range(n):
+    lines.append(f'  %v{i} = load i64, ptr @g{i}')
+lines.append('  %c = icmp sgt i64 %v0, 0')
+lines.append('  br i1 %c, label %then, label %else')
+lines.append('then:')
+lines.append('  %t = add i64 %v0, 100')
+lines.append('  br label %join')
+lines.append('else:')
+lines.append('  %e = add i64 %v0, 200')
+lines.append('  br label %join')
+lines.append('join:')
+lines.append('  %p = phi i64 [%t, %then], [%e, %else]')
+others = [i for i in range(n) if i != live]
+for i in others:
+    lines.append(f'  %w{i} = mul i64 %v{i}, 3')
+lines.append(f'  %s0 = add i64 %p, %w{others[0]}')
+for k, i in enumerate(others[1:], 1):
+    lines.append(f'  %s{k} = add i64 %s{k - 1}, %w{i}')
+lines.append('  br label %check')
+lines.append('check:')
+lines.append(f'  %tt = add i64 %s{len(others) - 1}, %v{live}')
+# p = 101, sum 3*(1..15) = 360, v15 = 16: total 477.
+lines.append('  %ok = icmp eq i64 %tt, 477')
+lines.append('  br i1 %ok, label %pass, label %fail')
+lines.append('pass:')
+lines.append('  ret i64 0')
+lines.append('fail:')
+lines.append('  ret i64 1')
+lines.append('}')
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PYEOF
+echo "== 4b PAD equalisation at join =="
+run_both $TMP/padjoin.ll padjoin 'pads=[1-9].*pad_agreements=[1-9]'
+
+# Loop phis live across a recursive call inside the loop block: the
+# phi values must home (ruling 36), not stay hand-resident across the
+# call gap between intra-block segments. Tail-recursion accumulator
+# shape from fib.c -O2.
+cat > $TMP/loopcall.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+define i64 @fib(i64 %n) {
+entry:
+  %cmp6 = icmp slt i64 %n, 2
+  br i1 %cmp6, label %return, label %if.end
+if.end:
+  %n.tr = phi i64 [%sub1, %if.end], [%n, %entry]
+  %acc = phi i64 [%add, %if.end], [0, %entry]
+  %sub = add i64 %n.tr, -1
+  %call = call i64 @fib(i64 %sub)
+  %sub1 = add i64 %n.tr, -2
+  %add = add i64 %call, %acc
+  %cmp = icmp ult i64 %n.tr, 4
+  br i1 %cmp, label %return, label %if.end
+return:
+  %acc.l = phi i64 [0, %entry], [%add, %if.end]
+  %n.l = phi i64 [%n, %entry], [%sub1, %if.end]
+  %ret = add i64 %n.l, %acc.l
+  ret i64 %ret
+}
+define i64 @main() {
+entry:
+  %r = call i64 @fib(i64 15)
+  %ok = icmp eq i64 %r, 610
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4b loop phis live across recursive call =="
+run_both $TMP/loopcall.ll loopcall 'call_live_across_homed=[1-9]'
+
 echo "ALL ALLOC TESTS PASS"

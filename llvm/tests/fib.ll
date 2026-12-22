@@ -28,10 +28,10 @@ loop:
   %x = phi i64 [1, %loop_init], [%y, %loop]
   %y = phi i64 [2, %loop_init], [%x, %loop]
   %inext = add i64 %i, 1
-  %done = icmp eq i64 %inext, 10
+  %done = icmp eq i64 %inext, 11
   br i1 %done, label %check, label %loop
 check:
-  ; 10 swaps: x back to 1, y back to 2
+  ; 11 iterations, 10 back-edge swaps: last-iteration x back to 1, y back to 2
   %xok = icmp eq i64 %x, 1
   %yok = icmp eq i64 %y, 2
   %both = and i1 %xok, %yok
