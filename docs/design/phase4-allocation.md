@@ -1034,6 +1034,23 @@ section; the metric is non-volatile unknown share, with all-loads
 reported for continuity. Stop rule per attack: under 2 percentage
 points of movement, record and move on.
 
+Attack 2 (MemoryPhi aligned-producer proof) landed: a covering
+producer set proves guaranteed mode when every path's last may-alias
+store is in the set (exact CFG reachability avoiding candidate
+positions) and members align at one STA distance -- join branches
+grouped by dep, or a loop-carried store at the per-iteration aligned
+distance with a preheader producer aligned for the first iteration.
+The same set proves chained mode without dep alignment when all
+members share the load's alias class (frontier[k] snapshots a
+covering member; walk stops at full coverage). Position alignment,
+not identity, per lsq-hands.md. Directed tests: aligned join and
+loop-carried guaranteed, misaligned join and missing-preheader
+negatives downgrade to unknown, all checked-contract clean and
+differential-identical vs baseline. Corpus movement: **0 loads**
+(non-volatile unknown stays 38/57 = 66.7%; the 2 loop-carried
+mini_printf loads have no static cover, so no aligned set exists).
+Under the 2-point stop rule; recorded and moving on.
+
 ### 6.4 TODO: 4-lane configuration needs investigation (logged 2026-12-22)
 
 TODO (user, 2026-12-22): the 4-lane configuration needs

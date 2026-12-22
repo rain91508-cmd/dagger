@@ -521,6 +521,125 @@ grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt3.stats || {
   echo "FAIL: contract corruption not rejected"; exit 1; }
 run_elf $TMP/corrupt3.o corrupt-contract
 
+# --- Section 6.3 attack 2: MemoryPhi aligned-producer proof ---
+# Join producers at the same STA distance prove guaranteed (position
+# alignment, not identity); a misaligned join with an unknown-address
+# store on one path downgrades to unknown; a loop-carried producer
+# with an aligned preheader producer proves guaranteed; without the
+# preheader producer the first iteration is unproved and downgrades.
+cat > $TMP/align_join.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 0
+define i64 @f(i64 %c) {
+entry:
+  %cond = icmp ne i64 %c, 0
+  br i1 %cond, label %then, label %else
+then:
+  store i64 7, ptr @g
+  br label %join
+else:
+  store i64 9, ptr @g
+  br label %join
+join:
+  %v = load i64, ptr @g
+  ret i64 %v
+}
+define i64 @main() {
+  %a = call i64 @f(i64 1)
+  %b = call i64 @f(i64 0)
+  %s = add i64 %a, %b
+  %ok = icmp eq i64 %s, 16
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 aligned join producer (guaranteed) =="
+run_both $TMP/align_join.ll align-join 'aligned_guaranteed=[1-9]'
+
+cat > $TMP/align_join_mis.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 0
+@h = global i64 0
+define i64 @f(i64 %c, ptr %q) {
+entry:
+  %cond = icmp ne i64 %c, 0
+  br i1 %cond, label %then, label %else
+then:
+  store i64 7, ptr @g
+  store i64 1, ptr %q
+  br label %join
+else:
+  store i64 9, ptr @g
+  br label %join
+join:
+  %v = load i64, ptr @g
+  ret i64 %v
+}
+define i64 @main() {
+  %a = call i64 @f(i64 1, ptr @h)
+  %b = call i64 @f(i64 0, ptr @h)
+  %s = add i64 %a, %b
+  %ok = icmp eq i64 %s, 16
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 misaligned join producer (downgrades) =="
+run_both $TMP/align_join_mis.ll align-join-mis 'aligned_guaranteed=0 .*mode_unknown=[1-9]|mode_unknown=[1-9].*aligned_guaranteed=0'
+
+cat > $TMP/align_loop.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 0
+define i64 @main() {
+entry:
+  store i64 1, ptr @g
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %v = load i64, ptr @g
+  %vnext = add i64 %v, 1
+  store i64 %vnext, ptr @g
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 10
+  br i1 %done, label %exit, label %loop
+exit:
+  %r = load i64, ptr @g
+  %ok = icmp eq i64 %r, 11
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 loop-carried aligned producer (guaranteed) =="
+run_both $TMP/align_loop.ll align-loop 'aligned_guaranteed=[1-9]'
+
+cat > $TMP/align_loop_nopre.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 5
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %v = load i64, ptr @g
+  %vnext = add i64 %v, 1
+  store i64 %vnext, ptr @g
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 10
+  br i1 %done, label %exit, label %loop
+exit:
+  %r = load i64, ptr @g
+  %ok = icmp eq i64 %r, 15
+  br i1 %ok, label %pass, label %fail
+pass: ret i64 0
+fail: ret i64 1
+}
+EOF
+echo "== 6.3 loop-carried without preheader producer (downgrades) =="
+run_both $TMP/align_loop_nopre.ll align-loop-nopre 'aligned_guaranteed=0 .*mode_unknown=[1-9]|mode_unknown=[1-9].*aligned_guaranteed=0'
+
 
 # ---- Stage 4d directed multi-lane tests ----
 # Wide DAG: four independent chains fork/join; partition must split
