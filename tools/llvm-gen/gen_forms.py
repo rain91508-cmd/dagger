@@ -212,11 +212,39 @@ td.append("  let AsmString = asm;")
 td.append("  bits<64> Inst;")
 td.append("}")
 td.append("")
+# Codegen flags (Phase 3). Every emitted form has side effects: hand /
+# fiber / descriptor state is invisible to LLVM, so no pass may move,
+# duplicate, or delete these instructions. Descriptor forms carry the
+# memory flags; control forms are branches/terminators/calls.
+CALLS = {"CALL32", "CALLR48", "CALLX"}
+BRANCHES = {"BRZ", "BRNZ", "BRS_Z", "BRS_NZ", "BEQ", "BNE", "BLT", "BGE",
+            "BLTU", "BGEU", "JMP48", "JMPX"}
+INDIRECT = {"JMP48", "JMPX"}
+LOADS = {"LDOP16", "LDOPX"}
+STORES = {"STOP16", "STOPX"}
+
+def flags(name):
+    fl = ["hasSideEffects = 1"]
+    if name in CALLS:
+        fl.append("isCall = 1")
+    if name in BRANCHES:
+        fl += ["isBranch = 1", "isTerminator = 1"]
+    if name in INDIRECT:
+        fl.append("isIndirectBranch = 1")
+    if name in LOADS:
+        fl.append("mayLoad = 1")
+    if name in STORES:
+        fl.append("mayStore = 1")
+    return fl
+
 for f in forms:
     n = nops(f)
     ins = ", ".join(["i64imm:$op%d" % i for i in range(n)])
-    td.append('def %s : DAGGERInst<%d, (outs), (ins %s), "%s">;'
+    td.append('def %s : DAGGERInst<%d, (outs), (ins %s), "%s"> {'
               % (f[0], f[2], ins, f[1]))
+    for fl in flags(f[0]):
+        td.append("  let %s;" % fl)
+    td.append("}")
 td.append("")
 open(sys.argv[1], "w").write("\n".join(td))
 

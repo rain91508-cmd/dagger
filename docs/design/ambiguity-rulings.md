@@ -1020,3 +1020,153 @@ rejected: i128 aggregates/returns cross the ABI as two slots and
 their in-memory alignment must be stated for the legalizer and
 for aggregate slot packing to agree. Toolchain convention, not
 ISA.
+
+### 40. Packed-struct return demotion
+
+**Choice: `canLowerReturn` simulates slot packing with natural
+alignment from the split parts; a packed aggregate whose parts
+would pack differently may conservatively demote to sret.**
+Consistent within the toolchain (caller and callee agree), so
+compiled code is correct; the deviation is only against
+hand-written assembly expecting the packed layout in mailbox
+slots. Revisit when clang ABI tests exist.
+
+Alternatives: exact packed-layout simulation — rejected for the
+skeleton: it duplicates the packing logic in a second form that
+must agree with `assignSlots` forever, for an edge case no
+current test exercises.
+
+### 41. Float/integer slot canonical form under one bank
+
+**Choice: one register bank; the internal home-slot form is
+sign-extended for both narrow integers and float bits (s1 as
+0/1). Float values are masked to the ABI form (low 32 bits,
+high zero) only at call boundaries.** LLT does not distinguish
+f32 from s32, so the selector cannot branch on float-ness; narrow
+loads zero-extend in hardware and the template sign-extends to
+canonical form for both. Sound because every float consumer
+masks or truncates at boundaries (publish/capture kinds, stores,
+bitcast normalization).
+
+Alternatives: a second FP bank so RegBankSelect tags float vregs
+— rejected: banks carry no allocation meaning in the skeleton
+(ruling 35) and a second bank complicates every generic-op
+mapping to recover information the canonical form makes
+unnecessary. Zero-extended float slots with sign-extended
+integer slots — rejected: indistinguishable at load time, which
+is exactly where the choice would have to be made.
+
+### 42. Empty aggregate slots
+
+**Choice: an empty aggregate argument or return consumes zero
+slots.** No mailbox slot is published or captured for it.
+
+Alternatives: one slot for uniformity — rejected: it shifts
+every following slot for a value that carries no bits, and
+matches no C ABI precedent (empty structs are a GNU extension
+with size 0 in this data layout).
+
+### 43. Frame alignment above 16
+
+**Choice: a frame object requiring alignment > 16 is a loud
+diagnostic.** SP is 16-byte aligned at entry and calls (ruling
+36) and the skeleton does no stack realignment.
+
+Alternatives: dynamic realignment in the prologue — rejected
+for the skeleton: it needs a frame pointer or a second saved
+SP, both excluded by ruling 35; revisit if over-aligned locals
+appear in real code.
+
+### 44. Switch and jump tables
+
+**Choice: supported.** `G_BRJT` selects to load-entry + `JMP48`;
+the table holds absolute addresses, its base materialized by
+LI64 relocation like any global. Blockaddress likewise.
+
+Alternatives: reject switches to compare chains — rejected:
+the translator already produces the jump-table form and the
+template is three instructions; refusing would push a common
+construct onto a diagnostic for no correctness gain.
+
+### 45. Prefetch hint dropped
+
+**Choice: `G_PREFETCH` selects to nothing.** A hint with no
+architectural effect; dropping it is semantics-preserving and
+the skeleton has no stream/prefetch policy (ruling 35).
+
+Alternatives: emit a prefetch descriptor — rejected: descriptor
+emission is Phase 4 policy and a stray descriptor would consume
+load-window ordinals the templates account for exactly.
+
+### 46. Thread-local globals rejected
+
+**Choice: a thread-local global is a loud selector diagnostic**
+until a TLS relocation exists; crt0 still establishes the dummy
+TLS block (ruling 38). Materializing the link-time address
+would silently read the initial image instead of the thread
+copy.
+
+Alternatives: absolute addressing into the single static block
+(single-threaded assumption) — rejected: silently wrong the
+moment a second thread or a real TLS segment layout exists, and
+the failure mode is data corruption, not a diagnostic.
+
+### 47. Dynamic alloca rejection point
+
+**Choice: `G_DYN_STACKALLOC` is illegal in the legalizer**, so
+VLA/dynamic alloca (including a static alloca the translator
+classifies dynamic because it is not at the entry-block top)
+fails with the legalizer diagnostic. Fixed frames only (ruling
+36).
+
+Alternatives: lower dynamic alloca to SP arithmetic — rejected:
+it breaks the fixed-frame outgoing-area accounting and the
+reserved call frame; Phase 4 may revisit with a frame pointer.
+
+### 48. Libcall name registration
+
+**Choice: compiler-rt/libc standard names (`memcpy`, `__adddf3`,
+`__divti3`, `__popcountdi2`, …) are registered explicitly in
+`initLibcallLoweringInfo`.** The `dagger64-unknown-elf` triple
+has no libc personality, so the default availability predicates
+mark the standard implementations unavailable and every libcall
+legalization would fail. FP arithmetic/comparison/conversion,
+i128 div/rem, bit-count intrinsics, and the memory intrinsics
+legalize to these names; `cttz` lowers (no RTLIB cttz libcall
+exists).
+
+Alternatives: give the triple a fake OS/libc personality —
+rejected: it would silently enable unrelated libc assumptions
+across LLVM. Custom DAGGER-prefixed names — rejected: the
+standard names are what a future compiler-rt/libc port provides.
+
+### 49. Nominal DWARF register numbers
+
+**Choice: SP=1, LR=2, X0–X7=3–10 as DWARF register numbers** so
+`.eh_frame` emission has a return-address-register encoding and
+does not assert. No unwind consumer exists in the skeleton; the
+linker script discards `.eh_frame`.
+
+Alternatives: suppress CFI entirely — rejected: it fights the
+AsmPrinter's defaults at several points and breaks again the
+moment debug info is requested; nominal numbers are one
+TableGen line each.
+
+### 50. Implicit operands on slot pseudos
+
+**Choice: `LOAD_SLOT` carries an implicit use and the addend-0
+`STORE_SLOT` an implicit def naming the home vreg; a PHI
+destination's implicit def is a discarded temporary-slot load
+at the PHI block top, and PHI edge copies carry no implicit
+def.** Consumer templates read the slot, not the vreg, so
+without these operands the selector's dead-def elimination
+deletes producers whose uses were already selected, and the
+machine verifier sees uses without defs. The PHI def must
+dominate all uses, which no single edge copy does.
+
+Alternatives: mark every generic instruction side-effecting —
+impossible, generic descriptors are fixed. FAKE_USE operands —
+rejected: the def instruction is erased by selection, leaving
+the use def-less for the verifier. Skip `-verify-machineinstrs`
+— rejected: the verifier is the cheapest correctness gate the
+skeleton has.

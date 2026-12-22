@@ -1,8 +1,10 @@
 # LLVM backend — DAGGER MC layer (Phase 2) + codegen design (Phase 3)
 
 Status: MC layer complete, 2026-12-22 (chunks 1-5); Phase 3 codegen
-design recorded 2026-12-22 (chunk 1, docs only — skeleton
-implementation follows). The Sail model (`sail/`) is the semantic
+design recorded 2026-12-22 (chunk 1); Phase 3 chunk 2 (GlobalISel
+integer core) implemented 2026-12-22 — llc compiles hand-written IR to
+objects that link with the crt0 below and execute on Sail
+(`llvm/tests/run_codegen.sh`). The Sail model (`sail/`) is the semantic
 oracle; this note records the LLVM fork, build recipe, assembly
 syntax choices, parity evidence, and the Phase 3 design including
 calling-convention ABI v1 and crt0 obligations. Encoding spec:
@@ -413,7 +415,7 @@ allocator). Suggested region sizes, overridable in the script:
 stack 1 MiB, descriptor stack 4 KiB. These are platform defaults,
 not ABI.
 
-## Implementation plan (Phase 3 chunks after this one)
+## Implementation record (Phase 3 chunk 2, implemented)
 
 LLVM fork (`dagger` branch; user approved processing/building the
 LLVM tree 2026-12-22), under `llvm/lib/Target/DAGGER/`:
@@ -445,12 +447,45 @@ This repo:
 
 - `llvm/crt0/crt0.s` + `llvm/crt0/dagger.ld`: crt0 and linker
   script per the obligations above.
-- `llvm/tests/`: extend the parity harness — compile C to asm
-  with llc, assemble/link, run on Sail, check exit code/output.
-  Directed cases per ABI feature: >8 slots, aggregates both
-  sides of 16 bytes, sret, varargs (named ≤ 8 and > 8), FP
-  slots, recursion (LR discipline), loops/joins (memory-home
-  correctness), unknown-mode aliasing (store then aliased load).
+- `llvm/tests/`: `run_codegen.sh` compiles hand-written IR with
+  llc (`-verify-machineinstrs`), links crt0 + test + `libc.ll`
+  (byte-loop memcpy/memmove/memset libcall stubs compiled by the
+  backend itself), runs on Sail, checks exit 0. Directed cases:
+  integer widths/div-rem/shifts/icmp/select/extensions (`arith`),
+  recursion + PHI swap (`fib`), >8 slots, aggregates both sides
+  of 16 bytes, sret, byval (`args`), varargs crossing into stack
+  slots (`varargs`), load/store sizes, unaligned, globals,
+  unknown-mode aliasing, memory intrinsics (`mem`), indirect
+  calls + switch/jump table (`indirect`), FP/i128 libcall symbols
+  + i128 narrowing (`libcalls`). MC parity (`run_parity.sh`) and
+  Sail `make test` (42/42) still pass.
+
+Implementation notes (chunk 2):
+
+- Pass pipeline is wholesale-overridden: IRTranslator, Legalizer,
+  RegBankSelect, InstructionSelect, then PEI only. No scheduling,
+  LICM, peephole, branch folding, block placement, or RA runs
+  after selection; `GlobalISelAbort` is on (unselected/unlegalized
+  input is a loud error, never an SDAG fallback).
+- Canonical slot form: narrow integers sign-extended in the 64-bit
+  home slot (s1 as 0/1); float bits sign-extended internally and
+  masked to the ABI form (low 32, high zero) at call boundaries
+  (ruling 41). One register bank; SP/LR plus fictional X0–X7 in
+  GPR64 exist for GISel well-formedness and are never emitted.
+- Frame pseudos (`LOAD_SLOT`/`STORE_SLOT`/…) carry a real frame
+  index and are expanded by PEI's `eliminateFrameIndex`; slot
+  pseudos also carry an implicit use/def naming the home vreg so
+  dead-def elimination and the machine verifier see the value
+  flow the memory-home templates implement (ruling 50).
+- Far branches always (`BRNZ` over `JMP.X` false, `JMP.X` true)
+  and direct calls always `CALL.X`: layout-independent, no
+  relaxation. Descriptor+phase pairs are adjacent in program
+  order, unknown mode, alias class 0 (ruling 37).
+- FP arithmetic/comparison/conversion, i128 div/rem, bit-count
+  intrinsics, and memory intrinsics legalize to compiler-rt/libc
+  libcall names, registered explicitly because the
+  unknown-OS triple predicates mark them unavailable (ruling 48).
+  i128 add/mul/logic narrow to s64 pairs and execute.
 
 ## Skeleton limitations (explicit, not silent)
 
@@ -464,9 +499,12 @@ This repo:
   via the §7.12 inventory but are libc work, not skeleton work.
 - No atomics, no FENCE emission (reserved encodings trap,
   ruling 30; O4/O5 own ordering).
-- TLS is the crt0-installed static block with positive offsets;
-  dynamic TLS models (general-dynamic etc.) are unsupported until
-  a runtime exists to support them.
+- TLS: crt0 installs a dummy block; thread-local globals are
+  rejected with a diagnostic until a TLS relocation exists
+  (ruling 46). Dynamic TLS models remain unsupported.
+- Frame objects needing alignment > 16 are rejected (SP is only
+  16-byte aligned, no realignment; ruling 43). Packed-struct
+  returns may conservatively demote to sret (ruling 40).
 - llc is the Phase 3 driver (`-mtriple=dagger64-unknown-elf`);
   clang is not yet in the build, so C input goes through a host
   clang emitting DAGGER-triple IR only once clang target support
