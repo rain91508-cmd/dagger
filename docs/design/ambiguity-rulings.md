@@ -23,6 +23,9 @@ descriptor-stack execute completion, under the same instruction.
 Ruling 30 was added 2026-12-22 during the final leftovers sweep
 (zero execute stubs for defined encodings), under the same
 instruction.
+Rulings 31-33 were added 2026-12-22 during the LLVM MC layer
+(compiler Phase 2), under the same instruction; they are toolchain
+conventions, not ISA.
 
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
@@ -63,6 +66,9 @@ cost; reversibility.
 | 28 | Spill/refill faults; forged descriptor image | No fault cause for spill/refill traffic (runtime region assumed mapped); forged fields preserved, reserved-form descriptor inert, watermark saturates | pinned |
 | 29 | Overflow underflow; LDESC trap state | pfsp < n×16 is overflow with tfaddr the wrapped attempted pfsp; overflow/illegal LDESC changes no state incl. cursor | pinned |
 | 30 | FENCE execute behaviour in v1 | FENCE32 and SYS64 FENCE (sysop 2) are reserved encodings and trap as illegal instructions (cause 0); not a nop, not a descriptor drain point, until O4/O5 define ordering | pinned |
+| 31 | LLVM triple / target registration | dagger64-unknown-elf, experimental target on branch dagger from llvmorg-23.1.8; MC lane validation assumes 8 lanes unless -mattr=+lanesN | platform |
+| 32 | ELF e_machine / relocations | EM_DAGGER 0xDA66 provisional private value; R_DAGGER_* 0-12 RELA; lld elf64ldagger; Sail loader vendored elf.c accepts 0xDA66 | platform |
+| 33 | Assembler syntax details | Placement first operand, width by operands + .32/.48/.64 force suffixes, descriptor kind/mode names, bracket fields, .pfdesc directive; printed asm re-assembles identical | platform |
 
 ## Entries
 
@@ -725,3 +731,80 @@ O5. Directed test: handler-observed FENCE32 (with a store
 descriptor pending across the trap; its phases bind after the
 skip-and-TRET and the stored value round-trips) and SYS64
 FENCE, both cause 0 with tfaddr 0.
+
+### 31. LLVM triple and target registration
+
+**Choice: triple `dagger64-unknown-elf`, arch name `dagger64`,
+registered as an LLVM experimental target** on a dedicated
+`dagger` branch from the llvmorg-23.1.8 stable tag (external-repo
+branch policy). The MC layer is the whole of Phase 2: no codegen,
+no clang in the build. Lane-count validation in assembler and
+disassembler assumes 8 implemented lanes (the encoding maximum,
+ruling 3) unless narrowed with `-mattr=+lanesN`.
+
+Alternatives: `dagger-unknown-elf` without the 64 — rejected:
+pointer width is the one fact every LLVM consumer asks the triple
+for, and the riscv32/riscv64 precedent names it in the arch.
+Registering as a non-experimental target — rejected: experimental
+is LLVM's own marker for exactly this maturity, and it keeps
+`LLVM_TARGETS_TO_BUILD=all` builds honest. Assuming a smaller
+default lane count (the Sail model's default 4) — rejected: MC
+must accept every encoding some implementation may execute;
+narrowing is opt-in per implementation. Platform/toolchain
+convention, recorded in `llvm-backend.md`; not ISA.
+
+### 32. ELF machine number and relocations
+
+**Choice: `e_machine` = EM_DAGGER 0xDA66, a provisional private
+value; relocations R_DAGGER_* numbered 0–12** (NONE, 8/16/32/64,
+BR8/BR14/BR15/CALL26 parcel-PC-relative, LI26/LI42 absolute,
+JMP24/CALLX32 byte-offset), RELA addends, lld emulation
+`elf64ldagger`. The Sail loader ignores e_machine; the Sail test
+fixture encoder moves from the RISC-V placeholder 0xF3 to 0xDA66
+so assembler, linker, disassembler and fixtures agree. Fixups sit
+at the instruction address with the field bit position as offset,
+so PC-relative values are target − instruction PC, matching the
+parcel convention (§0). No relaxation in v1.
+
+Alternatives: keep 0xF3 — rejected: objdump/readelf/lld would
+identify DAGGER objects as RISC-V and decode them wrongly; the
+placeholder was only ever safe inside the Sail fixtures. Claim an
+unassigned low e_machine value — rejected: low values are the
+assigned registry's space; a clearly private high value cannot be
+mistaken for an assignment and is trivially replaced if a real
+number is ever allocated. REL instead of RELA — rejected: field
+positions are not byte-aligned, so in-place addends would need
+field extraction at every consumer; RELA keeps the addend whole.
+Platform convention, recorded in `llvm-backend.md` and
+`sail/README.md`; not ISA. Reopens if a registered e_machine is
+ever sought.
+
+### 33. Assembler syntax details §8.2 left open
+
+**Choice:** placement is the first operand (`add @+1, &h2, h3.5,
+s1.0`; `li.64 @0.0, &h0, msg`), delta 0 omittable, absolute
+placement required for absolute forms. Width selected by operands
+(short source ⇒ RR32, full ⇒ RR48; placement/immediate range for
+RI/LI), forcible with `.32`/`.48`/`.64` suffixes; SYS forms
+default to 16-bit, `.32`/`.64` force wider. Descriptor kinds
+`se/ze/fp/pf`; bracketed fields `[dep=] [class=] [link=]
+[stream=] [reuse, off=]`, omitted fields default 0/none. PFCONF
+and `.pfdesc` counts are semantic (elements, rows, rowlen), not
+raw value−1 fields. FP rounding suffix `.rne/.rtz/.rdn/.rup/.rmm`,
+omitted = dyn. `call <label>` is CALL32 only; far/indirect are
+`callr` (JMP48 link) and `call.x`/`jmp.x`. Printed assembly
+re-assembles to the identical encoding (round-trip tested over
+every form).
+
+Alternatives: placement before the mnemonic (the literal §8.2
+"prefix" reading) — rejected: LLVM's parser interface hands the
+target parser the mnemonic first, so pre-mnemonic placement would
+need lexer surgery for no expressive gain. Defaulting absolute
+placement to @0.0 — rejected: absolute forms re-base the cursor,
+and a silent default would hide exactly the cursor discipline
+the ISA makes the compiler own. Raw value−1 counts in syntax —
+rejected: the encoding trick should not leak into source; the
+assembler owns it. Linker relaxation for `call` — deferred, not
+rejected: it needs a reserved scratch hand convention the ABI
+has not pinned. Toolchain convention, recorded in
+`llvm-backend.md`; not ISA.

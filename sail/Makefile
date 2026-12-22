@@ -29,8 +29,9 @@ SOFTFLOAT_INC   ?= -I$(SOFTFLOAT_DIR)/source/include \
 
 MODEL := types.sail state.sail platform.sail memory.sail decode.sail fp.sail execute.sail main.sail
 SAIL_LIB := $(shell $(SAIL) --dir)/lib
+# elf.c is vendored locally (EM_DAGGER acceptance, ruling 32).
 RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
-           $(SAIL_LIB)/sail_failure.c $(SAIL_LIB)/elf.c $(SAIL_LIB)/cJSON.c
+           $(SAIL_LIB)/sail_failure.c elf.c $(SAIL_LIB)/cJSON.c
 
 MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
             mem_reuse mem_cond mem_prefetch mem_loop ambig_core \

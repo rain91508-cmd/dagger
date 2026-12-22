@@ -458,8 +458,8 @@ and exact output where a program prints.
   (rulings 4, 3, 8). `fetch_odd.elf`: fetch fault cause 6,
   exit 134 (ruling 7).
 
-The ELF `e_machine` is the RISC-V placeholder 0xF3 (no DAGGER machine
-number exists); the Sail runtime loader ignores it. Memory tests
+The ELF `e_machine` is EM_DAGGER 0xDA66, a provisional private-use
+value (ambiguity ruling 32); the Sail runtime loader ignores it. Memory tests
 use a second PT_LOAD data segment at 0x20000 for initial patterns.
 
 ## Ambiguity rulings, platform conventions, model limitations
@@ -490,8 +490,8 @@ publishes -38 (ENOSYS), using the S7.12 mailbox transport.
 No-handler trap: report and halt with exit 128 + cause.
 Contract breach exit 4 (the only model-internal failure; there
 is no not-implemented exit), step limit 10,000,000 (reported as
-a breach). ELF `e_machine` = 0xF3
-(RISC-V placeholder; loader ignores it). Trace via
+a breach). ELF `e_machine` = 0xDA66
+(EM_DAGGER provisional private value, ruling 32; loader ignores it). Trace via
 `DAGGER_TRACE=1`. Platform memory map (ruling 12): only address 0
 faults, every other address is cacheable RAM, unaligned accesses
 allowed (architecturally required); `time` is tied to `cycle`.

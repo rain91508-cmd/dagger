@@ -2054,7 +2054,7 @@ def write_elf(path, payload, data=None):
         "<16sHHIQQQIHHHHHH",
         b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8),  # 64-bit, LE, SysV
         2,          # ET_EXEC
-        0xF3,       # e_machine: RISC-V (no DAGGER number; loader ignores)
+        0xDA66,     # e_machine: EM_DAGGER provisional private value (ruling 32)
         1,          # version
         BASE,       # entry
         ehdr_size,  # phoff

@@ -1,6 +1,6 @@
 # LLVM backend — DAGGER MC layer (Phase 2)
 
-Status: MC layer bring-up, 2026-12-22. The Sail model (`sail/`) is
+Status: MC layer complete, 2026-12-22 (chunks 1-5). The Sail model (`sail/`) is
 the semantic oracle; this note records the LLVM fork, build recipe,
 assembly syntax choices, and parity evidence. Encoding spec:
 `isa-encoding.md` (§8 MC notes). Ambiguity rulings 31–33 cover the
@@ -86,3 +86,40 @@ suffix `.rne/.rtz/.rdn/.rup/.rmm`, omitted = dyn. Pseudos from
 ## Parity evidence
 
 Chunk 1 (bring-up): stock build green — llvm-mc/ld.lld report 23.1.8, X86 registered; build dir 847 MB, sparse tree 1.8 GB. One sparse-checkout gap found and fixed: lld MachO needs libunwind headers.
+
+Chunks 2-5 (skeleton, MC definitions, parity, ELF+link), fork
+commit b385f07c9 on branch `dagger` (38 files, +3339 lines vs
+llvmorg-23.1.8; local only). `llvm-mc --version` registers
+`dagger64 [experimental]`. Parity suite `llvm/tests/run_parity.sh`
+(all checks pass, 2026-12-22):
+
+- hello/mem/fp assemble + link with ld.lld `-m elf64ldagger`,
+  e_machine da66, entry 0x10000.
+- hello linked .text+msg is byte-identical (87 bytes) to the Sail
+  fixture encoder's `build_test()` output.
+- Sail emulator runs all three: hello prints `hello dagger`,
+  mem (store -> guaranteed-forwarding load) and fp (FP loads +
+  fadd bit-pattern check) exit 0. This required vendoring the Sail
+  runtime `elf.c` into `sail/` with EM_DAGGER acceptance: the stock
+  loader rejects unknown e_machine values (it does not ignore
+  them), so the fixture encoder's move 0xF3 -> 0xDA66 (ruling 32)
+  initially broke every Sail test; with the vendored loader,
+  `make test` in `sail/` is 42/42 again.
+- Round-trip corpus: every form once (196 instructions, 984
+  bytes); objdump output re-assembles and links to identical
+  .text. Printed branch targets are absolute addresses and resolve
+  through relocations, so the comparison is on linked output.
+  Relocatable LI/JMP.X fields print as 0 (standard objdump
+  behaviour), so the corpus uses numeric operands there; LI42 /
+  CALLX32 relocations are covered by mem/fp.
+- Illegal encodings rejected: assembler refuses PAD15,
+  prefetch-kind with guaranteed mode, remote special source,
+  lane 8 placement; disassembler does not decode PAD15 bytes.
+  The disassembler also decodes the Sail fixture ELFs directly.
+
+Implementation notes: TableGen opcode enum order is alphabetical,
+not form-table order — the parser looks forms up by mnemonic +
+syntax, never opcode arithmetic. The MC lexer keeps `.` inside
+identifiers, so `h<hand>.<dist>` arrives as one token and dotted
+mnemonics need no rejoining. Instruction size by length code is
+{2,4,6,8}, not a power-of-two shift.

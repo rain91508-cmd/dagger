@@ -7,13 +7,15 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 def edit(path, pairs):
     p = os.path.join(ROOT, path)
     s = open(p).read()
+    orig = s
     for old, new in pairs:
         if new in s:
             continue
         assert old in s, f"{path}: anchor not found: {old[:80]!r}"
         s = s.replace(old, new, 1)
-    open(p, "w").write(s)
-    print("patched", path)
+    if s != orig:
+        open(p, "w").write(s)
+        print("patched", path)
 
 edit("llvm/include/llvm/TargetParser/Triple.h", [
     ("    dxil,        // DXIL 32-bit DirectX bytecode\n",
@@ -22,12 +24,16 @@ edit("llvm/include/llvm/TargetParser/Triple.h", [
 ])
 
 edit("llvm/lib/TargetParser/Triple.cpp", [
-    # getArchTypeName
-    ('  case msp430:\n    return "msp430";\n',
-     '  case msp430:\n    return "msp430";\n  case dagger64:\n    return "dagger64";\n'),
-    # getArchTypePrefix
-    ('  case avr:\n    return "avr";\n',
-     '  case avr:\n    return "avr";\n\n  case dagger64:\n    return "dagger";\n'),
+    # getArchTypeName (anchor includes following case: unique)
+    ('  case dxil:\n    return "dxil";\n',
+     '  case dagger64:\n    return "dagger64";\n  case dxil:\n    return "dxil";\n'),
+    # getArchTypePrefix (blank-line separated cases there)
+    ('  case avr:\n    return "avr";\n\n  case ppc64:\n',
+     '  case avr:\n    return "avr";\n\n  case dagger64:\n    return "dagger";\n\n  case ppc64:\n'),
+    # getObjectFormat
+    ('  case Triple::dxil:\n    return Triple::DXContainer;\n',
+     '  case Triple::dagger64:\n    return Triple::ELF;\n\n'
+     '  case Triple::dxil:\n    return Triple::DXContainer;\n'),
     # parseArch
     ('          .Case("msp430", Triple::msp430)\n',
      '          .Case("msp430", Triple::msp430)\n'
