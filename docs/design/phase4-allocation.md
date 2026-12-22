@@ -1746,6 +1746,10 @@ co-locates its producer chain with consumers under the priced
 objective (ruling 87); rematerialisation on import is implemented
 for LI/LIADDR/FRAMEADDR/RIOP producers but not signature-asserted.
 
+Commits: LLVM fork branch `dagger` `21007abe0` (pushed to
+`dagger-llvm`); dagger tests/metrics/docs committed and pushed
+(this commit).
+
 Verification: MC parity pass; Sail `make test` 62/62 pass; IR
 codegen suite pass allocated and `-dagger-alloc=off` with
 identical exit lines; C suite (-O2/-O0) pass allocated and
@@ -1811,3 +1815,175 @@ binding constraint. Answering the CoreMark-class question needs
 a clean-room wide integer control+list workload (linked-list
 traversal, state machine, matrix/CRC kernels) in the corpus —
 fetch-at-test-time or clean-room per D10, not vendored CoreMark.
+
+### Stage 4e record (2026-12-22)
+
+Implemented: prefetch streams (§6.2, D9). Entry criteria,
+verbatim: "4c contract selection stable (streams trigger from
+load descriptors; granularity latches from the triggering
+load's size, §7.7), loop analysis available in the backend
+pipeline, and a memory-bound workload in the corpus where
+streams could plausibly pay." Verdict per criterion:
+
+1. **4c contract selection stable — met.** 4c and 4d landed
+   with suites green and checked-contract clean; the contract
+   distribution is unchanged through 4d/4e (unknown 79.8%,
+   none 12.8%, guaranteed 7.4%, chained 0% of 94 user loads);
+   descriptor allocation order, ordinal phase binding and the
+   checker re-walks are the substrate trigger fields ride on.
+2. **Loop analysis available in the backend pipeline — met
+   by construction in this stage, with a recorded narrowing.**
+   No SCEV/LoopAccessAnalysis survives the GISel pipeline to
+   the allocator and the selector discards IR load identity,
+   so the analysis is machine-level affine reconstruction in
+   the allocator (ruling 92, the ruling-74 precedent):
+   induction phis (index and pointer forms), constant-bound
+   trip counts, address traces base + coeff*iv + const, 2D
+   tiles from nested inductions. The pattern class is
+   narrower than LAA and every non-proven shape declines.
+3. **Memory-bound workload where streams could plausibly pay
+   — met as plausibility, not as measured benefit.** mem.c
+   constant-trip array loops (32/64/50 iterations) are the
+   corpus shape; string/libc byte loops are memory-bound but
+   unknown-trip and decline on range proof (ruling 93).
+   Sail is functional: no benefit claim is made anywhere in
+   this record; exit evidence is correctness plus emission
+   cost, per §6.2 evaluation honesty.
+
+Pattern identification and restraint (rulings 92–94, 100):
+affine 1D and 2D-tiled (≤64×64, inner stride = element
+size) from proven trip counts or known-size global objects;
+unknown-trip, volatile, frame-resident, non-affine/indirect,
+store-only and short-trip/footprint patterns decline with
+per-reason counters. Thresholds trip ≥16, footprint ≥64 B
+from the corpus census (14 candidates; declines
+unknown-trip 10, footprint 1, non-affine 16 sites,
+store-only 7). Identical patterns merge triggers; different
+element sizes stay separate descriptors (granularity latch);
+a matching affine store sets read-for-ownership intent.
+
+Emission (rulings 95–98): region = natural loop, config in
+the preheader segment, POP on every scope-leaving edge with
+edge splitting for shared exits, balance verified by CFG
+depth dataflow at plan time and by the stream checker over
+emitted instructions. LDESC-first for same-base groups
+(sparse slots PFCONF-filled), PUSH n + PFCONF for unrelated
+bases, PUSH 1 + PFCONF for singles. Trigger ids are
+window-relative with inner-region renumbering, ≤7 visible.
+Config/POP schedule after segment trigger descriptors and
+mailbox captures/publishes (ruling 89); config writes no
+hand. Lane interaction resolved without pinning: window is
+thread-global, trigger descriptors fiber-less, config
+placement follows the base value's lane. Kind=3 one-off
+prefetch only where the address is known a segment before
+its unconditional demand load; no stream priming. pfsp
+balance is preserved across calls (ABI ruling 36);
+longjmp/unwind/coroutine runtimes must save/restore pfsp
+alongside SP (§7.12 obligation, noted here and in ruling
+95). Checkers: segment re-walk validates stream/kind
+fields, PUSH/POP sysops, PFCONF fields and LDESC templates
+(ruling 8); function stream checker validates config/POP
+identity, trigger visibility, granularity agreement and
+balance. `-dagger-alloc-corrupt=stream` proves rejection
+with execution succeeding via stream-plan removal
+(ruling 99 fallback order; `-dagger-alloc-streams=off`
+bisection, baseline byte-identical).
+
+Density metrics (`llvm/tests/alloc_metrics.py`, same corpus
+as 4c/4d; counts and bytes, not cycles):
+
+| corpus | insns alloc | insns base | bytes alloc | bytes base | B/insn alloc | B/insn base |
+|---|---:|---:|---:|---:|---:|---:|
+| arith.ll | 178 | 471 | 902 | 2096 | 5.07 | 4.45 |
+| fib.ll | 148 | 367 | 674 | 1512 | 4.55 | 4.12 |
+| args.ll | 335 | 1080 | 1472 | 4356 | 4.39 | 4.03 |
+| varargs.ll | 192 | 417 | 806 | 1700 | 4.20 | 4.08 |
+| mem.ll | 292 | 844 | 1350 | 3566 | 4.62 | 4.23 |
+| indirect.ll | 230 | 552 | 1044 | 2274 | 4.54 | 4.12 |
+| libcalls.ll | 221 | 416 | 976 | 1710 | 4.42 | 4.11 |
+| libc.ll | 1581 | 2996 | 6482 | 12322 | 4.10 | 4.11 |
+| hello.c | 39 | 98 | 176 | 386 | 4.51 | 3.94 |
+| fib.c | 166 | 467 | 686 | 1896 | 4.13 | 4.06 |
+| mem.c | 301 | 1057 | 1464 | 4420 | 4.86 | 4.18 |
+| fp.c | 489 | 1229 | 2178 | 5218 | 4.45 | 4.25 |
+| abi.c | 1086 | 3366 | 4556 | 13846 | 4.20 | 4.11 |
+| string.c | 481 | 1634 | 2086 | 6612 | 4.34 | 4.05 |
+| divti3.c | 4380 | 7061 | 18034 | 29494 | 4.12 | 4.18 |
+| **total** | **10119** | **22055** | **42886** | **91408** | **4.24** | **4.14** |
+
+Stream emission (corpus aggregate): regions 2, streams 3,
+triggers 3 (3/94 user loads), PFCONF 3, PUSH 2, POP 4,
+LDESC 0, sparse 0, kind=3 0, split edges 4, stream
+fallback 0. Config cost 9 insns / 36 B (18.0 B/region);
+total density vs streams-off (4d codegen 10,102 insns /
+42,790 B) is +17 insns / +96 B, the remainder being split
+JMPXs (4×8 B) and base materialisation. All corpus stream
+overhead is in mem.c (284→301 insns); every other corpus
+file is byte-identical to 4d. Streams per loop 0.10
+(3 streams / 29 loops). Width histogram allocated
+16b=2385 32b=4680 48b=2518 64b=536; baseline unchanged.
+Contract distribution and multi-lane metrics unchanged
+from 4d (remote reads 56 vs 55, one config-base remote
+read); fallback events 0.
+
+Directed tests (`run_alloc_tests.sh`) add: affine single
+stream (PFCONF, trigger stream field, POP), multi-stream
+LDESC region with templates, sparse LDESC slot
+PFCONF-filled, nested regions with renumbered outer trigger
+(stream=2 inside the inner region), 2D tiled form=1, call
+inside a stream region, kind=3 one-off (`ldop.*.pf.none`),
+restraint cases emitting no stream (short trip, unknown
+trip, volatile, non-affine), stream checker corruption
+rejected with fallback execution, and streams-off runs for
+every stream test. Allocated runs execute under
+`DAGGER_CHECK_CONTRACT=1`, whose checked state validates
+trigger validity and granularity latching in Sail.
+
+Verification: MC parity pass; Sail `make test` 62/62 pass;
+IR codegen suite pass allocated and `-dagger-alloc=off`
+with identical exit lines; C suite (-O2/-O0) pass allocated
+and baseline with identical exit/output lines; directed
+allocator tests pass allocated, baseline and streams-off;
+differential allocated vs baseline clean on every suite;
+checked-contract clean throughout. No performance claim:
+Sail cannot measure stream benefit.
+
+Limitations: corpus uptake is two regions in one file --
+unknown-trip memory loops (the plausible-pay shape) decline
+until a guarded-configuration or object-bound proof exists
+(ruling 93); pattern class is single-induction affine only
+(no indirect/chained streams, per v1 scope); 2D tiles above
+64×64 fall back to per-row 1D; store-only patterns have no
+trigger; base values must be available in the preheader
+segment (no liveness restructuring); regions with returns
+or indirect branches decline; benefit, degree and timing
+are unmeasured until a cycle model exists.
+
+#### Phase 4 closure summary (2026-12-22)
+
+Stages 4a–4e are complete and default-on: 4a intra-block
+allocation, 4b cross-block/phi/loop allocation, 4c
+memory-contract selection, 4d multi-lane (default 2), 4e
+prefetch streams. Metrics arc on the alloc_metrics corpus
+(insns / bytes): baseline 22,055 / 91,408 → 4c 10,067 /
+42,504 → 4d 10,102 / 42,790 → 4e 10,119 / 42,886
+(54% fewer instructions and 53% fewer bytes than baseline;
+4d/4e additions are priced mechanisms, not density
+regressions: multi-lane placement and stream configuration
+respectively). `-dagger-alloc=off` remains the permanent
+memory-home baseline; layered fallback (value → block →
+function, with lane and stream plan removal at their
+recorded points) and checker re-walks with corruption
+hooks cover every stage.
+
+Open items carried out of Phase 4: unknown-mode ratio
+exploration (§6.3, unknown 79.8% of 94 loads, attacks
+priced there); 4-lane investigation (§6.4, imbalance gate
+rescaling and per-gate decline counters before 4-lane
+potential is measurable); ruling 91 ledger (%f/modf
+publish-ordering investigation, checked-history ring/epoch
+follow-up); O6 FP width data and O12 conditional-access
+data (condmem overhead measured in alloc_metrics, decision
+data still thin); stream benefit measurement awaiting a
+cycle model, and guarded unknown-trip configuration
+(ruling 93) if a memory-bound workload prices it.

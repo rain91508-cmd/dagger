@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DAGGER Phase 4 stage 4d density metrics (design section 7.3).
+"""DAGGER Phase 4 stage 4e density metrics (design section 7.3).
 
 Compiles the C/IR test corpus allocated and with -dagger-alloc=off
 (memory-home baseline, ruling D2), measures static text bytes,
@@ -50,13 +50,16 @@ def measure(obj):
     return insns, nbytes, widths
 
 
-def compile_corpus(tmp, alloc):
+def compile_corpus(tmp, alloc, streams=True):
     """Return {name: (insns, bytes, widths)} and aggregated stats."""
     results = {}
     stats = {}
     flag_llc = f"-dagger-alloc={alloc}"
     flag_clang = f"-mllvm -dagger-alloc={alloc}"
-    if alloc == "on":
+    if not streams:
+        flag_llc += " -dagger-alloc-streams=off"
+        flag_clang += " -mllvm -dagger-alloc-streams=off"
+    if alloc == "on" and streams:
         flag_llc += " -dagger-alloc-stats"
         flag_clang += " -mllvm -dagger-alloc-stats"
 
@@ -137,6 +140,7 @@ def condmem_overhead(tmp):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         alloc, stats = compile_corpus(tmp, "on")
+        nostream, _ = compile_corpus(tmp, "on", streams=False)
         base, _ = compile_corpus(tmp, "off")
         condmem_lines = condmem_overhead(tmp)
     print("| corpus | insns alloc | insns base | bytes alloc | bytes base "
@@ -255,6 +259,42 @@ def main():
           f"loopdrift={stats.get('fb_loopdrift',0)} "
           f"window={stats.get('fb_window',0)} "
           f"cursor={stats.get('fb_cursor',0)})")
+    # Stage 4e prefetch-stream summary (design section 6.2).
+    # Emission cost only: Sail is functional and cannot measure
+    # stream benefit. Overhead is allocated-with-streams minus
+    # allocated-streams-off (the 4d codegen) over the corpus.
+    ns_insns = sum(v[0] for v in nostream.values())
+    ns_bytes = sum(v[1] for v in nostream.values())
+    regions = max(stats.get("stream_regions", 0), 1)
+    loops = max(stats.get("stream_loops", 0), 1)
+    print(f"  streams: regions={stats.get('stream_regions',0)} "
+          f"streams={stats.get('streams',0)} "
+          f"triggers={stats.get('stream_triggers',0)} "
+          f"ldesc={stats.get('stream_ldesc',0)} "
+          f"pfconf={stats.get('stream_pfconf',0)} "
+          f"push={stats.get('stream_push',0)} "
+          f"pop={stats.get('stream_pop',0)} "
+          f"sparse={stats.get('stream_sparse',0)} "
+          f"kind3={stats.get('stream_kind3',0)} "
+          f"split_edges={stats.get('stream_split_edges',0)} "
+          f"fallback={stats.get('stream_fallback',0)}")
+    print(f"  stream emission: config_insns="
+          f"{stats.get('stream_config_insns',0)} "
+          f"config_bytes={stats.get('stream_config_bytes',0)} "
+          f"({stats.get('stream_config_bytes',0)/regions:.1f} B/region, "
+          f"{stats.get('streams',0)/loops:.2f} streams/loop, "
+          f"trigger rate {stats.get('stream_triggers',0)}/"
+          f"{sum(modes.values())} user loads)")
+    print(f"  density vs streams-off (4d): insns {tot[0]} vs "
+          f"{ns_insns} (+{tot[0]-ns_insns}), bytes {tot[2]} vs "
+          f"{ns_bytes} (+{tot[2]-ns_bytes})")
+    declines = {k: stats.get(f"stream_decline_{k}", 0) for k in
+                ("volatile", "frame", "unknown_trip", "short_trip",
+                 "footprint", "nonaffine", "shape", "window", "base",
+                 "stride", "store_only")}
+    print(f"  stream candidates={stats.get('stream_candidates',0)} "
+          f"declines: " + " ".join(f"{k}={v}" for k, v in
+                                   declines.items()))
     for line in condmem_lines:
         print(line)
 

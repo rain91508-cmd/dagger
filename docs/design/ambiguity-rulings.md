@@ -2166,3 +2166,204 @@ caller), and the baseline digit output is garbled on the same
 path. That is a segment/gap ordering investigation separate
 from ruling 89; reopening condition is a clean-room reproducer
 for publish-of-homed-value ordering.
+
+### 92. Stream analysis lives in the allocator (stage 4e)
+
+**Choice: machine-level affine reconstruction in the allocator
+pass -- induction phis, constant-step/constant-bound trip
+counts, and address traces of the form base + coeff*iv + const
+over the VOP DAG, phis and cross-value provenance. No SCEV or
+LoopAccessAnalysis is available in the backend pipeline: the
+GISel pipeline preserves neither to the machine function, and
+the selector discards IR load identity into VOPs (descriptor
+ordinal and volatile flag only). This is the stage 4c precedent
+(ruling 74) applied to loops. The pattern class is deliberately
+narrower than LAA: one induction variable per dimension,
+constant step, constant bound; anything else is a restraint
+decline, never a guess.**
+
+Alternatives: (a) IR SCEV/LAA pass emitting stream metadata
+plumbed through GISel -- rejected: metadata survival through
+IRTranslator/Legalizer/selector is unproven, load identity
+would need a new plumbing channel, and the allocator owns the
+final facts the plan needs anyway (segments, descriptor order,
+fallback, emission). (b) Selector-side pattern marking --
+rejected: the selector is per-instruction stateful lowering
+without loop context.
+
+### 93. Proven range only: trip count or known-size object
+
+**Choice: a stream is configured only when the pattern range
+is proven -- a constant trip count from an exit comparison, or
+a known-size global object bounding the walk. Unknown-trip
+pointer loops (string/libc byte loops, the corpus majority
+decline) are left unconfigured; count is never set to the
+4096 cap on speculation. A proven trip above 4096 caps the
+count at 4096, covering a legitimate prefix. Early-exit loops
+configure the full proven bound: the range beyond a
+data-dependent exit is one the program could legitimately
+touch, and fills are non-binding, cacheable-only and
+drop-on-fault.**
+
+Alternatives: (a) Cap-count configuration for unknown trips --
+rejected: describes a range the program may not legitimately
+touch (prefetch-streams.md restraint), and bandwidth waste is
+exactly what the compiler-owned pattern truth exists to
+prevent. (b) Runtime-guarded configuration (compare trip
+against threshold, branch around config) -- deferred: needs a
+guarded-region shape with config on one arm and POP on both,
+priced only if a memory-bound workload shows unknown-trip
+loops dominating.
+
+### 94. Restraint thresholds from corpus census
+
+**Choice: minimum proven trip 16 and minimum pattern
+footprint 64 bytes (one cache line), as flags
+`-dagger-alloc-stream-min-trip` /
+`-dagger-alloc-stream-min-footprint` so the census can be
+re-run. Corpus census at 4e: 14 affine candidates, declines
+unknown-trip 10, footprint 1, non-affine 16 load sites,
+store-only 7; the configured patterns are mem.c trips 32/64
+over 128/64-byte footprints. A single-stream region costs
+12 bytes (PUSH+PFCONF+POP) and an LDESC region 10+8n, so
+trip 16 keeps configuration under one byte per covered
+element for a single stream; footprint 64 keeps the pattern
+from describing less than a line of traffic (the mem.c
+50-byte scan declines on footprint).**
+
+Alternatives: (a) Trip-only threshold -- rejected: a
+16-iteration byte scan (16-byte footprint) would configure
+for less than a line. (b) Footprint-only -- rejected: a
+4-iteration stride-64 walk has footprint 256 but only four
+triggers to amortise config/POP and descriptor-stack traffic.
+
+### 95. Region discipline: edge-split POP, late config/POP
+
+**Choice: region = natural loop; config in the unique
+preheader segment; POP on every edge leaving the region
+scope, edge-split where the exit predecessor branches
+conditionally (shared cleanup exits are the corpus norm).
+Balance is verified by CFG depth dataflow at plan time and
+again by the stream checker over emitted instructions.
+Config and POP schedule after the segment's trigger
+descriptors (trigger ids are window-relative to the
+pre-config / pre-POP window) and after mailbox
+captures/publishes (ruling 89 ordering; config writes no
+hand, so capture slots cannot shift). Calls inside a region
+are allowed: pfsp balance is preserved across calls (ABI
+ruling 36) and callee regions balance themselves. Returns
+and indirect branches inside the scope decline the region.
+Longjmp/exception unwinding/coroutine switches that abandon
+frames must save and restore pfsp alongside SP (runtime
+obligation, isa-encoding.md section 7.12); compiler regions
+balance on every normal path.**
+
+Alternatives: (a) POP in exit blocks -- rejected: shared
+cleanup exits execute POP on paths that never configured, or
+twice on paths that already popped (mem.c shape). (b) POP in
+the exit predecessor segment without splitting -- rejected:
+executes on the staying edge too. Edge splitting costs one
+JMPX (8 bytes) per shared exit, counted in emission metrics.
+
+### 96. LDESC grouping, sparse slots, unrelated bases
+
+**Choice: D9 LDESC-first applied as: the largest same-base
+group of at least two descriptors configures by one LDESC
+(group base materialised at the minimum group offset,
+templates carry per-descriptor offsets); remaining
+descriptors take sparse LDESC slots (valid=0) filled by
+PFCONF, so one PUSH-equivalent window shift covers the
+region. A single stream is PUSH 1 + PFCONF (PFCONF without
+PUSH would clobber caller id 1). A multi-stream region with
+no same-base pair is PUSH n + PFCONF per stream. Slot order
+is first-trigger program order.**
+
+Alternatives: (a) Multiple LDESCs, one per base group --
+rejected: each LDESC pushes its own window shift, ids
+renumber between groups and POP accounting multiplies.
+(b) Compact slots instead of sparse -- rejected for the
+mixed-base case: the sparse slot is the PFCONF descriptor's
+window position; compacting would need a second push.
+Sparse slots are never minted for declined candidates.
+
+### 97. Lane interaction: no trigger pinning
+
+**Choice: stream triggers and configuration are not pinned
+to lane 0 (resolving the open 4d interaction). The
+descriptor window is thread-global (section 7.10), trigger
+descriptors are fiber-less, and descriptor allocation order
+is lane-independent program order; the address phase follows
+its source lane as in 4d. PFCONF/LDESC placement follows
+each base value's lane (local hand, window, fiber, or remote
+hand-0 read), writes no hand and leaves the chain value
+unchanged. Stream consumers do not force lane-0 exports in
+hand assignment or partition cut accounting.**
+
+Alternatives: (a) Pin trigger address chains to lane 0 --
+rejected: disturbs 4d partitioning for no architectural
+reason; the window has no per-lane state to protect.
+(b) Per-lane windows -- not the architecture; would need an
+ISA change.
+
+### 98. Kind=3 one-off shape; no stream priming
+
+**Choice: kind=3 is emitted only as a one-off prefetch
+where the address is known in an earlier segment of the same
+block than its unconditional demand load (the call-gap
+shape: capture address, call, load), so the fill can start
+across the gap. It allocates no result slot, breaks
+reuse+offset chaining in contract analysis, and does not
+count toward LDA equalisation. Streams are not primed with
+kind=3 at config time: the demand trigger is already the
+earliest legitimate trigger, and priming a possibly
+zero-trip or early-exit range touches memory the program
+may not legitimately touch.**
+
+Alternatives: (a) Prime every stream at config -- rejected
+above; also costs 6 bytes per stream. (b) One-off prefetch
+for conditional/cross-block demand -- rejected on the same
+legitimacy ground.
+
+### 99. Stream fallback order and bisection flag
+
+**Choice: `-dagger-alloc-streams=off` is the bisection flag
+(`-dagger-alloc=off` baseline never emits streams, and is
+byte-identical to 4d). Fallback order: ordinary value
+homing runs before stream-plan removal -- a segment failure
+unrelated to streams must not lose the plan (a directed
+single-stream loop needs one homing retry on its first
+attempt). Stream-plan removal precedes block fallback of a
+config/trigger/POP segment and follows checker failure in a
+stream segment or stream corruption
+(`-dagger-alloc-corrupt=stream`), because pfsp balance is a
+whole-function property. Regions whose scope contains a
+fallback block decline at plan time; other regions survive
+unrelated block fallback.**
+
+Alternatives: (a) Stream removal as the first escalation
+step -- rejected by the directed-test evidence above: it
+silently un-configures streams for ordinary allocation
+failures. (b) Block fallback under a live plan -- rejected:
+memory-home expansion emits no config/POP/trigger, breaking
+balance and granularity agreement.
+
+### 100. 2D tile limits and store patterns
+
+**Choice: 2D tiled form only where both trips are proven
+and fit the 64x64 encoding and the inner stride equals the
+element size (form-1 row addresses are j*element_size);
+otherwise the inner loop falls back to a per-row 1D stream
+where provable. One trigger load carries one stream id, so
+a tile larger than 64x64 cannot be split across descriptors
+without unrolling -- recorded limitation. Store-only affine
+patterns decline in v1 (intent is load-triggered only,
+counted as store-only declines); where a store walks the
+same pattern as a configured load stream, the descriptor
+intent is read-for-ownership. Identical patterns with
+different element sizes stay separate descriptors:
+granularity latches per descriptor and triggers must agree.**
+
+Alternatives: (a) Split oversize tiles by unrolling the
+inner loop in the allocator -- rejected: code duplication
+belongs to the IR optimiser. (b) Store-triggered streams --
+not in the ISA v1 intent model.

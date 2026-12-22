@@ -1,7 +1,7 @@
 #!/bin/sh
 # DAGGER Phase 4 directed allocator tests (design section 7.2;
 # stage 4a/4b mechanisms, stage 4c memory-contract tests,
-# stage 4d multi-lane tests):
+# stage 4d multi-lane tests, stage 4e prefetch-stream tests):
 # reach exhaustion forcing relay, fiber exhaustion forcing false
 # chaining (-mattr=+fibersN, ruling D3), distance/ordinal checker
 # corruption tests, and the -dagger-alloc=off baseline. Run on whss5
@@ -711,5 +711,387 @@ cat $TMP/corrupt5.stats
 grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt5.stats || {
   echo "FAIL: capture corruption not rejected"; exit 1; }
 run_elf $TMP/corrupt5.o corrupt-capture
+
+# ---- Stage 4e directed prefetch-stream tests ----
+# Each test: allocated compile with stats + verifier, mechanism
+# stats signature, assembly shape grep, Sail run under
+# DAGGER_CHECK_CONTRACT=1 (checked trigger validity / granularity
+# latching / pfsp discipline), baseline and streams-off runs.
+run_stream() {
+  # $1 = .ll file, $2 = label, $3 = stats pattern, $4 = asm pattern
+  run_both "$1" "$2" "$3"
+  $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs "$1" \
+    -o $TMP/stream.s
+  grep -Eq "$4" $TMP/stream.s || {
+    echo "FAIL: $2 asm shape not found: $4"; cat $TMP/stream.s; exit 1; }
+  $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs \
+    -dagger-alloc-streams=off -filetype=obj "$1" \
+    -o $TMP/stream-off.o
+  run_elf $TMP/stream-off.o "$2-streams-off"
+}
+
+cat > $TMP/stream-single.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [64 x i32] zeroinitializer
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %p = getelementptr [64 x i32], ptr @a, i64 0, i64 %i
+  %v = load i32, ptr %p
+  %vz = zext i32 %v to i64
+  %sumnext = add i64 %sum, %vz
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 64
+  br i1 %done, label %exit, label %loop
+exit:
+  %ok = icmp eq i64 %sumnext, 0
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e affine single stream (PFCONF) =="
+run_stream $TMP/stream-single.ll stream-single \
+  'stream_regions=1 .*stream_triggers=1 .*stream_pfconf=1' \
+  'pfconf .*form=0, stride=4, count=64'
+grep -Eq 'ldop.*\[stream=1\]' $TMP/stream.s || {
+  echo "FAIL: trigger stream field"; exit 1; }
+grep -Eq '^pop 1' $TMP/stream.s || { echo "FAIL: pop"; exit 1; }
+
+cat > $TMP/stream-ldesc.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [192 x i64] zeroinitializer
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %p0 = getelementptr [192 x i64], ptr @a, i64 0, i64 %i
+  %v0 = load i64, ptr %p0
+  %i1 = add i64 %i, 64
+  %p1 = getelementptr [192 x i64], ptr @a, i64 0, i64 %i1
+  %v1 = load i64, ptr %p1
+  %i2 = add i64 %i, 128
+  %p2 = getelementptr [192 x i64], ptr @a, i64 0, i64 %i2
+  %v2 = load i64, ptr %p2
+  %s1 = add i64 %sum, %v0
+  %s2 = add i64 %s1, %v1
+  %sumnext = add i64 %s2, %v2
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 64
+  br i1 %done, label %exit, label %loop
+exit:
+  %ok = icmp eq i64 %sumnext, 0
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e multi-stream region (LDESC) =="
+run_stream $TMP/stream-ldesc.ll stream-ldesc \
+  'stream_regions=1 .*streams=3 .*stream_ldesc=1' \
+  'ldesc'
+grep -Eq '\.pfdesc' $TMP/stream.s || {
+  echo "FAIL: ldesc templates"; exit 1; }
+
+cat > $TMP/stream-sparse.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [128 x i64] zeroinitializer
+@b = global [64 x i64] zeroinitializer
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %p0 = getelementptr [128 x i64], ptr @a, i64 0, i64 %i
+  %v0 = load i64, ptr %p0
+  %i1 = add i64 %i, 64
+  %p1 = getelementptr [128 x i64], ptr @a, i64 0, i64 %i1
+  %v1 = load i64, ptr %p1
+  %p2 = getelementptr [64 x i64], ptr @b, i64 0, i64 %i
+  %v2 = load i64, ptr %p2
+  %s1 = add i64 %sum, %v0
+  %s2 = add i64 %s1, %v1
+  %sumnext = add i64 %s2, %v2
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 64
+  br i1 %done, label %exit, label %loop
+exit:
+  %ok = icmp eq i64 %sumnext, 0
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e sparse LDESC slot (PFCONF-filled) =="
+run_stream $TMP/stream-sparse.ll stream-sparse \
+  'stream_ldesc=1 .*stream_pfconf=1 .*stream_sparse=1' \
+  'ldesc'
+
+cat > $TMP/stream-nested.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [32 x i64] zeroinitializer
+@b = global [32 x i64] zeroinitializer
+define i64 @main() {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [0, %entry], [%inext, %outer.latch]
+  %sum = phi i64 [0, %entry], [%sumout, %outer.latch]
+  br label %inner
+inner:
+  %j = phi i64 [0, %outer], [%jnext, %inner]
+  %sumin = phi i64 [%sum, %outer], [%sumnext, %inner]
+  %pa = getelementptr [32 x i64], ptr @a, i64 0, i64 %i
+  %va = load i64, ptr %pa
+  %pb = getelementptr [32 x i64], ptr @b, i64 0, i64 %j
+  %vb = load i64, ptr %pb
+  %s1 = add i64 %sumin, %va
+  %sumnext = add i64 %s1, %vb
+  %jnext = add i64 %j, 1
+  %jdone = icmp eq i64 %jnext, 32
+  br i1 %jdone, label %outer.latch, label %inner
+outer.latch:
+  %sumout = phi i64 [%sumnext, %inner]
+  %inext = add i64 %i, 1
+  %idone = icmp eq i64 %inext, 32
+  br i1 %idone, label %exit, label %outer
+exit:
+  %ok = icmp eq i64 %sumout, 0
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e nested regions (renumbered outer trigger) =="
+run_stream $TMP/stream-nested.ll stream-nested \
+  'stream_regions=2 .*stream_triggers=2' \
+  'ldop.*\[stream=2\]'
+
+cat > $TMP/stream-2d.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [32 x [32 x i32]] zeroinitializer
+define i64 @main() {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [0, %entry], [%inext, %outer.latch]
+  %sum = phi i64 [0, %entry], [%sumout, %outer.latch]
+  br label %inner
+inner:
+  %j = phi i64 [0, %outer], [%jnext, %inner]
+  %sumin = phi i64 [%sum, %outer], [%sumnext, %inner]
+  %p = getelementptr [32 x [32 x i32]], ptr @a, i64 0, i64 %i, i64 %j
+  %v = load i32, ptr %p
+  %vz = zext i32 %v to i64
+  %sumnext = add i64 %sumin, %vz
+  %jnext = add i64 %j, 1
+  %jdone = icmp eq i64 %jnext, 32
+  br i1 %jdone, label %outer.latch, label %inner
+outer.latch:
+  %sumout = phi i64 [%sumnext, %inner]
+  %inext = add i64 %i, 1
+  %idone = icmp eq i64 %inext, 32
+  br i1 %idone, label %exit, label %outer
+exit:
+  %ok = icmp eq i64 %sumout, 0
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e 2D tiled stream =="
+run_stream $TMP/stream-2d.ll stream-2d \
+  'stream_regions=1 .*stream_triggers=1' \
+  'form=1'
+
+cat > $TMP/stream-call.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [64 x i64] zeroinitializer
+define i64 @sink(i64 %x) {
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %p = getelementptr [64 x i64], ptr @a, i64 0, i64 %i
+  %v = load i64, ptr %p
+  %c = call i64 @sink(i64 %v)
+  %sumnext = add i64 %sum, %c
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 64
+  br i1 %done, label %exit, label %loop
+exit:
+  %ok = icmp eq i64 %sumnext, 64
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e call inside stream region (pfsp preserved) =="
+run_stream $TMP/stream-call.ll stream-call \
+  'stream_regions=1 .*stream_triggers=1' \
+  'pfconf'
+
+cat > $TMP/stream-kind3.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@g = global i64 41
+define i64 @g0() {
+  ret i64 1
+}
+define i64 @f(ptr %p) {
+  %c = call i64 @g0()
+  %v = load i64, ptr %p
+  %r = add i64 %v, %c
+  ret i64 %r
+}
+define i64 @main() {
+  %r = call i64 @f(ptr @g)
+  %ok = icmp eq i64 %r, 42
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e kind=3 one-off prefetch =="
+run_stream $TMP/stream-kind3.ll stream-kind3 \
+  'stream_kind3=[1-9]' \
+  'ldop\.[a-z]+\.pf\.none'
+
+# Restraint: short trip, unknown trip, volatile, non-affine.
+sed 's/eq i64 %inext, 64/eq i64 %inext, 8/' \
+  $TMP/stream-single.ll > $TMP/stream-short.ll
+echo "== 4e restraint: short trip =="
+run_both $TMP/stream-short.ll stream-short \
+  'stream_regions=0 .*stream_decline_short_trip=[1-9]'
+
+cat > $TMP/stream-unknown.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [64 x i64] zeroinitializer
+define i64 @f(ptr %a, i64 %n) {
+entry:
+  %nz = icmp eq i64 %n, 0
+  br i1 %nz, label %exit0, label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %p = getelementptr i64, ptr %a, i64 %i
+  %v = load i64, ptr %p
+  %sumnext = add i64 %sum, %v
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %sumnext
+exit0:
+  ret i64 0
+}
+define i64 @main() {
+  %r = call i64 @f(ptr @a, i64 64)
+  ret i64 %r
+}
+EOF
+run_both $TMP/stream-unknown.ll stream-unknown \
+  'stream_regions=0 .*stream_decline_unknown_trip=[1-9]'
+
+cat > $TMP/stream-unknown.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [64 x i64] zeroinitializer
+define i64 @f(ptr %a, i64 %n) {
+entry:
+  %nz = icmp eq i64 %n, 0
+  br i1 %nz, label %exit0, label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %p = getelementptr i64, ptr %a, i64 %i
+  %v = load i64, ptr %p
+  %sumnext = add i64 %sum, %v
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, %n
+  br i1 %done, label %exit, label %loop
+exit:
+  ret i64 %sumnext
+exit0:
+  ret i64 0
+}
+define i64 @main() {
+  %r = call i64 @f(ptr @a, i64 64)
+  ret i64 %r
+}
+EOF
+echo "== 4e restraint: unknown trip =="
+run_both $TMP/stream-unknown.ll stream-unknown \
+  'stream_regions=0 .*stream_decline_unknown_trip=[1-9]'
+
+sed 's/%v = load i32, ptr %p/%v = load volatile i32, ptr %p/' \
+  $TMP/stream-single.ll > $TMP/stream-volatile.ll
+echo "== 4e restraint: volatile =="
+run_both $TMP/stream-volatile.ll stream-volatile \
+  'stream_regions=0 .*stream_decline_volatile=[1-9]'
+
+cat > $TMP/stream-nonaffine.ll <<'EOF'
+target triple = "dagger64-unknown-elf"
+@a = global [64 x i64] zeroinitializer
+define i64 @main() {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [0, %entry], [%inext, %loop]
+  %sum = phi i64 [0, %entry], [%sumnext, %loop]
+  %m = and i64 %sum, 63
+  %p = getelementptr [64 x i64], ptr @a, i64 0, i64 %m
+  %v = load i64, ptr %p
+  %sumnext = add i64 %sum, %v
+  %inext = add i64 %i, 1
+  %done = icmp eq i64 %inext, 64
+  br i1 %done, label %exit, label %loop
+exit:
+  %ok = icmp eq i64 %sumnext, 0
+  br i1 %ok, label %pass, label %fail
+pass:
+  ret i64 0
+fail:
+  ret i64 1
+}
+EOF
+echo "== 4e restraint: non-affine =="
+run_both $TMP/stream-nonaffine.ll stream-nonaffine \
+  'stream_decline_nonaffine=[1-9]'
+
+echo "== 4e checker corruption: stream =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs \
+  -dagger-alloc-corrupt=stream -dagger-alloc-stats \
+  -filetype=obj $TMP/stream-single.ll -o $TMP/corrupt6.o \
+  2> $TMP/corrupt6.stats
+cat $TMP/corrupt6.stats
+grep -Eq 'checker_rejected=[1-9]' $TMP/corrupt6.stats || {
+  echo "FAIL: stream corruption not rejected"; exit 1; }
+grep -Eq 'stream_fallback=[1-9]' $TMP/corrupt6.stats || {
+  echo "FAIL: stream fallback not taken"; exit 1; }
+run_elf $TMP/corrupt6.o corrupt-stream
 
 echo "ALL ALLOC TESTS PASS"
