@@ -14,8 +14,9 @@ RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
 
 MEM_PASS := mem_basic mem_guaranteed mem_chained mem_unknown_none \
             mem_reuse mem_cond mem_prefetch mem_loop ambig_core
+CORE_PASS := rr48_ri48 m_ext brcmp_callx
 TEST_ELFS := tests/test.elf tests/illegal.elf \
-             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS))) \
+             $(addprefix tests/,$(addsuffix .elf,$(MEM_PASS) $(CORE_PASS))) \
              tests/mem_fault_load.elf tests/mem_fault_store.elf \
              tests/mem_fault_handler.elf tests/mem_breach.elf \
              tests/mem_breach_ecall.elf tests/mem_breach_result.elf \
@@ -46,7 +47,7 @@ test: dagger-sim $(TEST_ELFS)
 	if [ $$rc -eq 0 ]; then echo "FAIL: illegal.elf exited 0"; exit 1; fi; \
 	echo "$$out" | grep -q "tcause = 0" || { echo "FAIL: no tcause=0 report"; exit 1; }; \
 	echo "PASS: illegal.elf (illegal-instruction trap, tcause=0, exit $$rc)"
-	@for t in $(MEM_PASS); do \
+	@for t in $(MEM_PASS) $(CORE_PASS); do \
 		out="$$(./dagger-sim -e tests/$$t.elf 2>&1)"; rc=$$?; \
 		if [ -n "$$out" ]; then echo "$$out"; fi; \
 		if [ $$rc -ne 0 ]; then echo "FAIL: $$t.elf exit $$rc"; exit 1; fi; \

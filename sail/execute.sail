@@ -1,13 +1,14 @@
 /* Execute: working subset end-to-end, everything else an explicit
    not-implemented stub (Sail failure naming the instruction),
    distinct from the illegal-instruction trap.
-   Implemented: CHAIN, RR32/RI32 integer ALU, SETF, PAD (incl.
-   PAD 13/14 null entries), BR.S, BR32, CALL32, JMP48, LI48, LI64,
-   TAP.S (incl. phase writes), RDSPEC, ECALL/EBREAK, TRET,
-   RDCSR/WRCSR, SETTLS/SETSP/SETLR, and memory descriptors
-   LDOP16/LDOP.X/STOP16/STOP.X with phase writes and contract
-   resolution (memory.sail). Stubbed: RR48/RI48, FP48, RR3,
-   BR.CMP, PFCONF/stream engine, CALL.X, LDESC, PUSH/POP, FENCE. */
+   Implemented: CHAIN, RR32/RI32 integer ALU, RR48/RI48 integer
+   ALU incl. the M extension and SEL.C/SELI, BR.CMP, CALL.X,
+   SETF, PAD (incl. PAD 13/14 null entries), BR.S, BR32, CALL32,
+   JMP48, LI48, LI64, TAP.S (incl. phase writes), RDSPEC,
+   ECALL/EBREAK, TRET, RDCSR/WRCSR, SETTLS/SETSP/SETLR, and
+   memory descriptors LDOP16/LDOP.X/STOP16/STOP.X with phase
+   writes and contract resolution (memory.sail). Stubbed: FP48,
+   RR3, PFCONF/stream engine, LDESC, PUSH/POP, FENCE. */
 
 function place_delta(delta : int) -> (int, int) = {
   let lane = cursor_lane();
@@ -43,12 +44,43 @@ function alu_rr(op : int, a : xlenbits, b : xlenbits, chain : xlenbits) -> xlenb
   }
 }
 
-/* RI32: imm readings per S1.5 (sign-extended for ADDI/SLTI/SLTIU/
-   SELI, zero-extended for logic, imm[5:0] for shifts). */
-function alu_ri(op : int, a : xlenbits, imm : bits(7), chain : xlenbits) -> xlenbits = {
-  let simm : xlenbits = sign_extend(imm);
-  let zimm : xlenbits = zero_extend(imm);
-  let sh = unsigned(imm[5 .. 0]);
+/* M extension (RR48 funct 0x0A-0x11), RV64M semantics (S7.1):
+   truncating division, remainder takes the dividend's sign,
+   DIV/DIVU by zero yield all-ones, REM/REMU by zero yield the
+   dividend, INT_MIN / -1 yields INT_MIN with remainder 0. There
+   are no word (W) forms. High-half products are the arithmetic
+   (floor) quotient of the full product by 2^64. */
+function alu_m(funct : int, a : xlenbits, b : xlenbits) -> xlenbits = {
+  let sa = signed(a);
+  let sb = signed(b);
+  let ua = unsigned(a);
+  let ub = unsigned(b);
+  match funct {
+    10 => to_bits64(sa * sb),                                  /* MUL */
+    11 => to_bits64(fdiv_int(sa * sb, 18446744073709551616)),  /* MULH */
+    12 => to_bits64(fdiv_int(ua * ub, 18446744073709551616)),  /* MULHU */
+    13 => to_bits64(fdiv_int(sa * ub, 18446744073709551616)),  /* MULHSU */
+    14 => if sb == 0 then 0xFFFFFFFFFFFFFFFF                   /* DIV */
+          else if sa == -9223372036854775808 & sb == -1 then a
+          else to_bits64(tdiv_int(sa, sb)),
+    15 => if ub == 0 then 0xFFFFFFFFFFFFFFFF                   /* DIVU */
+          else to_bits64(fdiv_int(ua, ub)),
+    16 => if sb == 0 then a                                    /* REM */
+          else if sa == -9223372036854775808 & sb == -1
+          then 0x0000000000000000
+          else to_bits64(sa - tdiv_int(sa, sb) * sb),
+    _  => if ub == 0 then a                                    /* REMU */
+          else to_bits64(ua - fdiv_int(ua, ub) * ub)
+  }
+}
+
+/* RI32/RI48 shared core: op uses the RI32 opcode numbering
+   (RI48 op6 0x08-0x11 maps onto it at the call site); imm
+   readings per S1.5 (sign-extended for ADDI/SLTI/SLTIU/SELI,
+   zero-extended for logic, imm[5:0] for shifts), precomputed by
+   the caller at the format's immediate width. */
+function alu_ri(op : int, a : xlenbits, simm : xlenbits,
+                zimm : xlenbits, sh : int, chain : xlenbits) -> xlenbits =
   match op {
     11 => a + simm,
     12 => a & zimm,
@@ -61,7 +93,6 @@ function alu_ri(op : int, a : xlenbits, imm : bits(7), chain : xlenbits) -> xlen
     20 => bool_to_bits(unsigned(a) < unsigned(simm)),
     _    => if chain != 0x0000000000000000 then a else simm   /* SELI */
   }
-}
 
 function chain_alu(funct : int, chain : xlenbits, imm : bits(5)) -> xlenbits = {
   let simm : xlenbits = sign_extend(imm);
@@ -187,7 +218,72 @@ function execute(instr : ast) -> unit = {
       let (lane, fiber) = place_delta(unsigned(delta));
       let chain = get_fiber(lane, fiber);
       let a = read_src(lane, fiber, src1);
-      write_dst(lane, fiber, dst, alu_ri(unsigned(op), a, imm, chain))
+      let simm : xlenbits = sign_extend(imm);
+      let zimm : xlenbits = zero_extend(imm);
+      write_dst(lane, fiber, dst,
+                alu_ri(unsigned(op), a, simm, zimm,
+                       unsigned(imm[5 .. 0]), chain))
+    },
+    RR48(absfiber, dst, src1, src2, funct) => {
+      /* Absolute placement; sources and the SEL.C chain value are
+         read before the destination write (ruling 21). funct
+         0x00-0x09 share the RR32 numbering, 0x0A-0x11 are M,
+         0x12 is SEL.C (alu_rr's default arm). Decode bounds
+         funct <= 0x12. */
+      let (lane, fiber) = place_abs(absfiber);
+      let chain = get_fiber(lane, fiber);
+      let a = read_src(lane, fiber, src1);
+      let b = read_src(lane, fiber, src2);
+      let f = unsigned(funct);
+      let result = if 10 <= f & f <= 17 then alu_m(f, a, b)
+                   else alu_rr(f, a, b, chain);
+      write_dst(lane, fiber, dst, result)
+    },
+    RI48(op, absfiber, dst, src1, imm) => {
+      /* op6 0x08-0x11 (ADDI..SELI) maps onto the RI32 opcode
+         numbering 11,12,13,14,16,17,18,19,20,22. ADDI with the
+         SPEC/SP destination is the stack-adjust class (S7.2);
+         write_dst handles it. */
+      let (lane, fiber) = place_abs(absfiber);
+      let chain = get_fiber(lane, fiber);
+      let a = read_src(lane, fiber, src1);
+      let simm : xlenbits = sign_extend(imm);
+      let zimm : xlenbits = zero_extend(imm);
+      let ri_op : int = match unsigned(op) {
+        8 => 11, 9 => 12, 10 => 13, 11 => 14, 12 => 16,
+        13 => 17, 14 => 18, 15 => 19, 16 => 20, _ => 22
+      };
+      write_dst(lane, fiber, dst,
+                alu_ri(ri_op, a, simm, zimm,
+                       unsigned(imm[5 .. 0]), chain))
+    },
+    BRCMP(op, delta, src1, src2, offset) => {
+      /* Fiber-bearing via delta (S4.5): placement is cursor +
+         delta and the cursor re-bases whether or not the branch
+         is taken. Condition in op6 0x18-0x1D (S6.3). */
+      let (lane, fiber) = place_delta(unsigned(delta));
+      let a = read_src(lane, fiber, src1);
+      let b = read_src(lane, fiber, src2);
+      let taken : bool = match unsigned(op) {
+        24 => a == b,                          /* BEQ */
+        25 => a != b,                          /* BNE */
+        26 => signed(a) < signed(b),           /* BLT */
+        27 => signed(b) <= signed(a),          /* BGE */
+        28 => unsigned(a) < unsigned(b),       /* BLTU */
+        _  => unsigned(b) <= unsigned(a)       /* BGEU */
+      };
+      if taken
+      then nextPC = cur_pc + to_bits64(signed(offset) * 2)
+      else ()
+    },
+    CALLX(absfiber, link, src, offset) => {
+      /* Fiber-bearing absolute form (S5.3): the target operand
+         reads in the named fiber, before the link write, so
+         src = LR names the pre-instruction LR (ruling 21). */
+      let (lane, fiber) = place_abs(absfiber);
+      let target = read_src(lane, fiber, src) + sign_extend(offset);
+      if link == 0b1 then LR = cur_pc + 0x0000000000000008 else ();
+      nextPC = target
     },
     BR32(nz, pred, offset) => {
       /* Fiber-less source context = cursor lane/fiber (ruling 5). */
@@ -201,6 +297,7 @@ function execute(instr : ast) -> unit = {
       nextPC = cur_pc + to_bits64(signed(offset) * 2)
     },
     JMP48(link, src, offset) => {
+      /* Target read before the link write (ruling 21). */
       let target = read_src(cursor_lane(), cursor_fiber(), src)
                    + sign_extend(offset);
       if link == 0b1 then LR = cur_pc + 0x0000000000000006 else ();
@@ -256,13 +353,9 @@ function execute(instr : ast) -> unit = {
       alloc_store(size, class_id, unsigned(dep), reuse == 0b1,
                   signed(offset)),
     FENCE32() => not_implemented("FENCE32 (semantics deferred, O5)"),
-    RR48(_, _, _, _, _) => not_implemented("RR48"),
-    RI48(_, _, _, _, _) => not_implemented("RI48"),
     FP48(_, _, _, _, _, _) => not_implemented("FP48"),
     RR3(_, _, _, _, _, _) => not_implemented("RR3 (FMA/SEL)"),
-    BRCMP(_, _, _, _, _) => not_implemented("BR.CMP"),
     PFCONF(_, _, _, _, _, _, _) => not_implemented("PFCONF stream configuration"),
-    CALLX(_, _, _, _) => not_implemented("CALL.X"),
     LDESC(_, cnt, _) => {
       /* Template validation before any state change (ruling 8):
          valid = 1 with form >= 2 is illegal; valid = 0 templates

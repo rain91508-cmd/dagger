@@ -715,6 +715,428 @@ def build_ldesc_illegal():
     return setf(0, 0) + header + template
 
 
+# --- RR48/RI48/M/BR.CMP/CALL.X tests -------------------------------
+# Same in-program exact-check pattern: distinct failure exit code
+# per check. Expected values come from the Python RV64M/RV64I
+# oracle below, with the pinned edge cases (S7.1) asserted against
+# literals so an oracle bug cannot mask a model bug.
+
+DUAL_H2 = dst(1, 2)
+SP_SRC = src(0, 0, 29)
+FIB_SRC = src(0, 0, 30)
+M64 = (1 << 64) - 1
+INT_MIN = 1 << 63
+
+
+def s64(x):
+    x &= M64
+    return x - (1 << 64) if x >> 63 else x
+
+
+def oracle_mulh(a, b):
+    return ((s64(a) * s64(b)) >> 64) & M64
+
+
+def oracle_mulhu(a, b):
+    return (((a & M64) * (b & M64)) >> 64) & M64
+
+
+def oracle_mulhsu(a, b):
+    return ((s64(a) * (b & M64)) >> 64) & M64
+
+
+def _tdiv(a, b):
+    q = abs(a) // abs(b)
+    return q if (a < 0) == (b < 0) else -q
+
+
+def oracle_div(a, b):
+    if s64(b) == 0:
+        return M64
+    if (a & M64) == INT_MIN and s64(b) == -1:
+        return INT_MIN
+    return _tdiv(s64(a), s64(b)) & M64
+
+
+def oracle_rem(a, b):
+    if s64(b) == 0:
+        return a & M64
+    if (a & M64) == INT_MIN and s64(b) == -1:
+        return 0
+    return (s64(a) - _tdiv(s64(a), s64(b)) * s64(b)) & M64
+
+
+def oracle_divu(a, b):
+    return M64 if (b & M64) == 0 else (a & M64) // (b & M64)
+
+
+def oracle_remu(a, b):
+    return a & M64 if (b & M64) == 0 else (a & M64) % (b & M64)
+
+
+# Pinned S7.1 edges, as literals.
+assert oracle_div(5, 0) == M64 and oracle_div(-5, 0) == M64
+assert oracle_rem(5, 0) == 5 and oracle_rem(-5, 0) == M64 - 4
+assert oracle_divu(5, 0) == M64 and oracle_remu(5, 0) == 5
+assert oracle_div(INT_MIN, M64) == INT_MIN
+assert oracle_rem(INT_MIN, M64) == 0
+assert oracle_div(-7, 2) == M64 - 2 and oracle_rem(-7, 2) == M64
+assert oracle_div(7, -2) == M64 - 2 and oracle_rem(7, -2) == 1
+
+
+def rr48_enc(funct, absfiber, d, s1, s2):
+    v = ((funct << 42) | (s2 << 32) | (s1 << 22) | (d << 16)
+         | (absfiber << 8) | (0x00 << 2) | 0b10)
+    return struct.pack("<Q", v)[:6]
+
+
+def ri48_enc(op, absfiber, d, s1, imm16):
+    v = (((imm16 & 0xFFFF) << 32) | (s1 << 22) | (d << 16)
+         | (absfiber << 8) | (op << 2) | 0b10)
+    return struct.pack("<Q", v)[:6]
+
+
+def brcmp_enc(op, delta, s1, s2, off_parcels):
+    v = (((off_parcels & 0x3FFF) << 31) | (s2 << 21) | (s1 << 11)
+         | (delta << 8) | (op << 2) | 0b10)
+    return struct.pack("<Q", v)[:6]
+
+
+def callx_enc(absfiber, link, s, off_bytes):
+    v = ((link << 62) | ((off_bytes & 0xFFFFFFFF) << 30) | (s << 16)
+         | (absfiber << 8) | (0x02 << 2) | 0b11)
+    return struct.pack("<Q", v)
+
+
+def rdspec_enc(delta, spec):
+    return struct.pack("<H", (spec << 8) | (delta << 7) | (0x07 << 2))
+
+
+# Prog helpers for the core tests. load_hand publishes value to
+# hand.0 (and the fiber register); check_h1 expects the value
+# under test at hand1.0, loads the expected value into hand2
+# (clobbering any operand there), and compares exactly.
+def _load_hand(p, hand, value):
+    value &= M64
+    if -(1 << 25) <= s64(value) < (1 << 25):
+        return p.fixed(li48(0, dst(1, hand), s64(value)))
+    p.fixed(li64_enc(0, dst(1, hand), value >> 32))
+    p.fixed(ri32(16, 0, dst(1, hand), src(0, hand, 0), 32))
+    p.fixed(li64_enc(0, dst(1, hand), value & 0xFFFFFFFF))
+    return p.fixed(rr32(3, 0, dst(1, hand), src(0, hand, 1),
+                        short(hand, 0)))
+
+
+def _check_h1(p, expected, fail):
+    ok = "ok_%d_%d" % (len(p.items), fail)
+    _load_hand(p, 2, expected)
+    p.fixed(rr32(1, 0, FIBER, src(0, 1, 0), short(2, 0)))  # SUB
+    p.brs(False, ok)
+    p.exit_code(fail)
+    return p.label(ok)
+
+
+def _check_rr48(p, funct, a, b, expected, fail):
+    _load_hand(p, 1, a)
+    _load_hand(p, 2, b)
+    p.fixed(rr48_enc(funct, 0, DUAL_H1, src(0, 1, 0), src(0, 2, 0)))
+    return _check_h1(p, expected, fail)
+
+
+def _check_ri48(p, op, a, imm16, expected, fail):
+    _load_hand(p, 1, a)
+    p.fixed(ri48_enc(op, 0, DUAL_H1, src(0, 1, 0), imm16))
+    return _check_h1(p, expected, fail)
+
+
+def _check_cursor(p, expected, fail):
+    ok = "cur_%d_%d" % (len(p.items), fail)
+    p.fixed(rdspec_enc(0, 3))                    # RDCURSOR -> fiber
+    p.fixed(ri32(0x0B, 0, FIBER, FIB_SRC, -expected))
+    p.brs(False, ok)
+    p.exit_code(fail)
+    return p.label(ok)
+
+
+class FailCodes:
+    def __init__(self, base):
+        self.next = base
+
+    def __call__(self):
+        code = self.next
+        self.next += 1
+        assert code < 256
+        return code
+
+
+def build_rr48_ri48():
+    f = FailCodes(150)
+    p = Prog().setf0()
+    # RR48 base functs 0x00-0x09.
+    _check_rr48(p, 0x00, 0x123456789, 0x987654321,
+                (0x123456789 + 0x987654321) & M64, f())       # ADD
+    _check_rr48(p, 0x01, 5, 9, M64 - 3, f())                 # SUB
+    _check_rr48(p, 0x02, 0xFF0F, 0x0FF0, 0x0F00, f())        # AND
+    _check_rr48(p, 0x03, 0xFF0F, 0x0FF0, 0xFFFF, f())  # OR
+    _check_rr48(p, 0x04, 0xFF0F, 0x0FF0, 0xF0FF, f())        # XOR
+    _check_rr48(p, 0x05, 1, 63, INT_MIN, f())                 # SLL
+    _check_rr48(p, 0x06, INT_MIN, 63, 1, f())                 # SRL
+    _check_rr48(p, 0x07, INT_MIN, 63, M64, f())               # SRA
+    _check_rr48(p, 0x08, M64, 1, 1, f())                      # SLT -1<1
+    _check_rr48(p, 0x08, 1, M64, 0, f())                      # SLT 1<-1
+    _check_rr48(p, 0x09, M64, 1, 0, f())                      # SLTU
+    _check_rr48(p, 0x09, 1, M64, 1, f())                      # SLTU
+    # Shift amounts are the low 6 bits (S7.1): 64->0, 65->1,
+    # 127->63, and a shift operand with high bits set.
+    _check_rr48(p, 0x05, 3, 64, 3, f())                       # SLL by 64
+    _check_rr48(p, 0x05, 3, 65, 6, f())                       # SLL by 65
+    _check_rr48(p, 0x06, INT_MIN, 127, 1, f())                # SRL by 127
+    _check_rr48(p, 0x07, INT_MIN, (1 << 63) | 4, (M64 << 59) & M64, f())
+    # SEL.C (0x12): chain is the placement fiber value.
+    _load_hand(p, 1, 111)
+    _load_hand(p, 2, 222)
+    p.fixed(ri32(0x0B, 0, FIBER, ZERO, 0))                    # chain = 0
+    p.fixed(rr48_enc(0x12, 0, DUAL_H1, src(0, 1, 0), src(0, 2, 0)))
+    _check_h1(p, 222, f())
+    _load_hand(p, 1, 111)
+    _load_hand(p, 2, 222)
+    p.fixed(ri32(0x0B, 0, FIBER, ZERO, 7))                    # chain = 7
+    p.fixed(rr48_enc(0x12, 0, DUAL_H1, src(0, 1, 0), src(0, 2, 0)))
+    _check_h1(p, 111, f())
+    # RI48 op6 0x08-0x11; imm16 readings per S1.5.
+    _check_ri48(p, 0x08, 1000, -32768, 1000 - 32768 & M64, f())  # ADDI
+    _check_ri48(p, 0x08, 1000, 32767, 33767, f())             # ADDI
+    _check_ri48(p, 0x09, M64, 0x8000, 0x8000, f())           # ANDI zext
+    _check_ri48(p, 0x0A, 0x0F, 0x8000, 0x800F, f())          # ORI zext
+    _check_ri48(p, 0x0B, M64, 0x8000, M64 ^ 0x8000, f())     # XORI zext
+    _check_ri48(p, 0x0C, 1, 63, INT_MIN, f())                 # SLLI 63
+    _check_ri48(p, 0x0D, INT_MIN, 63, 1, f())                 # SRLI 63
+    _check_ri48(p, 0x0E, INT_MIN, 63, M64, f())               # SRAI 63
+    _check_ri48(p, 0x0F, M64, 1, 1, f())                      # SLTI -1<1
+    _check_ri48(p, 0x0F, 5, -10, 0, f())                      # SLTI 5<-10
+    _check_ri48(p, 0x10, 5, -1, 1, f())                       # SLTIU vs 2^64-1
+    _check_ri48(p, 0x10, M64, -1, 0, f())                     # SLTIU equal
+    # SELI: chain predicate, imm sign-extended.
+    _load_hand(p, 1, 333)
+    p.fixed(ri32(0x0B, 0, FIBER, ZERO, 0))
+    p.fixed(ri48_enc(0x11, 0, DUAL_H1, src(0, 1, 0), -12345))
+    _check_h1(p, (-12345) & M64, f())
+    _load_hand(p, 1, 333)
+    p.fixed(ri32(0x0B, 0, FIBER, ZERO, 3))
+    p.fixed(ri48_enc(0x11, 0, DUAL_H1, src(0, 1, 0), -12345))
+    _check_h1(p, 333, f())
+    # RI48 stack-adjust: SPEC/SP destination, fiber unchanged
+    # (ruling 10 at 48 bits).
+    p.li48(DUAL_H1, 0x4000)
+    p.fixed(sys64_enc(23, 0, src(0, 1, 0), 0))                # SETSP
+    p.fixed(ri32(0x0B, 0, FIBER, ZERO, 9))                    # chain = 9
+    p.fixed(ri48_enc(0x08, 0, dst(3, 1), SP_SRC, 0x1000))     # addsp
+    p.fixed(ri32(0x0B, 0, FIBER, FIB_SRC, -9))
+    ok = "sp48_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    p.fixed(ri48_enc(0x08, 0, FIBER, SP_SRC, -0x5000))        # SP-0x5000
+    ok = "sp48b_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    # Absolute placement + cursor re-base: RR48 into fiber 5.
+    _load_hand(p, 1, 42)
+    p.fixed(rr48_enc(0x00, 5, FIBER, src(0, 1, 0), ZERO))
+    p.fixed(ri32(0x0B, 0, FIBER, FIB_SRC, -42))               # fiber5 = 42
+    ok = "fib5_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    _check_cursor(p, 5, f())
+    p.setf0()
+    # Cross-lane placement: publish 77 to lane 1 hand 0 via RR48
+    # absfiber 32, read it back remotely (ruling 1 binding).
+    p.li48(DUAL_H1, 0)                                        # lane0 h1 = 0
+    p.fixed(li48(32, DUAL_H1, 77))                            # lane1 h1 = 77
+    p.fixed(rr48_enc(0x00, 32, DUAL_H0, src(0, 1, 0), ZERO))  # lane1 h0
+    p.setf0()
+    _load_hand(p, 1, 77)
+    p.fixed(rr32(1, 0, FIBER, src(1, 1, 0), short(1, 0)))     # remote - 77
+    ok = "rem48_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    # HAND destination: fiber register unchanged, hand written.
+    _load_hand(p, 1, 55)                                      # fiber = 55
+    p.fixed(rr48_enc(0x00, 0, dst(2, 3), src(0, 1, 0), ZERO))
+    p.fixed(ri32(0x0B, 0, FIBER, FIB_SRC, -55))
+    ok = "hand48_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    p.fixed(rr32(1, 0, FIBER, src(0, 3, 0), short(1, 0)))     # h3 - 55
+    ok = "hand48b_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def build_m_ext():
+    f = FailCodes(190)
+    p = Prog().setf0()
+    big1, big2 = 0x123456789ABCDEF0, 0xFEDCBA9876543210
+    _check_rr48(p, 0x0A, big1, big2, (big1 * big2) & M64, f())  # MUL
+    _check_rr48(p, 0x0A, M64, M64, 1, f())                      # MUL -1*-1
+    _check_rr48(p, 0x0A, INT_MIN, 2, 0, f())                    # MUL wrap
+    _check_rr48(p, 0x0B, big1, big2, oracle_mulh(big1, big2), f())
+    _check_rr48(p, 0x0B, M64, M64, 0, f())                      # MULH -1*-1
+    _check_rr48(p, 0x0B, M64, 1, M64, f())                      # MULH -1*1
+    _check_rr48(p, 0x0B, INT_MIN, INT_MIN, 1 << 62, f())        # MULH
+    _check_rr48(p, 0x0C, M64, M64, M64 - 1, f())                # MULHU
+    _check_rr48(p, 0x0C, big1, big2, oracle_mulhu(big1, big2), f())
+    _check_rr48(p, 0x0D, M64, M64, M64, f())                    # MULHSU -1*u
+    _check_rr48(p, 0x0D, 2, M64, 1, f())                        # MULHSU
+    _check_rr48(p, 0x0D, big1, big2, oracle_mulhsu(big1, big2), f())
+    _check_rr48(p, 0x0D, (-3) & M64, 5, M64, f())               # MULHSU -3*5
+    # DIV/REM sign rules (truncating, remainder sign of dividend).
+    _check_rr48(p, 0x0E, 100, 7, 14, f())
+    _check_rr48(p, 0x10, 100, 7, 2, f())
+    _check_rr48(p, 0x0E, (-7) & M64, 2, M64 - 2, f())           # -3
+    _check_rr48(p, 0x10, (-7) & M64, 2, M64, f())               # -1
+    _check_rr48(p, 0x0E, 7, (-2) & M64, M64 - 2, f())           # -3
+    _check_rr48(p, 0x10, 7, (-2) & M64, 1, f())
+    _check_rr48(p, 0x0E, big1, 0x12345, oracle_div(big1, 0x12345), f())
+    _check_rr48(p, 0x10, big2, 0x12345, oracle_rem(big2, 0x12345), f())
+    _check_rr48(p, 0x0F, M64, 3, M64 // 3, f())                 # DIVU
+    _check_rr48(p, 0x11, M64, 3, M64 % 3, f())                  # REMU
+    _check_rr48(p, 0x0F, big1, big2, oracle_divu(big1, big2), f())
+    _check_rr48(p, 0x11, big1, big2, oracle_remu(big1, big2), f())
+    # Pinned edges: divide/remainder by zero, INT_MIN / -1.
+    _check_rr48(p, 0x0E, 5, 0, M64, f())                        # DIV by 0
+    _check_rr48(p, 0x0E, (-5) & M64, 0, M64, f())
+    _check_rr48(p, 0x10, 5, 0, 5, f())                          # REM by 0
+    _check_rr48(p, 0x10, (-5) & M64, 0, M64 - 4, f())
+    _check_rr48(p, 0x0F, 5, 0, M64, f())                        # DIVU by 0
+    _check_rr48(p, 0x11, 5, 0, 5, f())                          # REMU by 0
+    _check_rr48(p, 0x0E, INT_MIN, M64, INT_MIN, f())            # overflow
+    _check_rr48(p, 0x10, INT_MIN, M64, 0, f())
+    _check_rr48(p, 0x0E, INT_MIN, 1, INT_MIN, f())
+    _check_rr48(p, 0x10, INT_MIN, 2, 0, f())
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+def _check_brcmp(p, op, a, b, taken, fail):
+    _load_hand(p, 1, a)
+    _load_hand(p, 2, b)
+    take = "bt_%d_%d" % (len(p.items), fail)
+    done = "bd_%d_%d" % (len(p.items), fail)
+    p.emit(6, lambda addr, L: brcmp_enc(op, 0, src(0, 1, 0),
+                                        src(0, 2, 0),
+                                        (L[take] - addr) // 2))
+    if taken:
+        p.exit_code(fail)          # fallthrough is wrong
+    else:
+        p.br_always(done)
+    p.label(take)
+    if not taken:
+        p.exit_code(fail)          # taken is wrong
+    return p.label(done)
+
+
+def build_brcmp_callx():
+    f = FailCodes(225)
+    p = Prog().setf0()
+    BEQ, BNE, BLT, BGE, BLTU, BGEU = 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D
+    _check_brcmp(p, BEQ, 5, 5, True, f())
+    _check_brcmp(p, BEQ, 5, 6, False, f())
+    _check_brcmp(p, BNE, 5, 6, True, f())
+    _check_brcmp(p, BNE, 5, 5, False, f())
+    _check_brcmp(p, BLT, M64, 1, True, f())       # -1 < 1 signed
+    _check_brcmp(p, BLT, 1, M64, False, f())
+    _check_brcmp(p, BLT, 5, 5, False, f())
+    _check_brcmp(p, BGE, 5, 5, True, f())
+    _check_brcmp(p, BGE, M64, 1, False, f())
+    _check_brcmp(p, BGE, 1, M64, True, f())
+    _check_brcmp(p, BLTU, M64, 1, False, f())     # -1 huge unsigned
+    _check_brcmp(p, BLTU, 1, M64, True, f())
+    _check_brcmp(p, BGEU, M64, 1, True, f())
+    _check_brcmp(p, BGEU, 1, M64, False, f())
+    _check_brcmp(p, BGEU, 5, 5, True, f())
+    # Backward branch loop: count hand1 down 10 -> 0 with BNE.
+    p.li48(DUAL_H1, 10)
+    p.label("count_loop")
+    p.fixed(ri32(0x0B, 0, DUAL_H1, src(0, 1, 0), -1))
+    p.emit(6, lambda a, L: brcmp_enc(BNE, 0, src(0, 1, 0), ZERO,
+                                     (L["count_loop"] - a) // 2))
+    p.fixed(ri32(0x0B, 0, FIBER, src(0, 1, 0), 0))
+    ok = "loop_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    # Delta placement: cursor re-bases taken or not (S4.5).
+    p.setf0()
+    _load_hand(p, 1, 5)
+    _load_hand(p, 2, 5)
+    p.emit(6, lambda a, L: brcmp_enc(BEQ, 2, src(0, 1, 0),
+                                     src(0, 2, 0),
+                                     (L["delta_next"] - a) // 2))
+    p.exit_code(f())                              # must be taken
+    p.label("delta_next")
+    _check_cursor(p, 2, f())
+    p.emit(6, lambda a, L: brcmp_enc(BNE, 3, src(0, 1, 0),
+                                     src(0, 2, 0),
+                                     (L["delta_bad"] - a) // 2))
+    _check_cursor(p, 5, f())                      # 2 + 3, not taken
+    p.br_always("delta_done")
+    p.label("delta_bad")
+    p.exit_code(f())
+    p.label("delta_done")
+    p.setf0()
+    # CALL.X link=1, src=ZERO + absolute offset, absfiber 3:
+    # LR = return address, cursor re-based to fiber 3 in the
+    # callee and still 3 after the JMP48 return.
+    p.emit(6, lambda a, L: li48(0, DUAL_H2, L["callx_ret"]))
+    p.emit(8, lambda a, L: callx_enc(3, 1, ZERO, L["callx_sub"]))
+    p.label("callx_ret")
+    _check_cursor(p, 3, f())
+    p.br_always("callx_after")
+    p.label("callx_sub")
+    _check_cursor(p, 3, f())
+    p.fixed(rr32(1, 0, FIBER, LR, short(2, 0)))   # LR - expected ret
+    ok = "lr_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    p.fixed(jmp48(0, LR, 0))
+    p.label("callx_after")
+    p.setf0()
+    # CALL.X link=0 is a far jump: LR unchanged, target from a
+    # hand operand; then a negative byte offset form.
+    p.li48(DUAL_H1, 0x1234)
+    p.fixed(sys64_enc(24, 0, src(0, 1, 0), 0))    # SETLR sentinel
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["far_tgt"]))
+    p.fixed(callx_enc(0, 0, src(0, 1, 0), 0))
+    p.exit_code(f())                              # must jump
+    p.label("far_tgt")
+    p.fixed(ri32(0x0B, 0, DUAL_H1, LR, 0))
+    _check_h1(p, 0x1234, f())
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["far_tgt2"] + 16))
+    p.fixed(callx_enc(0, 0, src(0, 1, 0), -16))
+    p.exit_code(f())                              # must jump
+    p.label("far_tgt2")
+    # CALL.X src=LR with link=1 reads the pre-instruction LR
+    # (ruling 21): target is the old LR, LR becomes the return.
+    p.li48(DUAL_H2, 0)                            # visited flag
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["lr_sub"]))
+    p.fixed(sys64_enc(24, 0, src(0, 1, 0), 0))    # SETLR = lr_sub
+    p.fixed(callx_enc(0, 1, LR, 0))
+    p.label("lr_ret")
+    p.fixed(ri32(0x0B, 0, FIBER, src(0, 2, 0), -1))  # flag - 1
+    ok = "flag_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    p.br_always("lr_after")
+    p.label("lr_sub")
+    p.li48(DUAL_H2, 1)                            # visited
+    p.emit(6, lambda a, L: li48(0, DUAL_H1, L["lr_ret"]))
+    p.fixed(rr32(1, 0, FIBER, LR, short(1, 0)))   # LR - expected ret
+    ok = "lr2_%d" % f.next
+    p.brs(False, ok); p.exit_code(f()); p.label(ok)
+    p.fixed(jmp48(0, LR, 0))
+    p.label("lr_after")
+    p.exit_code(0)
+    return p.build(), make_data({})
+
+
+CORE_TESTS = [
+    ("rr48_ri48", build_rr48_ri48),
+    ("m_ext", build_m_ext),
+    ("brcmp_callx", build_brcmp_callx),
+]
+
 MEM_TESTS = [
     ("mem_basic", build_mem_basic),
     ("mem_guaranteed", build_mem_guaranteed),
@@ -792,7 +1214,7 @@ def main():
     write_elf(os.path.join(here, "ldesc_illegal.elf"),
               build_ldesc_illegal())
     names = []
-    for name, builder in MEM_TESTS:
+    for name, builder in MEM_TESTS + CORE_TESTS:
         code, data = builder()
         write_elf(os.path.join(here, name + ".elf"), code, data)
         names.append(name + ".elf")

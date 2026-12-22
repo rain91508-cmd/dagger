@@ -859,6 +859,11 @@ RR48 funct 6 (op6 = 0x00):
 The M extension exists only in this funct space in v1 — there
 is no 32-bit M form (O7, ruled — §11).
 
+Operand order: all source operands and the chain value (SEL.C/
+SELI predicate) read the pre-instruction state; the destination
+write happens after every read. **[Ambiguity ruling 21,
+2026-12-22.]**
+
 CHAIN funct 3 (16-bit, §2.4); both operands are the chain value
 and imm5, result to the fiber register:
 
@@ -1301,6 +1306,10 @@ descriptors are stacked, saved, and bulk-loaded is §7.10.
 - No call or jump reads a fiber field except CALL.X (absolute
   form, fiber-bearing) — CALL32 and JMP48 are fiber-less and
   terminate the cursor's fiber.
+- The target operand reads the pre-instruction state: with
+  link = 1 and target operand `lr`, JMP48/CALL.X jump to the old
+  LR and then write the return address over it. **[Ambiguity
+  ruling 21, 2026-12-22.]**
 
 ### 7.9 User-mode CSRs and rounding **[O8 ruled (d), 2026-12-21]**
 

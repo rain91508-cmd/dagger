@@ -14,6 +14,9 @@ convention recorded in `sail/README.md`, not ISA; where it says
 condition is named. The Sail model is aligned to every entry; no
 `AMBIGUITY` markers remain for ruled items.
 
+Ruling 21 was added 2026-12-22 during the RR48/RI48/M/BR.CMP/
+CALL.X execute completion, under the same instruction.
+
 Judgement criteria, in order: consistency with the ruled design
 (O1–O17, descriptor stack, checkpoint-or-commit); soundness
 (contract violations detectable or harmless); compiler/hardware
@@ -43,6 +46,7 @@ cost; reversibility.
 | 18 | FP load upper bits | Zero-fill | pinned |
 | 19 | Window overflow | Allocation stalls (backpressure), never a trap/breach architecturally | pinned ISA, deferred model |
 | 20 | Chain class mismatch | Compiler contract breach, undefined result; checked simulator flags | pinned |
+| 21 | Operand read vs write order | All sources and the chain value read pre-instruction state; destination/link writes after | pinned |
 
 ## Entries
 
@@ -399,3 +403,27 @@ the wrong class chain). Undefined-plus-checked-flag matches the
 existing contract-breach family (§10: cross-block reuse, phase
 write with no awaiting entry). Pinned in §7.5/§10 contract-breach
 list. Model unchanged.
+
+### 21. Operand read vs write order
+
+**Choice: every source operand and the chain value read the
+pre-instruction state; the destination write and any link write
+happen after all reads.** In particular CALL.X and JMP48 with
+link = 1 and target operand `lr` jump to the pre-instruction LR
+and then overwrite it with the return address, and SEL.C/SELI
+test the chain value as it was before the instruction's own
+destination write (including DUAL/HAND writes to a hand a source
+also reads, which name the older slot).
+
+Alternatives: write-then-read (link write first, so `callx lr`
+would jump to its own return address — a useless encoding that
+also breaks the tail-call-through-LR shape), or declare the
+overlapping forms illegal/undefined (detectable, but spends
+encodings the compiler can use and needs a legality rule per
+overlap pair). Read-before-write is the program-order semantics
+every other form already assumes (RR32 SEL reads the chain before
+writing the fiber register; a DUAL destination publishing to the
+hand its source reads is the normal accumulate shape). Pinned in
+§7.1/§7.8. Model unchanged in behaviour — the existing clauses
+already read before writing; the RR48/RI48/BR.CMP/CALL.X clauses
+follow the same order, with a directed CALL.X src = LR test.

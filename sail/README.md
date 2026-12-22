@@ -135,7 +135,11 @@ data truncates to the access size, little-endian.
   legality, PFCONF stream/form, SYS64 sysop/CSR rules, LDESC count, ...).
   Illegal encodings raise architectural trap cause 0.
 - Execute: CHAIN (all functs), RR32/RI32 integer ALU (incl. SEL/SELI),
-  SETF, PAD (hands 0-12, PAD13 null loads, PAD14 null store pairs),
+  RR48/RI48 integer ALU (incl. the M extension — MUL/MULH/MULHU/
+  MULHSU/DIV/DIVU/REM/REMU with the S7.1 div-by-zero and overflow
+  pins — and SEL.C/SELI chain selects), BR.CMP (all six conditions),
+  CALL.X (link and far-jump forms), SETF, PAD (hands 0-12, PAD13
+  null loads, PAD14 null store pairs),
   BR.S (BRS.Z/BRS.NZ), BR32 (BRZ/BRNZ), CALL32, JMP48, LI48, LI64,
   RDSPEC (RDTLS/RDLANE/RDPC/RDCURSOR), TAP.S (incl. phase writes),
   SYS16/SYS32/SYS64 ECALL/EBREAK/TRET, SETTLS/SETSP/SETLR,
@@ -164,8 +168,8 @@ data truncates to the access size, little-endian.
 
 ## Stubbed (decode + illegal checks done, execute raises not-implemented)
 
-- RR48/RI48 (incl. M extension), FP48 (FP-ARITH/FP-MISC/FP-CHAIN), RR3
-  (FMA/SEL), BR.CMP, CALL.X, PFCONF, LDESC, PUSH/POP, FENCE32.
+- FP48 (FP-ARITH/FP-MISC/FP-CHAIN), RR3 (FMA/SEL), PFCONF, LDESC,
+  PUSH/POP, FENCE32.
 - Stream-descriptor window refill on pfsp writes; stream watermark
   engine and PFCONF configuration. Descriptor stream fields are
   recorded and kind = 3 fills issue, but stream state is hint state
@@ -231,6 +235,20 @@ and exact output where a program prints.
   `mem_breach_result.elf`: contract breaches (phase write with no
   awaiting descriptor, pending descriptor at ECALL, result read
   before resolution), exit 4.
+- `rr48_ri48.elf`: RR48 base functs, shift amounts >= 64 (low 6
+  bits, S7.1), SEL.C both chain states, RI48 all ops with imm16
+  sign/zero-extension edges, SELI, RI48 stack-adjust (fiber
+  unchanged), absolute placement + cursor re-base, cross-lane
+  publish + remote read, HAND destination.
+- `m_ext.elf`: MUL/MULH/MULHU/MULHSU sign combinations,
+  DIV/REM/DIVU/REMU sign rules, divide/remainder by zero,
+  INT_MIN / -1 overflow, INT_MIN / 1.
+- `brcmp_callx.elf`: all six BR.CMP conditions taken and not
+  taken (signed/unsigned -1 vs 1), backward-branch loop, delta
+  cursor re-base taken and not taken, CALL.X link (LR = return
+  address, cursor re-base across the call), link = 0 far jump
+  (LR unchanged, negative byte offset), CALL.X src = LR with
+  link = 1 reading the pre-instruction LR (ruling 21).
 - `ambig_core.elf`: ambiguity-ruling checks — guaranteed naming
   before the first store, reset specials zero, remote dispatch
   binding, PAD rotating zero, SPEC stack-adjust fiber unchanged,
@@ -246,7 +264,9 @@ use a second PT_LOAD data segment at 0x20000 for initial patterns.
 
 ## Ambiguity rulings, platform conventions, model limitations
 
-The 20 ambiguities found while modelling were ruled 2026-12-22;
+The 20 ambiguities found while modelling were ruled 2026-12-22,
+with ruling 21 (read-before-write operand order) added during
+the RR48/RI48/M/BR.CMP/CALL.X execute completion;
 see `docs/design/ambiguity-rulings.md` for alternatives, choice,
 and rationale per item, and `isa-encoding.md` for the pins. The
 model is aligned to every ruling (behaviour flips: FIBER payload
