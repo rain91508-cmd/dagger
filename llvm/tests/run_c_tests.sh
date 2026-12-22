@@ -12,8 +12,10 @@ EMU=${SAIL_EMU:-sail/dagger-sim}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
+# DAGGER_ALLOC=off runs the permanent memory-home baseline (ruling D2).
+ALLOC=${DAGGER_ALLOC:-on}
 CLANG="$BIN/clang -target dagger64-unknown-elf -ffreestanding -nostdlib \
-  -Illvm/runtime -Wall -Wextra"
+  -Illvm/runtime -Wall -Wextra -mllvm -dagger-alloc=$ALLOC"
 
 echo "== build crt0 + runtime with the clang driver =="
 $CLANG -c llvm/crt0/crt0.s -o $TMP/crt0.o

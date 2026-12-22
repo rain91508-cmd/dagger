@@ -9,16 +9,19 @@ LLVM_BUILD=${LLVM_BUILD:-/Local/chenpeng/dagger-upstream/llvm-build-dagger}
 BIN=$LLVM_BUILD/bin
 TRIPLE=dagger64-unknown-elf
 EMU=${SAIL_EMU:-sail/dagger-sim}
+# DAGGER_ALLOC=off runs the permanent memory-home baseline (ruling D2);
+# default is stage-4a allocation.
+ALLOC=${DAGGER_ALLOC:-on}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
 $BIN/llvm-mc -triple=$TRIPLE -filetype=obj llvm/crt0/crt0.s -o $TMP/crt0.o
-$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -filetype=obj \
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc=$ALLOC -filetype=obj \
   llvm/tests/libc.ll -o $TMP/libc.o
 
 for t in arith fib args varargs mem indirect libcalls; do
   echo "== $t =="
-  $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -filetype=obj \
+  $BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc=$ALLOC -filetype=obj \
     llvm/tests/$t.ll -o $TMP/$t.o
   $BIN/ld.lld -m elf64ldagger -T llvm/crt0/dagger.ld \
     $TMP/crt0.o $TMP/$t.o $TMP/libc.o -o $TMP/$t.elf

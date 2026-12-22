@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""DAGGER Phase 4 stage 4a density metrics (design section 7.3).
+
+Compiles the C/IR test corpus allocated and with -dagger-alloc=off
+(memory-home baseline, ruling D2), measures static text bytes,
+instruction count, width histogram (llvm-objdump), and aggregates
+compiler-emitted allocator statistics (-dagger-alloc-stats): relay/PAD
+rates, chain-local fraction, delta histogram, fallback rate by failure
+mode. Sail is functional; these are counts and bytes, not cycles.
+Run on whss5 from the dagger repo root.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+BIN = os.environ.get(
+    "LLVM_BUILD", "/Local/chenpeng/dagger-upstream/llvm-build-dagger") + "/bin"
+TRIPLE = "dagger64-unknown-elf"
+
+C_CORPUS = ["hello", "fib", "mem", "fp", "abi"]
+IR_CORPUS = ["arith", "fib", "args", "varargs", "mem", "indirect",
+             "libcalls", "libc"]
+RUNTIME_C = ["llvm/runtime/string.c", "llvm/runtime/divti3.c"]
+
+
+def run(cmd):
+    p = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.stderr.write(p.stdout + p.stderr)
+        raise SystemExit(f"command failed: {cmd}")
+    return p
+
+
+def measure(obj):
+    out = run(f"{BIN}/llvm-objdump -d {obj}").stdout
+    insns = 0
+    nbytes = 0
+    widths = {2: 0, 4: 0, 6: 0, 8: 0}
+    for line in out.splitlines():
+        m = re.match(r"\s*[0-9a-f]+:\s+((?:[0-9a-f]{2} )+)\s", line)
+        if not m:
+            continue
+        size = len(m.group(1).split())
+        insns += 1
+        nbytes += size
+        if size in widths:
+            widths[size] += 1
+    return insns, nbytes, widths
+
+
+def compile_corpus(tmp, alloc):
+    """Return {name: (insns, bytes, widths)} and aggregated stats."""
+    results = {}
+    stats = {}
+    flag_llc = f"-dagger-alloc={alloc}"
+    flag_clang = f"-mllvm -dagger-alloc={alloc}"
+    if alloc == "on":
+        flag_llc += " -dagger-alloc-stats"
+        flag_clang += " -mllvm -dagger-alloc-stats"
+
+    def collect(name, obj, stderr):
+        results[name] = measure(obj)
+        for line in stderr.splitlines():
+            if line.startswith("DAGGER-ALLOC-STATS"):
+                for kv in line.split()[1:]:
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        if v.lstrip("-").isdigit():
+                            if k.startswith("max_") or k == "fibers_max":
+                                stats[k] = max(stats.get(k, 0), int(v))
+                            else:
+                                stats[k] = stats.get(k, 0) + int(v)
+
+    for name in IR_CORPUS:
+        obj = f"{tmp}/{name}-{alloc}.o"
+        p = run(f"{BIN}/llc -mtriple={TRIPLE} {flag_llc} -filetype=obj "
+                f"llvm/tests/{name}.ll -o {obj}")
+        collect(f"{name}.ll", obj, p.stderr)
+    for name in C_CORPUS:
+        obj = f"{tmp}/{name}-{alloc}.o"
+        p = run(f"{BIN}/clang -target {TRIPLE} -ffreestanding -nostdlib "
+                f"-Illvm/runtime -O2 -fno-builtin {flag_clang} "
+                f"-c llvm/tests/{name}.c -o {obj}")
+        collect(f"{name}.c", obj, p.stderr)
+    for src in RUNTIME_C:
+        name = os.path.basename(src)
+        obj = f"{tmp}/{name}-{alloc}.o"
+        p = run(f"{BIN}/clang -target {TRIPLE} -ffreestanding -nostdlib "
+                f"-Illvm/runtime -O2 -fno-builtin {flag_clang} "
+                f"-c {src} -o {obj}")
+        collect(name, obj, p.stderr)
+    return results, stats
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        alloc, stats = compile_corpus(tmp, "on")
+        base, _ = compile_corpus(tmp, "off")
+    print("| corpus | insns alloc | insns base | bytes alloc | bytes base "
+          "| B/insn alloc | B/insn base |")
+    print("|---|---:|---:|---:|---:|---:|---:|")
+    tot = [0, 0, 0, 0]
+    widths_a = {2: 0, 4: 0, 6: 0, 8: 0}
+    widths_b = {2: 0, 4: 0, 6: 0, 8: 0}
+    for name in alloc:
+        ia, ba, wa = alloc[name]
+        ib, bb, wb = base[name]
+        for k in widths_a:
+            widths_a[k] += wa[k]
+            widths_b[k] += wb[k]
+        tot[0] += ia; tot[1] += ib; tot[2] += ba; tot[3] += bb
+        print(f"| {name} | {ia} | {ib} | {ba} | {bb} | "
+              f"{ba/max(ia,1):.2f} | {bb/max(ib,1):.2f} |")
+    print(f"| **total** | **{tot[0]}** | **{tot[1]}** | **{tot[2]}** | "
+          f"**{tot[3]}** | **{tot[2]/tot[0]:.2f}** | "
+          f"**{tot[3]/tot[1]:.2f}** |")
+    print()
+    print(f"Width histogram allocated: 16b={widths_a[2]} 32b={widths_a[4]} "
+          f"48b={widths_a[6]} 64b={widths_a[8]}")
+    print(f"Width histogram baseline:  16b={widths_b[2]} 32b={widths_b[4]} "
+          f"48b={widths_b[6]} 64b={widths_b[8]}")
+    print()
+    nodes = max(stats.get("nodes", 0), 1)
+    print("Allocator statistics (allocated corpus aggregate):")
+    for k in sorted(stats):
+        print(f"  {k}={stats[k]}")
+    print(f"  chain_local_fraction={stats.get('chain_local',0)/nodes:.3f}")
+    print(f"  relays_per_100_nodes={100*stats.get('relays',0)/nodes:.2f}")
+    print(f"  pads_per_100_nodes={100*stats.get('pads',0)/nodes:.2f}")
+    fb = (stats.get("value_fallback", 0) + stats.get("block_fallback", 0)
+          + stats.get("function_fallback", 0))
+    print(f"  fallback_events={fb} "
+          f"(reach={stats.get('fb_reach',0)} fiber={stats.get('fb_fiber',0)} "
+          f"join={stats.get('fb_join',0)} "
+          f"loopdrift={stats.get('fb_loopdrift',0)} "
+          f"window={stats.get('fb_window',0)} "
+          f"cursor={stats.get('fb_cursor',0)})")
+
+
+if __name__ == "__main__":
+    main()
