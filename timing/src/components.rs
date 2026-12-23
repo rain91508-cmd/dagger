@@ -528,11 +528,12 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
         "fetch",
         &["bytes_per_cycle", "insn_per_cycle", "fetch_latency", "line_bytes"],
     ),
-    ("predictor", &["history_bits", "btb_entries"]),
+    ("predictor", &["history_bits", "btb_entries", "pc_shift"]),
     (
         "cache",
         &[
             "line_bytes",
+            "l1i_line_bytes",
             "l1i_kb",
             "l1i_ways",
             "l1d_kb",
@@ -830,6 +831,7 @@ impl Predictor for StaticNotTaken {
 }
 
 struct Gshare {
+    pc_shift: u32,
     history: u64,
     history_mask: u64,
     counters: Vec<u8>,
@@ -844,6 +846,11 @@ impl Gshare {
     fn new(p: &Profile) -> Self {
         let bits = p.int("predictor", "history_bits", 12).clamp(4, 20) as u32;
         Gshare {
+            // Index shift drops instruction-alignment bits:
+            // 1 for the current 2-byte parcels, 4 for the
+            // experimental 16-byte format, so predictor
+            // aliasing does not charge encoding width.
+            pc_shift: p.int("predictor", "pc_shift", 1).clamp(0, 16) as u32,
             history: 0,
             history_mask: (1u64 << bits) - 1,
             counters: vec![1; 1usize << bits],
@@ -859,7 +866,7 @@ impl Gshare {
 impl Predictor for Gshare {
     fn predict(&mut self, pc: u64, taken: bool, target: u64) -> bool {
         self.branches += 1;
-        let idx = ((pc >> 1) ^ self.history) as usize & (self.counters.len() - 1);
+        let idx = ((pc >> self.pc_shift) ^ self.history) as usize & (self.counters.len() - 1);
         let pred_taken = self.counters[idx] >= 2;
         let mut mispredict = pred_taken != taken;
         if taken {
@@ -1053,8 +1060,13 @@ struct ExactTags {
 impl ExactTags {
     fn new(p: &Profile) -> Self {
         let line = p.int("cache", "line_bytes", 64) as u64;
+        // L1I line may differ from the shared D/L2 line: the
+        // experimental endpoint normalises instruction
+        // footprint with a 256 B I-line (16 insn/line, as
+        // base) while data geometry stays at base values.
+        let l1i_line = p.int("cache", "l1i_line_bytes", line as i64) as u64;
         ExactTags {
-            l1i: CacheLevel::new(p.int("cache", "l1i_kb", 32), p.int("cache", "l1i_ways", 4), line),
+            l1i: CacheLevel::new(p.int("cache", "l1i_kb", 32), p.int("cache", "l1i_ways", 4), l1i_line),
             l1d: CacheLevel::new(p.int("cache", "l1d_kb", 32), p.int("cache", "l1d_ways", 8), line),
             l2: CacheLevel::new(p.int("cache", "l2_kb", 512), p.int("cache", "l2_ways", 8), line),
             line_bytes: line,
@@ -1561,8 +1573,9 @@ impl LsqGate for ContractLsq {
             _ => {
                 // Chained: dual merge-walk k∪0 by decreasing STA
                 // position, exact from trace EAs; stop at full
-                // coverage. dep[3:0] = alias class (0 = class-0 only).
-                let class = q.dep & 0xf;
+                // coverage. dep = alias class (0 = class-0 only;
+                // 6 bits at the experimental endpoint, 4 current).
+                let class = q.dep & 0x3f;
                 // Merge-walk k∪0 by decreasing position from the
                 // per-class position lists (insertion = position
                 // order). Collect only positions <= anchor.

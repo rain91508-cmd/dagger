@@ -286,11 +286,19 @@ pub fn parse_trace(bytes: &[u8]) -> Result<Trace, String> {
             }
         } else {
             instructions += 1;
-            if !matches!(rec.len, 2 | 4 | 6 | 8) && rec.class != cls::FETCH_FAULT {
+            // Current lengths 2/4/6/8; experimental endpoint
+            // (experimental-encoding.md section 9) is fixed
+            // 16, LDESC 16 + 8n for n <= 29.
+            let len_ok = matches!(rec.len, 2 | 4 | 6 | 8 | 16)
+                || (rec.class == cls::LDESC
+                    && rec.len > 16
+                    && (rec.len - 16) % 8 == 0
+                    && rec.len <= 16 + 8 * 29);
+            if !len_ok && rec.class != cls::FETCH_FAULT {
                 errors.push(format!("record {i}: len {} invalid", rec.len));
             }
         }
-        if rec.lane >= 8 || rec.fiber >= 32 {
+        if rec.lane >= 8 || rec.fiber >= 64 {
             errors.push(format!(
                 "record {i}: placement lane/fiber {}/{} out of range",
                 rec.lane, rec.fiber

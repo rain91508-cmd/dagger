@@ -1,0 +1,77 @@
+# dagger-exp-endpoint-v1: timing profile delta for the
+# experimental 128-bit endpoint (docs/design/
+# experimental-encoding.md sections 8 and 12). Merge over
+# dagger-base-v1:
+#   dagger-timing --profile profiles/dagger-base-v1.toml \
+#       --delta profiles/dagger-exp-endpoint-v1.toml \
+#       --stall-counters trace.dgtr
+#
+# Normalisation principle: the endpoint comparison prices
+# encoding restrictions, not encoding width or machine
+# growth. Every parameter below either (a) removes a width
+# artifact of the 16-byte instruction, or (b) scales a
+# capacity the base profile tied to an encodable maximum
+# the endpoint lifts. Everything else is a deliberate
+# constant, listed at the end.
+#
+# (a) Fetch width artifact. Base fetch admits 4 insn/cycle
+# and 16 B/cycle; at 16 B/insn the byte cap alone would
+# admit 1 insn/cycle and charge width as a fetch bottleneck
+# in every endpoint number. The byte cap scales by the
+# instruction width (4 x 16 B) so the binding fetch limit
+# is again instructions per cycle, identical to base.
+# Fetch sensitivity is measured separately by re-imposing
+# byte caps on this profile (section 8); density is never
+# folded into the headline delta.
+[fetch]
+bytes_per_cycle = 64   # 4 insn/cycle x 16 B/insn; insn cap stays 4
+line_bytes = 256       # 16 insn/line, as base 64 B at ~4 B/insn
+
+# (a) I-cache footprint. The same program occupies ~4x the
+# bytes, so L1I capacity scales 4x to hold the same number
+# of instructions, and the L1I line scales to 256 B so
+# tag granularity and compulsory-miss count per instruction
+# match base (128 sets x 4 ways either way). The D-side
+# line stays 64 B: data footprint does not change. L2 is
+# a deliberate constant: it is shared I+D and no I/D split is assumed;
+# a footprint sensitivity sweep is owed before any
+# L2-bound endpoint claim.
+[cache]
+l1i_kb = 128           # 4x base: same instruction capacity
+l1i_line_bytes = 256   # 16 insn/line, as base; D/L2 line stays 64
+
+# Predictor index drops alignment bits: pc >> 4 for 16-byte
+# instructions, as pc >> 1 for current 2-byte parcels, so
+# gshare aliasing does not charge encoding width. Table size
+# and BTB entries are deliberate constants.
+[predictor]
+pc_shift = 4
+
+# (b) Encodable-maximum capacities. Base comments tie
+# lda_entries to the load-result window encodable max and
+# sta_entries to the STA depth encodable max; the endpoint
+# lifts those maxima (result/loadwin 96 -> 256, storewin
+# 64 -> 128), so the capacities follow the knobs they
+# name. descwin (160 -> 384) has no timing parameter: live
+# descriptors are bounded here by lda+sta entries and the
+# ROB, both below descwin at base and endpoint alike.
+[lsq]
+lda_entries = 256      # result/loadwin endpoint maximum
+sta_entries = 128      # storewin endpoint maximum
+
+# Deliberate constants (unchanged from dagger-base-v1):
+# machine width and bandwidth are held fixed so the delta
+# isolates the ISA/compiler effect -- dispatch/commit 4,
+# head_width_lane 2, FU counts, interlane remote_ports 2
+# and remote_latency 2, rob_entries 192, checkpoint_cap
+# 32, fiber_fifo_depth 16 (per fiber; more fibers means
+# more queues, not deeper ones), prefetcher degree 4 and
+# prefetch_mshr 4 (stream ids are naming capacity, not
+# bandwidth), all latencies, predictor table/BTB, L1D/L2/DRAM.
+# Knobs with no timing capacity parameter -- hands, reach,
+# remote, alias, stream, dep/link/offset -- name values
+# in the encoding, not structures in this model; their
+# price appears only through the compiled program's
+# instruction count and dependency shape. Scaling any
+# constant above is a separate scaled-machine sensitivity,
+# reported as such, never merged into this profile.

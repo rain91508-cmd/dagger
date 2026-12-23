@@ -6,7 +6,7 @@
  */
 #include "dagger.h"
 
-void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
+void *memcpy(void *__restrict__ dst, const void *__restrict__ src, size_t n) {
   unsigned char *d = (unsigned char *)dst;
   const unsigned char *s = (const unsigned char *)src;
   for (size_t i = 0; i < n; i++)
@@ -27,7 +27,7 @@ void *memmove(void *dst, const void *src, size_t n) {
   return dst;
 }
 
-void *memset(void *restrict dst, int c, size_t n) {
+void *memset(void *__restrict__ dst, int c, size_t n) {
   unsigned char *d = (unsigned char *)dst;
   for (size_t i = 0; i < n; i++)
     d[i] = (unsigned char)c;

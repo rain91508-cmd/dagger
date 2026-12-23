@@ -1,6 +1,7 @@
 # Experimental Encoding — 128-bit Upper-Boundary Format
 
-Status: experimental design + Sail support, December 2026.
+Status: experimental design + Sail/compiler support +
+endpoint measurement (section 12), December 2026.
 Companion to `isa-encoding.md` (the current ISA, spec of
 record) and `timing-model.md` (measurement). This note pins a
 wide fixed 128-bit encoding whose only job is to find the
@@ -480,11 +481,10 @@ high bits with the v1 low packing holding their truncation
 (`sail/trace.h`); stream config/template wide stride/count
 ride aux2. Old readers ignore both. The trace validator's
 bounds are widened to the endpoint maxima; current traces
-sit strictly inside them. One owed timing-model item: its
-descriptor aux decode still reads the truncated low fields,
-so replaying a trace with stream > 7, dep/link > 63, or
-class > 15 needs the aux-extension decode before its
-numbers are trusted for those descriptors.
+sit strictly inside them. The timing model decodes the
+wide stream/dep/alias-class fields from the aux high bits
+(section 12.1); wide link/offset remain undecoded because
+replay does not consume them.
 
 ## 10. Implementation map and limitations
 
@@ -509,8 +509,7 @@ numbers are trusted for those descriptors.
   16-byte slot format, so wide stride/count truncate in the
   spill image (window state is full-width; hint state only);
   `mailbox` is not Sail-enforced; hand-0 reach under a
-  single `reach` knob (§6); timing-model aux-extension
-  decode owed (§9).
+  single `reach` knob (§6).
 
 ## 11. Compiler support (Stage X1b)
 
@@ -568,3 +567,197 @@ placement syntax caps lane at 7 (endpoint), below the
 field maximum 16; skeleton (`-dagger-alloc=off`) fib is
 Sail-bound slow at the endpoint and was not run to
 completion there.
+
+## 12. Endpoint measurement (Stage X1c)
+
+First endpoint numbers, December 2026. Method:
+`llvm/tests/exp_measure.py` compiles the C corpus
+(hello/fib/mem/fp/abi/condmem, runtime included in static
+counts) as current 1-lane/2-lane, endpoint 1-lane/2-lane/
+4-lane, and the §7 control point at 2 lanes; validates each
+under Sail with contract checking (endpoint/control under
+`DAGGER_EXP=1`, control with matching `DAGGER_EXP_LIMITS`;
+stdout and exit identical to the current encoding in every
+variant); and replays one binary trace per run through
+`dagger-timing --stall-counters`. Current variants run on
+`dagger-base-v1`; endpoint variants on base +
+`timing/profiles/dagger-exp-endpoint-v1.toml`; control on
+base + `dagger-exp-fetchonly-v1.toml`.
+
+### 12.1 Endpoint profile normalisation
+
+The endpoint delta prices restrictions, not width or machine
+growth. Width artifacts removed: fetch byte cap 16 → 64
+B/cycle (4 insn/cycle × 16 B; the instruction cap stays 4),
+fetch line 64 → 256 B and L1I 32 → 128 KB with a 256 B L1I
+line (16 insn/line, 128 sets × 4 ways, same instruction
+capacity and compulsory-miss count as base; the D-side line
+stays 64 B), and predictor index shift `pc >> 4` in place of
+`pc >> 1` (alignment bits are not predictor entropy).
+Capacities the base profile tied to encodable maxima follow
+their knobs: `lda_entries` 96 → 256 (result/loadwin),
+`sta_entries` 64 → 128 (storewin); descwin has no timing
+parameter (live descriptors are bounded by lda+sta and the
+ROB, below descwin at both points). Everything else is a
+deliberate constant, named in the profile: dispatch/commit
+4, head width 2/lane, FU counts, interlane ports 2 and
+latency 2, ROB 192, checkpoint cap 32, per-fiber FIFO 16,
+prefetcher degree/MSHR 4 (stream ids are naming, not
+bandwidth), all latencies, predictor table/BTB, L1D/L2/DRAM.
+Hands/reach/remote/alias/stream/dep/link/offset have no
+timing capacity parameter; their price appears only through
+the compiled program. The fetchonly delta is the endpoint
+delta minus the LSQ capacities, for decomposition.
+
+Two normalisation failures were found and fixed by this
+measurement, and are recorded because they are the kind of
+artifact §8 warns about. First, scaling L1I capacity without
+its line size left compulsory-miss granularity at 64 B:
+endpoint totals were worse than current on most of the
+corpus despite a better ideal bound, charged mostly to
+branch-mispredict drain on refill. The 256 B L1I line (new
+`l1i_line_bytes` parameter, default = shared line) and
+`pc_shift` (new predictor parameter, default 1) removed it;
+current-ISA replays are bit-identical before and after.
+Second, the timing trace validator still rejected endpoint
+records (`len` 16, fiber ≥ 32); bounds now match §9. The §9
+aux-extension decode is also implemented: wide stream/dep/
+alias-class fields are read from the aux high bits (zero in
+current traces, and a wide zero truncates to the low value,
+so the decode is exact for both encodings), and the chained
+walk class mask is 6 bits. Link/offset wide fields remain
+undecoded because replay does not consume them.
+
+Sanity gate (§8): replaying an endpoint trace on unmodified
+base — the 16 B/cycle artifact — inflates fib from 66,249 to
+107,723 cycles (+63%); the endpoint profile removes that
+charge. Fetch-width stall per dynamic instruction at the
+endpoint is comparable to base where the program is large
+enough to judge; on fib the width categories rotate
+(fetch 17,408 → 23,667, dispatch 21,953 → 10,203, fiber-head
+10,456 → 15,911) while their sum is unchanged
+(49,817 → 49,781), i.e. attribution movement among width
+limits, not a new fetch bottleneck. Endpoint and fetchonly
+replays are identical on every corpus trace: the scaled LSQ
+capacities are inert because the allocator stays inside
+current live-entry counts (§11), so no headline number
+credits capacity growth.
+
+### 12.2 Corpus results
+
+Cycles / ideal cycles on the profiles above; dynamic
+instruction count in parentheses where it changes.
+
+| program | cur1 | cur2 | ctrl2 | exp1 | exp2 | exp4 |
+|---|---|---|---|---|---|---|
+| hello | 950/166 | 1026/166 | 1094/190 | 1025/166 | 1025/166 | 1025/166 |
+| fib | 66871/12620 | 66871/12620 | 80043/23435 | 66249/10008 | 66249/10008 | 66249/10008 |
+| mem | 13814/3635 | 13365/3134 | 13349/2883 | 13466/2792 | 13222/2695 | 13466/2792 |
+| fp | 1380/256 | 1286/238 | 1377/246 | 1338/197 | 1296/165 | 1338/197 |
+| abi | 4597/721 | 4559/708 | 4949/732 | 4409/718 | 4192/688 | 4409/718 |
+| condmem | 1540/89 | 1540/89 | 1335/179 | 1284/89 | 1284/89 | 1284/89 |
+| **total** | **89152/17487** | **88647/16955** | **102147/27665** | **87771/13970** | **87268/13811** | **87771/13970** |
+
+Dynamic counts: fib 99,032 in cur/exp (101,008 control);
+mem 18,718 cur2 → 18,749 exp2; fp 516 → 474; abi
+2,674 → 2,294; hello/condmem unchanged. Static counts fall
+slightly at the endpoint (e.g. abi 6,029 → 5,819, fib
+5,110 → 5,053) while `.text` grows ~3.7× (16 B/insn against
+a ~4.2 B/insn current mix). Endpoint 4-lane is identical to
+1-lane on this corpus: the allocator accepts no wider
+partition here, so lanes > 2 are unmeasured by the corpus,
+not free.
+
+Reading: the ideal bound improves 18.5% in aggregate
+(16,955 → 13,811 at 2 lanes; fib int-chain 7,672 → 6,220
+and load-L1 chain 3,944 → 3,016 at identical dynamic count),
+but total cycles improve only 1.6% (88,647 → 87,268). The
+corpus is width/head-bound at base-v1, so most of the
+dataflow gain is absorbed by the fixed machine; the
+encoding tax at this machine width is small on these
+programs even though the ISA-bound share moves a lot. That
+gap — ideal vs total — is the machine-structure residue §7
+step 1 predicts, and it bounds what any encoding change can
+win without wider dispatch/head issue.
+
+The control point as compiled is worse than the current
+encoding (total 102,147, ideal 27,665; fib ideal 23,435
+against 12,620 current at +2% dynamic count). Re-imposing
+current restrictions inside the wide format does not
+reproduce current-ISA code quality — dest=0/remote=1 paths
+in the allocator generate worse dependency shapes than the
+current encoding's native forms — so endpoint−control
+overstates the restriction price and control−current is not
+a clean wide-format residue. The headline delta remains
+endpoint−current; the control point is usable for ablation
+only after its codegen gap is understood (§12.4).
+
+### 12.3 Knob utilisation and honesty (§7.5)
+
+Read back from the endpoint traces (maxima over the corpus;
+private-scratch programs agree qualitatively):
+
+| knob | endpoint | used | verdict |
+|---|---|---|---|
+| hands | 32 | hand 31 | exploited |
+| alias | 64 | class 63 (frame) | exploited (frame class) |
+| remote | 2 | remote share ≤ 1.9% of sources, dist ≤ 1 | lightly used |
+| lanes | 8 | ≤ 2 (alloc-lanes cap; exp4 = exp1) | unmeasured > 2 |
+| fibers | 64 | fiber ≤ 25 | unmeasured > 32 |
+| reach | 128 | max distance 7 | unmeasured |
+| result | 256 | max result distance 10 | unmeasured |
+| stream | 31 | stream ≤ 2 | unmeasured |
+| dep/link | 255 | dep 0, link ≤ 1 | unmeasured |
+| dest | 1 | emission-only (§11) | unmeasured |
+| mailbox | 32 | not exploited (§11) | unmeasured |
+| loadwin/storewin/descwin | 256/128/384 | inside current counts | unmeasured |
+
+The measured endpoint gain therefore comes from the hands
+pool (value retention without distance), the wide-format
+residue (three full sources, imm32/imm64, placement), and
+any-hand remote read at short distance. Reach, fibers,
+result window, streams, dep/link, dest, and mailbox are
+compiler-unexploited at the endpoint: their restrictions
+are unmeasured, not free, and an ablation sweep that
+re-imposes them today would price compiler quality. The
+allocator's distance-7 ceiling is the single largest
+honesty gap: no source in any endpoint trace reads beyond
+distance 7, current or endpoint.
+
+Fetch-density sensitivity (separate from the headline, §8):
+re-imposing byte caps on the endpoint profile, fib cycles
+are 66,249 at 64 B/cycle, 66,267 at 48, 66,363 at 32
+(a 2-insn/cycle byte cap, i.e. an 8 B/insn encoding at
+4-wide fetch), 74,855 at 24, and 107,286 at 16. Density
+down to ~8 B/insn is nearly free on this trace; the cliff
+is between 32 and 16 B/cycle.
+
+### 12.4 Limitations and next steps
+
+Limitations carried into these numbers: mailbox not
+exploited and dest emission-only (§11), so call/frame and
+spec-destination gains are absent; remote write OFF by
+ruling (§5.3); L2 footprint unnormalised (shared I+D
+deliberate constant — a sensitivity sweep is owed before
+any L2-bound claim); corpus programs are small and
+width-bound, so totals understate the ideal-bound movement.
+
+Attribution sweep, in order:
+1. Hands ablation first (32 → 24 → 16): the one heavily
+   exploited knob; prices value retention directly.
+2. Control-point codegen gap: find why ctrl2 fib ideal
+   nearly doubles before using control as the ablation base;
+   until then ablate from the endpoint against current.
+3. Compiler reach exploitation (distance > 7 sources) or
+   an explicit decision that reach is priced by hands
+   substitution (§7.4 pair) — without it reach/fibers/result
+   ablations measure nothing.
+4. Remote 2 → 1 → 0 and lanes 2 → 4 on a program whose
+   allocator accepts wider partitions; corpus exp4 shows
+   the corpus cannot price lanes.
+5. Interaction pairs (§7.4): hands×reach, remote×lanes,
+   alias×link/dep once dep is emitted, result×loadwin once
+   live entries exceed current counts.
+6. Fetch byte-cap frontier per program (32 B/cycle point
+   above) to turn the winning restriction set into an
+   encoding-width budget.

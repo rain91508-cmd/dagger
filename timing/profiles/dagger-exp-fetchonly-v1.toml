@@ -1,0 +1,22 @@
+# dagger-exp-fetchonly-v1: fetch/I-cache normalisation only,
+# for decomposing the endpoint delta (experimental-encoding.md
+# section 12). Identical to dagger-exp-endpoint-v1 except the
+# LSQ capacities stay at dagger-base-v1 values, so
+# endpoint-minus-fetchonly prices the scaled result/store
+# windows and fetchonly-minus-base on an endpoint trace
+# prices pure width normalisation. Merge over
+# dagger-base-v1 like the endpoint delta.
+[fetch]
+bytes_per_cycle = 64   # 4 insn/cycle x 16 B/insn; insn cap stays 4
+line_bytes = 256       # 16 insn/line, as base 64 B at ~4 B/insn
+
+[cache]
+l1i_kb = 128           # 4x base: same instruction capacity
+l1i_line_bytes = 256   # 16 insn/line, as base; D/L2 line stays 64
+
+# Predictor index drops alignment bits: pc >> 4 for 16-byte
+# instructions, as pc >> 1 for current 2-byte parcels, so
+# gshare aliasing does not charge encoding width. Table size
+# and BTB entries are deliberate constants.
+[predictor]
+pc_shift = 4

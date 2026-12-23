@@ -1083,9 +1083,25 @@ pub fn run_with_options(
                 let _ = c;
                 let size = 1i64 << (rec.aux & 0x3);
                 let mode = (rec.aux >> 2) & 0x3;
-                let stream = (rec.aux >> 4) & 0x7;
+                // Experimental wide fields ride aux high bits
+                // (sail/trace.h); the low packing holds their
+                // truncation. Wide bits are zero in current
+                // traces, and a wide value of zero truncates to
+                // the low value, so preferring nonzero wide
+                // fields is exact for both encodings.
+                let stream_w = (rec.aux >> 25) & 0x1f;
+                let dep_w = (rec.aux >> 30) & 0xff;
+                let stream = if stream_w != 0 || dep_w != 0 {
+                    stream_w
+                } else {
+                    (rec.aux >> 4) & 0x7
+                };
                 let kind = (rec.aux >> 7) & 0x3;
-                let dep = (rec.aux >> 9) & 0x3f;
+                let dep = if stream_w != 0 || dep_w != 0 {
+                    dep_w
+                } else {
+                    (rec.aux >> 9) & 0x3f
+                };
                 let reuse = (rec.aux >> 15) & 0x1 != 0;
                 loads.insert(
                     seq,
@@ -1130,7 +1146,13 @@ pub fn run_with_options(
             c if rec.is_store_desc() => {
                 let _ = c;
                 let size = 1i64 << (rec.aux & 0x3);
-                let class = (rec.aux >> 2) & 0xf;
+                // Wide alias class in aux[27:22], as above.
+                let class_w = (rec.aux >> 22) & 0x3f;
+                let class = if class_w != 0 {
+                    class_w
+                } else {
+                    (rec.aux >> 2) & 0xf
+                };
                 let reuse = (rec.aux >> 12) & 0x1 != 0;
                 let pos = rec.dst_slot[0] as i64;
                 comp.lsq.note_store_class(pos, class);
