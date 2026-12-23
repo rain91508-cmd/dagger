@@ -69,6 +69,15 @@ if $BIN/llvm-mc -triple=$TRIPLE -dagger-exp \
   echo "FAIL: unknown limit key accepted"
   exit 1
 fi
+printf '\tx.add @0.0, &h1, r1.2.0, r0.2.0\n' > $TMP/rh.s
+if $BIN/llvm-mc -triple=$TRIPLE -dagger-exp \
+     -dagger-exp-limits=remotehands=2 -filetype=obj \
+     $TMP/rh.s -o $TMP/rh.o 2>/dev/null; then
+  echo "FAIL: remote h2 assembled under remotehands=2"
+  exit 1
+fi
+$BIN/llvm-mc -triple=$TRIPLE -dagger-exp \
+  -dagger-exp-limits=remotehands=3 -filetype=obj $TMP/rh.s -o $TMP/rh.o
 echo "limit validation ok"
 
 # $1 = label, $2 = extra -mllvm flags, $3 = Sail limits (may be "")

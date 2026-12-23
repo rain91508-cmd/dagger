@@ -50,6 +50,18 @@ function xsrc_lane(src : int) -> int = fmod_int(fdiv_int(src, 4), 16)
 function xsrc_hand(src : int) -> int = fmod_int(fdiv_int(src, 64), 64)
 function xsrc_dist(src : int) -> int = fdiv_int(src, 4096)
 
+/* Remote-readable order mirrors LLVM DAGGERExpConfig.h:
+   0,1,2,4..10,11,12,16..31; remotehands=N admits first N. */
+function remote_readable(hand : int) -> bool =
+  if hand == 0 then lim_remotehands >= 1
+  else if hand == 1 then lim_remotehands >= 2
+  else if hand == 2 then lim_remotehands >= 3
+  else if hand >= 4 & hand <= 10 then lim_remotehands >= hand
+  else if hand == 11 then lim_remotehands >= 11
+  else if hand == 12 then lim_remotehands >= 12
+  else if hand >= 16 & hand <= 31 then lim_remotehands >= hand - 3
+  else false
+
 function valid_xsrc(src : int, place_lane : int) -> bool = {
   let kind = xsrc_kind(src);
   let lane = xsrc_lane(src);
@@ -58,7 +70,8 @@ function valid_xsrc(src : int, place_lane : int) -> bool = {
   if kind == 0 then
     lane < lim_lanes & hand < lim_hands
     & not_bool(hand >= 13 & hand <= 15) & dist < lim_reach
-    & (lane == place_lane | lim_remote == 2
+    & (lane == place_lane
+       | (lim_remote == 2 & remote_readable(hand))
        | (lim_remote == 1 & hand == 0))
   else if kind == 1 then
     lane == 0 & hand == 0 & dist < lim_result

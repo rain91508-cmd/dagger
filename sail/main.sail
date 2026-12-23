@@ -88,7 +88,8 @@ function main() -> unit = {
       lim_dep = unsigned(host_exp_limit(to_bits64(13)));
       lim_link = unsigned(host_exp_limit(to_bits64(14)));
       lim_offset = unsigned(host_exp_limit(to_bits64(15)));
-      lim_remotewrite = unsigned(host_exp_limit(to_bits64(16)))
+      lim_remotewrite = unsigned(host_exp_limit(to_bits64(16)));
+      lim_remotehands = unsigned(host_exp_limit(to_bits64(17)))
     } else ();
     trace_enabled = trace_init(to_bits64(
       if exp_mode then lim_lanes else nlanes));

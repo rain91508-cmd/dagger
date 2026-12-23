@@ -71,6 +71,8 @@ static struct exp_limit exp_limits[] = {
   { "link",     0,    255,   255 },
   { "offset",   0,    32768, 32768 },
   { "remotewrite", 0, 1,     0 },
+  { "remotehands", 1, 28,   28 },
+  { "freehands",   1, 25,   25 },
 };
 static int exp_parsed;
 

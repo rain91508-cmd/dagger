@@ -120,6 +120,7 @@ register lim_dep     : int
 register lim_link    : int
 register lim_offset  : int   /* descriptor reuse offset bound */
 register lim_remotewrite : int /* 0 endpoint, 1 swept later */
+register lim_remotehands : int /* remote-readable hand count */
 
 register PC     : xlenbits
 register nextPC : xlenbits
@@ -457,7 +458,7 @@ function reset_state(entry : xlenbits) -> unit = {
   lim_alias = 16; lim_stream = 7; lim_result = 96;
   lim_loadwin = 96; lim_storewin = 64; lim_descwin = 160;
   lim_mailbox = 8; lim_dep = 63; lim_link = 63; lim_offset = 256;
-  lim_remotewrite = 0;
+  lim_remotewrite = 0; lim_remotehands = 1;
   PC = entry;
   nextPC = entry;
   cursor = 0;

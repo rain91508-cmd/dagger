@@ -375,6 +375,8 @@ enable the mode.
 | `dep` | guaranteed dep bound | 63 | 255 | 255 | yes |
 | `link` | store chain link bound | 63 | 255 | 255 | yes |
 | `offset` | reuse offset in [−n, n) | 256 | 32768 | 32768 | yes |
+| `remotehands` | remote-readable hand count (§14) | 1 | 28 | 28 | yes |
+| `freehands` | allocator free-hand pool (§14) | 9 | 25 | 25 | no (allocator) |
 
 Re-imposing current values through the knobs
 (`lanes=4,hands=16,fibers=32,reach=32,remote=1,dest=0,
@@ -961,3 +963,152 @@ current limits stand. The open compiler items are the
 packing allocator (§13.3, bounded CM −4.1% at
 hands=16) and lanes >2 measurement on a program whose
 allocator accepts wider partitions.
+
+## 14. Boundary sweeps: fibers down, remote hands up, hands below 16
+
+User-ordered boundary exploration (2026-12-23), same method
+and profiles as §13 (endpoint reference: corpus 87,268
+cycles / 13,811 ideal, CM 1,068,692 / 507,953, DH 417,612 /
+93,199; current 2-lane: corpus 88,647, CM 1,171,151,
+DH 422,700). Two new knobs were implemented for this sweep,
+mirrored in Sail `DAGGER_EXP_LIMITS` and
+`-dagger-exp-limits`:
+
+- `remotehands=N` (1..28, endpoint 28, current 1): the first
+  N hands of the remote-readable order
+  `0,1,2,4,5,6,7,8,9,10,11,12,16..31` may be read
+  cross-lane (with `remote=2`). N=1 is hand-0-only. The
+  allocator exports cross-lane values to a remote-readable
+  free hand when one exists, else hand 0.
+- `freehands=N` (1..25, endpoint 25, current 9): size of
+  the allocator free-hand pool, ordered
+  `1,2,4,5,6,7,8,9,10,16..31`. This is the honest form of
+  "hands below 16": `hands` counts total hand ids including
+  mailbox h0, frame scratch h3, invariant h11/h12 and memory
+  hands h13–15 (7 reserved), so total-equivalent =
+  freehands + 7. Endpoint freehands=25 is hands=32;
+  freehands=9 is hands=16 (the current encoding);
+  freehands below 9 prices total-equivalent 14 down to 8
+  with memory/invariant hands kept functional. Sail parses
+  and range-checks `freehands` but does not enforce it
+  (allocator-only knob, like `mailbox`).
+
+### 14.1 Fibers per lane: 64 → 1 (powers of two)
+
+Δ total cycles vs endpoint (ideal/dynamic in text):
+
+| fibers | CM | DH | corpus |
+|---|---:|---:|---:|
+| 64 (endpoint) | 0 | 0 | 0 |
+| 32 | 0 | 0 | 0 |
+| 16 | **+22.81%** | 0 | +0.05% |
+| 8 | +23.55% | 0 | −0.01% |
+| 4 | +23.67% | +10.92% | +1.04% |
+| 2 | nonterminating | trap (store fault) | fib traps |
+| 1 | nonterminating | trap (store fault) | fib traps |
+
+The boundary is workload-shaped, not gradual. CM uses
+36 distinct (lane,fiber) colours, max fiber id 30, and up
+to 32 distinct fibres inside a 192-instruction window at
+the endpoint: the current 32 is exactly its working set,
+and 16 forces colour reuse that costs +18.0% dynamic
+instructions (ideal +29.9%). DH uses 11 colours (max id 7,
+10 in-window): free down to 8, +10.9% at 4 (dynamic
++8.0%). Corpus is flat to 8 (fp uses 28 colours but is
+tiny; fib/mem/abi ≤21) and +1.0% at 4. At 2 and 1 the
+allocator miscompiles: DH traps on a store fault, corpus
+fib traps, CM does not terminate within 1200 s. That is an
+allocator correctness boundary, not an architecture price —
+below 4 fibers/lane the allocator's colour-reuse/scratch
+discipline (h3 frame scratch clobbered across reused
+colours) is broken and no fallback fires. Recorded as a
+defect to fix or floor; no cycle number below 4 is quoted.
+
+Reading: 32 fibers/lane is not slack for CM-class code, it
+is the measured working set; the §13 "fibers not binding"
+verdict was an artifact of stopping at the current value.
+Encoding implication: fiber id needs its 5 bits at
+2 lanes; a 16-fiber (4-bit) variant would need the
+allocator to prove colour pressure ≤16 per program.
+
+### 14.2 Remote-readable hands: 1 → all
+
+Δ total cycles vs endpoint (remotehands=28):
+
+| N | readable set ends at | CM | DH | corpus |
+|---|---|---:|---:|---:|
+| 1 | h0 | +5.45% | +0.97% | +0.92% |
+| 2 | h1 | +5.09% | −0.00% | +0.68% |
+| 4 | h4 | +4.98% | +0.09% | +0.14% |
+| 8 | h7 | +1.21% | +0.09% | +0.19% |
+| 12 | h12 | +0.44% | +0.05% | +0.08% |
+| 16 | h19 | +0.10% | 0 | +0.08% |
+| 24 | h27 | −0.02% | 0 | 0 |
+| 28 | h31 | 0 | 0 | 0 |
+
+CM remote sources at the endpoint (40,376) spread over
+hands 1–10 mostly (h7 7,803; h2 6,917; h6 6,908; h4
+4,771; h5 4,228; h9 3,653) with a tail into 16–28. The
+price curve matches: N≤4 buys almost nothing (+4.98%
+remains), the step is 4→8 (readable through h7, +1.21%
+remains), then 8→12 (+0.44%) and 12→16 (+0.10%)
+saturate. DH remote sources concentrate on h1 (6,925 of
+8,224), so N=2 already saturates DH. Corpus saturates
+by N=4–12 (mem remote hands 1,2,4,5,11; abi tail to h22
+is 14 sources).
+
+Encoding implication: a subset remote form does not need
+any-hand. Remote-readable through the base general hands
+(h0–h12, N=12) captures all but +0.44% CM; through h7
+(N=8) all but +1.21%. If the remote hand field must be
+narrower than the local hand field, 3 bits of remote-hand
+select over a fixed subset is the priced compromise;
+hand-0-only (1 bit) leaves the full +5.45% on the table.
+
+### 14.3 Hands below 16 (free pool down)
+
+Δ total cycles vs endpoint; total-equivalent = freehands+7:
+
+| freehands | total-equiv | CM | DH | corpus |
+|---|---:|---:|---:|---:|
+| 25 | 32 | 0 | 0 | 0 |
+| 21 | 28 | −0.10% | 0 | +0.16% |
+| 17 | 24 | +0.17% | 0 | +0.25% |
+| 13 | 20 | +1.01% | +0.03% | +0.97% |
+| 9 | 16 (current) | +4.22% | +0.01% | +1.13% |
+| 7 | 14 | +6.06% | +0.08% | +1.21% |
+| 5 | 12 | +10.83% | +0.73% | +1.94% |
+| 4 | 11 | +12.91% | +2.71% | +2.52% |
+| 3 | 10 | +16.56% | +8.15% | +3.76% |
+| 2 | 9 | +21.69% | +8.79% | +4.36% |
+| 1 | 8 | +30.79% | +8.95% | +4.33% |
+
+CM dynamic instructions track the cycle curve (+7.1% at
+16, +10.2% at 14, +20.4% at 11, +43% at 8): the pool is
+value retention, and below 16 every removed hand is paid
+in spill/recompute traffic at roughly +2% cycles per hand
+down to 12, steepening below. DH is flat to 14, then
++0.7% at 12, +2.7% at 11, +8.2% at 10 — its live-value
+working set fits ~12 total. Corpus (fib-dominated) rises
+smoothly to +4.3% at 8. No correctness failures in this
+sweep: the allocator degrades gracefully to a single free
+hand, unlike the fiber sweep. 16 is therefore not a floor
+of the mechanism, only of the current encoding's id space;
+it sits on the steep part of the CM curve, which is why
+16→24 was the priced step in §13.
+
+### 14.4 Revised encoding implication
+
+- Fibers: keep 32/lane (5 bits). 16 is a cliff for
+  CM-class colour pressure, not a saving.
+- Remote: subset form viable — readable through h12
+  (N=12) leaves +0.44% CM; through h7 leaves +1.21%;
+  any-hand beyond h19 buys ≤0.10%.
+- Hands: saturation ≈24 total stands; below 16 the curve
+  steepens (+2%/hand CM), so hand-id bits are the last
+  place to economise. A 12-total-hand encoding would pay
+  +10.8% CM / +0.7% DH for one saved bit — a bad trade
+  at the §12.3 density knee.
+- Allocator defect recorded: fibers ≤2 miscompiles
+  (trap/nontermination); fix or floor the fiber budget
+  before any small-fiber configuration is used.
