@@ -5,6 +5,95 @@
    not modelled (values are simply present when read in program
    order). */
 
+/* Binary trace emitter hooks (timing-model stage 1; sail/trace.c,
+   format in sail/trace.h). trace_enabled is latched from the
+   environment in main() before the first step; when false every
+   hook site below and in the later files is guarded by it and
+   behaviour is unchanged. All integer arguments are bits(64). */
+val trace_init = impure { c: "dagger_trace_init", _: "dagger_trace_init" }
+  : bits(64) -> bool
+val trace_begin = impure { c: "dagger_trace_begin", _: "dagger_trace_begin" }
+  : (bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_end = impure { c: "dagger_trace_end", _: "dagger_trace_end" }
+  : (bits(64), bits(64), bool) -> unit
+val trace_read_ring
+  = impure { c: "dagger_trace_read_ring", _: "dagger_trace_read_ring" }
+  : (bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_write_ring
+  = impure { c: "dagger_trace_write_ring", _: "dagger_trace_write_ring" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_read_result
+  = impure { c: "dagger_trace_read_result", _: "dagger_trace_read_result" }
+  : (bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_read_fiber
+  = impure { c: "dagger_trace_read_fiber", _: "dagger_trace_read_fiber" }
+  : (bits(64), bits(64)) -> unit
+val trace_write_fiber
+  = impure { c: "dagger_trace_write_fiber", _: "dagger_trace_write_fiber" }
+  : (bits(64), bits(64)) -> unit
+val trace_mark_remote
+  = impure { c: "dagger_trace_mark_remote", _: "dagger_trace_mark_remote" }
+  : unit -> unit
+val trace_suppress_fiber
+  = impure { c: "dagger_trace_suppress_fiber",
+             _: "dagger_trace_suppress_fiber" }
+  : unit -> unit
+val trace_read_special
+  = impure { c: "dagger_trace_read_special",
+             _: "dagger_trace_read_special" }
+  : (bits(64), bits(64), bits(64)) -> unit
+val trace_write_special
+  = impure { c: "dagger_trace_write_special",
+             _: "dagger_trace_write_special" }
+  : (bits(64), bits(64), bits(64)) -> unit
+val trace_note_aux
+  = impure { c: "dagger_trace_note_aux", _: "dagger_trace_note_aux" }
+  : bits(64) -> unit
+val trace_note_pad
+  = impure { c: "dagger_trace_note_pad", _: "dagger_trace_note_pad" }
+  : (bits(64), bits(64)) -> unit
+val trace_note_csr
+  = impure { c: "dagger_trace_note_csr", _: "dagger_trace_note_csr" }
+  : (bits(64), bool, bits(64), bits(64)) -> unit
+val trace_desc_load
+  = impure { c: "dagger_trace_desc_load", _: "dagger_trace_desc_load" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_desc_store
+  = impure { c: "dagger_trace_desc_store", _: "dagger_trace_desc_store" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_desc_pad_entry
+  = impure { c: "dagger_trace_desc_pad_entry",
+             _: "dagger_trace_desc_pad_entry" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_phase
+  = impure { c: "dagger_trace_phase", _: "dagger_trace_phase" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_fill_ea
+  = impure { c: "dagger_trace_fill_ea", _: "dagger_trace_fill_ea" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_stream_cfg
+  = impure { c: "dagger_trace_stream_cfg", _: "dagger_trace_stream_cfg" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64), bool,
+     bits(64), bits(64)) -> unit
+val trace_stream_template
+  = impure { c: "dagger_trace_stream_template",
+             _: "dagger_trace_stream_template" }
+  : (bits(64), bool, bits(64), bits(64), bits(64), bits(64), bool,
+     bits(64), bits(64)) -> unit
+val trace_stream_window
+  = impure { c: "dagger_trace_stream_window",
+             _: "dagger_trace_stream_window" }
+  : (bits(64), bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_trap
+  = impure { c: "dagger_trace_trap", _: "dagger_trace_trap" }
+  : (bits(64), bits(64), bits(64), bits(64)) -> unit
+val trace_set_progress
+  = impure { c: "dagger_trace_set_progress",
+             _: "dagger_trace_set_progress" }
+  : bool -> unit
+
+register trace_enabled : bool
+
 register PC     : xlenbits
 register nextPC : xlenbits
 register cursor : bits(8)          /* fiber-select: [7:5] lane, [4:0] fiber */
@@ -137,7 +226,12 @@ function read_ring(lane : int, hand : int, dist : int) -> xlenbits = {
   let w = hand_W[wi];
   if dist >= w then contract_breach("hand read beyond written depth")
   else {
-    let i = hand_slot_index(lane, hand, fmod_int(w - dist, hand_depth(hand)));
+    let slot = fmod_int(w - dist, hand_depth(hand));
+    if trace_enabled
+    then trace_read_ring(to_bits64(lane), to_bits64(hand),
+                         to_bits64(dist), to_bits64(slot))
+    else ();
+    let i = hand_slot_index(lane, hand, slot);
     assert (0 <= i & i < 3328);
     hand_slots[i]
   }
@@ -150,18 +244,33 @@ function write_ring(lane : int, hand : int, value : xlenbits) -> unit = {
   assert (0 <= idx & idx < 104);
   let w = hand_W[idx] + 1;
   hand_W[idx] = w;
-  let i = hand_slot_index(lane, hand, fmod_int(w, hand_depth(hand)));
+  let slot = fmod_int(w, hand_depth(hand));
+  if trace_enabled
+  then trace_write_ring(to_bits64(lane), to_bits64(hand),
+                        to_bits64(slot), to_bits64(w),
+                        to_bits64(cursor_fiber()))
+  else ();
+  let i = hand_slot_index(lane, hand, slot);
   assert (0 <= i & i < 3328);
   hand_slots[i] = value
 }
 
 function get_fiber(lane : int, fiber : int) -> xlenbits = {
+  /* Chain read: recorded as a fiber source (documented
+     over-approximation; the SEL chain read is captured even
+     when the operation ignores it). */
+  if trace_enabled
+  then trace_read_fiber(to_bits64(lane), to_bits64(fiber))
+  else ();
   let i = fiber_index(lane, fiber);
   assert (0 <= i & i < 256);
   fiber_regs[i]
 }
 
 function set_fiber(lane : int, fiber : int, value : xlenbits) -> unit = {
+  if trace_enabled
+  then trace_write_fiber(to_bits64(lane), to_bits64(fiber))
+  else ();
   let i = fiber_index(lane, fiber);
   assert (0 <= i & i < 256);
   fiber_regs[i] = value
@@ -184,11 +293,18 @@ function pad_ring(lane : int, hand : int, n : int) -> unit = {
    program-order before the consumer, which the sequential model
    flags instead of stalling (model limitation, ambiguity
    ruling 16: architecturally the consumer stalls). */
-function read_result(combined_dist : int) -> xlenbits = {
+function read_result(combined_dist : int, lane : int,
+                     fiber : int) -> xlenbits = {
   if combined_dist >= result_W
   then contract_breach("load-result read beyond allocated window")
   else {
-    let i = fmod_int(result_W - 1 - combined_dist, 96);
+    let index = result_W - 1 - combined_dist;
+    if trace_enabled
+    then trace_read_result(to_bits64(combined_dist),
+                           to_bits64(index), to_bits64(lane),
+                           to_bits64(fiber))
+    else ();
+    let i = fmod_int(index, 96);
     assert (0 <= i & i < 96);
     if result_fault[i]
     then contract_breach("load-result read from a faulting load")
@@ -208,16 +324,25 @@ function read_src(lane : int, fiber : int, src : srcbits) -> xlenbits = {
   let dist = unsigned(src[4 .. 0]);
   if locality == 0b1 then {
     /* Remote: that lane's hand 0 rotating window only. */
+    if trace_enabled then trace_mark_remote() else ();
     read_ring(fmod_int(field, 8), 0, dist)
   } else if field == 0 & dist >= 28 then {
+    /* Special ids (trace.h): LR 0, SP 1, fiber 2, zero 3. */
+    if trace_enabled
+    then trace_read_special(to_bits64(dist - 28),
+                            to_bits64(lane), to_bits64(fiber))
+    else ();
     match dist {
       28 => LR,
       29 => SP,
-      30 => get_fiber(lane, fiber),
+      30 => {
+        if trace_enabled then trace_suppress_fiber() else ();
+        get_fiber(lane, fiber)
+      },
       _  => 0x0000000000000000   /* const 0 */
     }
   } else if field >= 13 then {
-    read_result((field - 13) * 32 + dist)
+    read_result((field - 13) * 32 + dist, lane, fiber)
   } else {
     read_ring(lane, field, dist)
   }
@@ -225,10 +350,12 @@ function read_src(lane : int, fiber : int, src : srcbits) -> xlenbits = {
 
 /* Short source operand read (S1.2, RR32 src2): local only,
    distance <= 7, cannot reach the specials. */
-function read_src_short(lane : int, src : bits(7)) -> xlenbits = {
+function read_src_short(lane : int, fiber : int,
+                        src : bits(7)) -> xlenbits = {
   let hand = unsigned(src[6 .. 3]);
   let dist = unsigned(src[2 .. 0]);
-  if hand >= 13 then read_result((hand - 13) * 32 + dist)
+  if hand >= 13
+  then read_result((hand - 13) * 32 + dist, lane, fiber)
   else read_ring(lane, hand, dist)
 }
 
@@ -279,6 +406,7 @@ function default_stream_desc() -> stream_desc =
    pfsp/pflimit = 0 (descriptor stack unconfigured), trap CSRs 0
    (no handler), cursor 0. */
 function reset_state(entry : xlenbits) -> unit = {
+  trace_enabled = false;
   PC = entry;
   nextPC = entry;
   cursor = 0x00;

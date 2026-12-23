@@ -259,7 +259,14 @@ function configure_stream(stream_id : bits(3), base : xlenbits,
     valid = true, form = form, base = base, stride = stride,
     count = count, intent = intent,
     gran = 0b00, gran_valid = false, watermark = 0
-  }
+  };
+  if trace_enabled
+  then trace_stream_cfg(zero_extend(stream_id), base,
+                        zero_extend(stride), zero_extend(form),
+                        zero_extend(count), intent,
+                        to_bits64(cursor_lane()),
+                        to_bits64(cursor_fiber()))
+  else ()
 }
 
 /* Stream trigger (S7.7): fires at load-descriptor allocation,
@@ -341,6 +348,11 @@ function push_window(n : int) -> bool =
                        default_stream_desc());
       j = j + 1
     };
+    if trace_enabled
+    then trace_stream_window(to_bits64(2), to_bits64(n), pfsp,
+                             to_bits64(cursor_lane()),
+                             to_bits64(cursor_fiber()))
+    else ();
     false
   }
 
@@ -360,7 +372,12 @@ function pop_window(n : int) -> unit = {
   check_pf_configured("POP");
   writeback_window();
   pfsp = pfsp + to_bits64(n * 16);
-  refill_window()
+  refill_window();
+  if trace_enabled
+  then trace_stream_window(to_bits64(3), to_bits64(n), pfsp,
+                           to_bits64(cursor_lane()),
+                           to_bits64(cursor_fiber()))
+  else ()
 }
 
 /* Checked-mode store-history recording (evaluation is below,
@@ -444,6 +461,11 @@ function hist_record_data(pos : int, data : xlenbits) -> unit =
   } else ()
 
 function fill_load_addr(pos : int, addr : xlenbits) -> unit = {
+  if trace_enabled
+  then trace_fill_ea(to_bits64(0), to_bits64(pos), addr,
+                     to_bits64(cursor_lane()),
+                     to_bits64(cursor_fiber()))
+  else ();
   let e = get_load(pos);
   /* Kind = 3 drops silently on fault: no fault record (S7.5). */
   let f = if e.is_prefetch then false else mem_access_fault(addr);
@@ -457,6 +479,11 @@ function fill_load_addr(pos : int, addr : xlenbits) -> unit = {
 }
 
 function fill_store_addr(pos : int, addr : xlenbits) -> unit = {
+  if trace_enabled
+  then trace_fill_ea(to_bits64(1), to_bits64(pos), addr,
+                     to_bits64(cursor_lane()),
+                     to_bits64(cursor_fiber()))
+  else ();
   let e = get_store(pos);
   set_store(pos, {e with addr_arrived = true, addr = addr,
                          fault = mem_access_fault(addr),
@@ -1071,6 +1098,7 @@ function retire_cascade() -> (bool, bool) = {
 }
 
 function progress_memory() -> bool = {
+  if trace_enabled then trace_set_progress(true) else ();
   var trapped : bool = false;
   var changed : bool = true;
   while changed & not_bool(trapped) {
@@ -1093,6 +1121,7 @@ function progress_memory() -> bool = {
       evaluate_pending_checks()
     }
   };
+  if trace_enabled then trace_set_progress(false) else ();
   trapped
 }
 
@@ -1117,6 +1146,11 @@ function phase_write(hand : int, value : xlenbits) -> unit = {
     if found < 0
     then contract_breach("hand 13 phase write with no awaiting load descriptor")
     else {
+      if trace_enabled
+      then trace_phase(to_bits64(13), to_bits64(found), value,
+                       to_bits64(cursor_lane()),
+                       to_bits64(cursor_fiber()))
+      else ();
       fill_load_addr(found, value);
       let _ = progress_memory();
       ()
@@ -1135,6 +1169,11 @@ function phase_write(hand : int, value : xlenbits) -> unit = {
     if found < 0
     then contract_breach("hand 14 phase write with no awaiting store descriptor")
     else {
+      if trace_enabled
+      then trace_phase(to_bits64(14), to_bits64(found), value,
+                       to_bits64(cursor_lane()),
+                       to_bits64(cursor_fiber()))
+      else ();
       fill_store_addr(found, value);
       let _ = progress_memory();
       ()
@@ -1153,6 +1192,11 @@ function phase_write(hand : int, value : xlenbits) -> unit = {
     if found < 0
     then contract_breach("hand 15 phase write with no awaiting store descriptor")
     else {
+      if trace_enabled
+      then trace_phase(to_bits64(15), to_bits64(found), value,
+                       to_bits64(cursor_lane()),
+                       to_bits64(cursor_fiber()))
+      else ();
       let e = get_store(found);
       set_store(found, {e with data_arrived = true, data = value});
       hist_record_data(found, value);
@@ -1180,7 +1224,13 @@ function write_dst(lane : int, fiber : int, dst : dstbits,
       if payload >= 13 then phase_write(payload, value)
       else write_ring(lane, payload, value)
     },
-    _ => SP = value   /* 0b11 SPEC/SP, decode-validated (S7.2) */
+    _ => {
+      if trace_enabled
+      then trace_write_special(to_bits64(1), to_bits64(lane),
+                               to_bits64(fiber))
+      else ();
+      SP = value   /* 0b11 SPEC/SP, decode-validated (S7.2) */
+    }
   }
 }
 
@@ -1259,6 +1309,17 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
   load_desc_W = load_desc_W + 1;
   if not_bool(reuse_flag) then lda_W = lda_W + 1 else ();
   last_load_desc = pos;
+  if trace_enabled
+  then trace_desc_load(
+    to_bits64(pos), to_bits64(result_index),
+    to_bits64(unsigned(size) + unsigned(mode) * 4
+              + unsigned(stream_id) * 16 + unsigned(kind) * 128
+              + unsigned(dep) * 512
+              + (if reuse_flag then 32768 else 0)
+              + (offset + 256) * 65536),
+    to_bits64(anchor), to_bits64(cursor_lane()),
+    to_bits64(cursor_fiber()))
+  else ();
   if reuse_flag then {
     let pred = get_load(reuse_pred);
     if pred.addr_arrived
@@ -1305,6 +1366,16 @@ function alloc_store(size : bits(2), class_id : bits(4), link : int,
   frontier_pos[ci] = pos;
   frontier_valid[ci] = true;
   last_store_desc = pos;
+  if trace_enabled
+  then trace_desc_store(
+    to_bits64(pos),
+    to_bits64(unsigned(size) + unsigned(class_id) * 4
+              + link * 64
+              + (if reuse_flag then 4096 else 0)
+              + (offset + 256) * 8192),
+    to_bits64(if link == 0 then -1 else pos - link),
+    to_bits64(cursor_lane()), to_bits64(cursor_fiber()))
+  else ();
   if reuse_flag then {
     let pred = get_store(reuse_pred);
     if pred.addr_arrived
@@ -1341,6 +1412,12 @@ function alloc_pad_loads(n : int) -> unit = {
     { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = pos };
     desc_W = desc_W + 1;
     load_desc_W = load_desc_W + 1;
+    if trace_enabled
+    then trace_desc_pad_entry(to_bits64(0), to_bits64(pos),
+                              to_bits64(result_W - 1),
+                              to_bits64(cursor_lane()),
+                              to_bits64(cursor_fiber()))
+    else ();
     i = i + 1
   };
   let _ = progress_memory();
@@ -1369,6 +1446,12 @@ function alloc_pad_stores(n : int) -> unit = {
     desc_W = desc_W + 1;
     sta_W = sta_W + 1;
     std_W = sta_W;
+    if trace_enabled
+    then trace_desc_pad_entry(to_bits64(1), to_bits64(pos),
+                              to_bits64(-1),
+                              to_bits64(cursor_lane()),
+                              to_bits64(cursor_fiber()))
+    else ();
     i = i + 1
   };
   let _ = progress_memory();

@@ -64,11 +64,18 @@ TEST_ELFS := tests/test.elf tests/illegal.elf \
 all: dagger-sim
 
 # sail --c-build does not pass -lgmp on this toolchain; link manually.
-dagger.c dagger.h: $(MODEL) fp_foreign.h
-	$(SAIL) -c --c-include fp_foreign.h -o dagger $(MODEL)
+dagger.c dagger.h: $(MODEL) fp_foreign.h trace.h
+	$(SAIL) -c --c-include fp_foreign.h --c-include trace.h -o dagger $(MODEL)
 
-dagger-sim: dagger.c dagger.h platform.c softfloat.c fp_foreign.h $(SOFTFLOAT_LIB)
-	$(CC) $(CFLAGS) -I$(SAIL_LIB) $(SOFTFLOAT_INC) -o $@ dagger.c platform.c softfloat.c $(RUNTIME) $(SOFTFLOAT_LIB) -lgmp -lz
+dagger-sim: dagger.c dagger.h platform.c softfloat.c trace.c trace.h fp_foreign.h $(SOFTFLOAT_LIB)
+	$(CC) $(CFLAGS) -I$(SAIL_LIB) $(SOFTFLOAT_INC) -o $@ dagger.c platform.c softfloat.c trace.c $(RUNTIME) $(SOFTFLOAT_LIB) -lgmp -lz
+
+# Binary trace dump / validator (timing-model stage 1).
+trace-dump: ../timing/trace_dump.c trace.h
+	$(CC) $(CFLAGS) -o $@ ../timing/trace_dump.c
+
+test-trace: dagger-sim trace-dump $(TEST_ELFS)
+	./tests/run_trace_tests.sh
 
 $(SOFTFLOAT_LIB):
 	@echo "FAIL: SoftFloat library not found at $(SOFTFLOAT_LIB)"; \
@@ -230,7 +237,7 @@ test: dagger-sim $(TEST_ELFS)
 	echo "PASS: check_bad_overwritten.elf (checked catches overwritten producer, exit $$rc)"
 
 clean:
-	rm -f dagger.c dagger.h dagger-sim tests/*.elf
+	rm -f dagger.c dagger.h dagger-sim trace-dump tests/*.elf
 	rm -rf sail_smt_cache
 
-.PHONY: all test clean
+.PHONY: all test test-trace clean

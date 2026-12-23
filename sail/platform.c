@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "sail.h"
+#include "trace.h"
 
 unit dagger_putchar(uint64_t c)
 {
@@ -17,6 +18,9 @@ unit dagger_putchar(uint64_t c)
 
 unit dagger_exit(uint64_t code)
 {
+  /* Flush a pending (incomplete) trace record + END trailer;
+     a no-op when binary tracing is off. */
+  dagger_trace_finish((int)code);
   exit((int)code);
   return UNIT;
 }

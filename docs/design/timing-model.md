@@ -544,4 +544,46 @@ Grill D1–D10, ruled one at a time by the user:
    text dump tool; Sail hooks instrumentation, producer resolution
    inside the model. (§1.2–1.3)
 
-Implementation not started; stage 1 begins on user word.
+## Stage 1 status (2026-12-22): trace contract implemented
+
+Format v1 (`sail/trace.h` is the normative layout): 256-byte
+header (magic `DGTR`, version, record size, nlanes, meta/ELF
+strings from `DAGGER_TRACE_META`/`DAGGER_TRACE_ELF`), fixed
+136-byte records, END trailer record with instruction/event
+counts (streaming cannot seek to patch a header). Transports:
+`DAGGER_TRACE_FILE=path` or `DAGGER_TRACE_FD=n` (pipe), identical
+bytes; existing `DAGGER_TRACE` text trace unchanged. Records
+carry seq, pc/next_pc, raw insn, len, class, placement
+lane/fiber (cursor at end of instruction, post re-base; saved
+cursor on trap records), flags (taken/trap/halt/event/
+incomplete), up to 4 sources with producer seq resolved at
+read time (hand/remote/result/chain/special/CSR kinds; chain
+capture is a documented over-approximation), up to 2
+destinations, mem EA, descriptor seq binding, and class-packed
+aux/aux2 (contract mode/dep/anchor, alias class/link, stream
+config/trigger, trap cause, sysop). Event records (stream
+config/templates/PUSH/POP, late EA fills, descriptor-fault
+traps) take their own seq. Producer resolution lives in the C
+emitter (`sail/trace.c`) fed by Sail hooks at read/write/
+descriptor/phase/stream/trap points; trace off is zero
+behaviour change (guarded hooks, latched enable).
+
+Tooling: `timing/trace_dump.c` (`make -C sail trace-dump`)
+prints text dump and `--check` validates header, seq
+monotonicity, producer < consumer, placement/length bounds,
+descriptor references and trailer counts (printed errors capped
+at 20). Tests: `make -C sail test` green trace-off;
+`make -C sail test-trace` 81/81 (corpus traces validate,
+directed producer/descriptor/phase/branch/stream/remote/trap
+assertions, pipe transport, checked-contract + trace,
+corruption rejection).
+
+Generation cost (whss5 under load, load avg ~10-13, single
+runs; treat as order-of-magnitude): private Dhrystone lanes2
+ELF, 664,929 instructions: trace-off 128.3 s (~5.2 KIPS),
+trace-on 171.2 s (+34%), trace 90,430,736 B = 136 B/instruction
+plus header/trailer, `--check` OK. Corpus mem_basic (136
+instructions, 20 reps, startup-dominated): 1.33 s off vs
+1.44 s on. Sail generation speed, not trace emission, remains
+the bottleneck; traces are generated once per compiled variant
+and replayed (stage 2).

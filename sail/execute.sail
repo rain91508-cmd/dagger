@@ -161,7 +161,29 @@ function csr_write(addr : int, value : xlenbits) -> bool =
    (S7.10). PUSH/POP are fiber-less and do not move the cursor;
    PUSH overflow traps cause 5 with no state change. Decode has
    already rejected every other sysop here. */
+/* Trace class ids (trace.h enum dgtr_class), from the AST. */
+function trace_class(instr : ast) -> int =
+  match instr {
+    ILLEGAL() => 4, SETF(_) => 5, PAD(_, _) => 6,
+    LDOP16(_, _, _, _) => 7, STOP16(_, _, _) => 8,
+    CHAIN(_, _, _) => 9, BRS(_, _, _) => 10, TAPS(_, _) => 11,
+    RDSPEC(_, _) => 12, SYS16(_) => 13,
+    RR32(_, _, _, _, _) => 14, RI32(_, _, _, _, _) => 15,
+    BR32(_, _, _) => 16, CALL32(_) => 17,
+    LDOPX(_, _, _, _, _, _, _) => 18,
+    STOPX(_, _, _, _, _) => 19, SYS32(_) => 20,
+    RR48(_, _, _, _, _) => 21, RI48(_, _, _, _, _) => 22,
+    FP48(_, _, _, _, _, _) => 23, RR3(_, _, _, _, _, _) => 24,
+    BRCMP(_, _, _, _, _) => 25, JMP48(_, _, _) => 26,
+    LI48(_, _, _) => 27, LI64(_, _, _) => 28,
+    PFCONF(_, _, _, _, _, _, _) => 29,
+    CALLX(_, _, _, _) => 30, SYS64(_, _, _, _) => 31,
+    LDESC(_, _, _) => 32,
+    _ => 4   /* future AST clause: ILLEGAL */
+  }
+
 function execute_sys(sysop : int) -> unit = {
+  if trace_enabled then trace_note_aux(to_bits64(sysop)) else ();
   if sysop == 0 then {
     if drain_memory() then () else handle_ecall()
   }
@@ -185,6 +207,8 @@ function execute(instr : ast) -> unit = {
     PAD(hand, n) => {
       let h = unsigned(hand);
       let cnt = unsigned(n);
+      if trace_enabled
+      then trace_note_pad(to_bits64(h), to_bits64(cnt)) else ();
       if h < 13 then pad_ring(cursor_lane(), h, cnt)
       else if h == 13 then alloc_pad_loads(cnt)
       else alloc_pad_stores(cnt)   /* hand 14; 15 is decode-illegal */
@@ -210,6 +234,10 @@ function execute(instr : ast) -> unit = {
     },
     RDSPEC(delta, spec) => {
       let (lane, fiber) = place_delta(unsigned(delta));
+      if trace_enabled
+      then trace_read_special(to_bits64(4 + unsigned(spec)),
+                              to_bits64(lane), to_bits64(fiber))
+      else ();
       let value : xlenbits = match unsigned(spec) {
         0 => TLS,
         1 => to_bits64(lane),
@@ -224,7 +252,7 @@ function execute(instr : ast) -> unit = {
       let (lane, fiber) = place_delta(unsigned(delta));
       let chain = get_fiber(lane, fiber);
       let a = read_src(lane, fiber, src1);
-      let b = read_src_short(lane, src2);
+      let b = read_src_short(lane, fiber, src2);
       write_dst(lane, fiber, dst, alu_rr(unsigned(op), a, b, chain))
     },
     RI32(op, delta, dst, src1, imm) => {
@@ -295,7 +323,13 @@ function execute(instr : ast) -> unit = {
          src = LR names the pre-instruction LR (ruling 21). */
       let (lane, fiber) = place_abs(absfiber);
       let target = read_src(lane, fiber, src) + sign_extend(offset);
-      if link == 0b1 then LR = cur_pc + 0x0000000000000008 else ();
+      if link == 0b1 then {
+        if trace_enabled
+        then trace_write_special(to_bits64(0), to_bits64(lane),
+                                 to_bits64(fiber))
+        else ();
+        LR = cur_pc + 0x0000000000000008
+      } else ();
       nextPC = target
     },
     BR32(nz, pred, offset) => {
@@ -306,6 +340,11 @@ function execute(instr : ast) -> unit = {
       else ()
     },
     CALL32(offset) => {
+      if trace_enabled
+      then trace_write_special(to_bits64(0),
+                               to_bits64(cursor_lane()),
+                               to_bits64(cursor_fiber()))
+      else ();
       LR = cur_pc + 0x0000000000000004;
       nextPC = cur_pc + to_bits64(signed(offset) * 2)
     },
@@ -313,7 +352,14 @@ function execute(instr : ast) -> unit = {
       /* Target read before the link write (ruling 21). */
       let target = read_src(cursor_lane(), cursor_fiber(), src)
                    + sign_extend(offset);
-      if link == 0b1 then LR = cur_pc + 0x0000000000000006 else ();
+      if link == 0b1 then {
+        if trace_enabled
+        then trace_write_special(to_bits64(0),
+                                 to_bits64(cursor_lane()),
+                                 to_bits64(cursor_fiber()))
+        else ();
+        LR = cur_pc + 0x0000000000000006
+      } else ();
       nextPC = target
     },
     LI48(absfiber, dst, imm) => {
@@ -328,6 +374,7 @@ function execute(instr : ast) -> unit = {
     },
     SYS64(sysop, absfiber, src1, csr) => {
       let op = unsigned(sysop);
+      if trace_enabled then trace_note_aux(to_bits64(op)) else ();
       if op == 0 then {
         if drain_memory() then () else handle_ecall()
       }
@@ -336,13 +383,35 @@ function execute(instr : ast) -> unit = {
         nextPC = tepc;
         cursor = tcursor[7 .. 0]
       } else if op == 3 then {
-        TLS = read_src(cursor_lane(), cursor_fiber(), src1)
+        let v = read_src(cursor_lane(), cursor_fiber(), src1);
+        if trace_enabled
+        then trace_write_special(to_bits64(4),
+                                 to_bits64(cursor_lane()),
+                                 to_bits64(cursor_fiber()))
+        else ();
+        TLS = v
       } else if op == 23 then {
-        SP = read_src(cursor_lane(), cursor_fiber(), src1)
+        let v = read_src(cursor_lane(), cursor_fiber(), src1);
+        if trace_enabled
+        then trace_write_special(to_bits64(1),
+                                 to_bits64(cursor_lane()),
+                                 to_bits64(cursor_fiber()))
+        else ();
+        SP = v
       } else if op == 24 then {
-        LR = read_src(cursor_lane(), cursor_fiber(), src1)
+        let v = read_src(cursor_lane(), cursor_fiber(), src1);
+        if trace_enabled
+        then trace_write_special(to_bits64(0),
+                                 to_bits64(cursor_lane()),
+                                 to_bits64(cursor_fiber()))
+        else ();
+        LR = v
       } else if op == 4 then {
         let (lane, fiber) = place_abs(absfiber);
+        if trace_enabled
+        then trace_note_csr(zero_extend(csr), false,
+                            to_bits64(lane), to_bits64(fiber))
+        else ();
         let (legal, value) = csr_read(unsigned(csr));
         if legal
         then set_fiber(lane, fiber, value)
@@ -350,6 +419,10 @@ function execute(instr : ast) -> unit = {
       } else if op == 5 then {
         let (lane, fiber) = place_abs(absfiber);
         let value = read_src(lane, fiber, src1);
+        if trace_enabled
+        then trace_note_csr(zero_extend(csr), true,
+                            to_bits64(lane), to_bits64(fiber))
+        else ();
         if csr_write(unsigned(csr), value)
         then ()
         else raise_trap(0, 0x0000000000000000, cur_pc)
@@ -463,8 +536,24 @@ function execute(instr : ast) -> unit = {
               base = group_base + off, stride = t[19 .. 4],
               count = t[31 .. 20], intent = t[1] == 0b1,
               gran = 0b00, gran_valid = false, watermark = 0
-            }
-          } else stream_window[idx] = default_stream_desc();
+            };
+            if trace_enabled
+            then trace_stream_template(
+              to_bits64(idx + 1), true, group_base + off,
+              zero_extend(t[19 .. 4]), zero_extend(t[3 .. 2]),
+              zero_extend(t[31 .. 20]), t[1] == 0b1,
+              to_bits64(lane), to_bits64(fiber))
+            else ()
+          } else {
+            stream_window[idx] = default_stream_desc();
+            if trace_enabled
+            then trace_stream_template(
+              to_bits64(idx + 1), false,
+              0x0000000000000000, to_bits64(0), to_bits64(0),
+              to_bits64(0), false, to_bits64(lane),
+              to_bits64(fiber))
+            else ()
+          };
           j = j + 1
         };
         /* Boundary coherence: template/sparse images are in

@@ -9,7 +9,13 @@ function step() -> unit = {
      faults before decode; the platform map faults address 0
      (ruling 12). tepc = tfaddr = faulting PC. */
   if PC[0] == 0b1 | PC == 0x0000000000000000 then {
+    if trace_enabled
+    then trace_begin(PC, to_bits64(2), 0x0000000000000000,
+                     to_bits64(33))   /* FETCH_FAULT */
+    else ();
     raise_trap(6, PC, PC);
+    if trace_enabled
+    then trace_end(nextPC, zero_extend(cursor), halted) else ();
     PC = nextPC;
     csr_instret = csr_instret + 0x0000000000000001;
     csr_cycle = csr_cycle + 0x0000000000000001;
@@ -22,7 +28,13 @@ function step() -> unit = {
     print_int("  len = ", cur_len);
     print_bits("  insn = ", insn)
   } else ();
+  if trace_enabled
+  then trace_begin(cur_pc, to_bits64(cur_len), insn,
+                   to_bits64(trace_class(instr)))
+  else ();
   execute(instr);
+  if trace_enabled
+  then trace_end(nextPC, zero_extend(cursor), halted) else ();
   PC = nextPC;
   csr_instret = csr_instret + 0x0000000000000001;
   csr_cycle = csr_cycle + 0x0000000000000001;
@@ -33,6 +45,7 @@ function step() -> unit = {
 function main() -> unit = {
   try {
     reset_state(to_bits64(elf_entry()));
+    trace_enabled = trace_init(to_bits64(nlanes));
     check_contract_enabled = host_check_contract_enabled();
     var steps : int = 0;
     while halted == false {

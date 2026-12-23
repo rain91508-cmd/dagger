@@ -48,6 +48,9 @@ make              # typecheck, generate C, build ./dagger-sim
 make test         # build and run the hand-encoded tests
 ./dagger-sim -e tests/test.elf
 DAGGER_TRACE=1 ./dagger-sim -e tests/test.elf   # per-instruction trace
+DAGGER_TRACE_FILE=out.dgtr ./dagger-sim -e tests/test.elf
+# binary timing-model trace (format: trace.h); or DAGGER_TRACE_FD=n
+# for a pipe. Inspect/validate: make trace-dump && ./trace-dump --check out.dgtr
 DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_pass.elf
 # checked-simulator full-CAM contract verification (below)
 ```

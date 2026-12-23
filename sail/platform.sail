@@ -50,6 +50,10 @@ function mem_write8(addr : xlenbits, value : bits(8)) -> unit = {
    handler installed the architectural path is taken exactly. */
 function raise_trap_cursor(cause : int, fault_addr : xlenbits,
                            epc : xlenbits, saved_cursor : bits(8)) -> unit = {
+  if trace_enabled
+  then trace_trap(to_bits64(cause), fault_addr, epc,
+                  zero_extend(saved_cursor))
+  else ();
   trap_entry_saved(cause, fault_addr, epc, saved_cursor);
   if tvec == 0x0000000000000000 then {
     print_endline("dagger: trap with no handler installed");
