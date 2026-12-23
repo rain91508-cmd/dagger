@@ -52,11 +52,11 @@ struct lsq_entry = {
   size         : bits(2),
   kind         : bits(2),   /* loads; stores repurpose as class bits */
   mode         : bits(2),   /* loads: contract mode; stores: unused */
-  stream       : bits(3),
-  class_id     : bits(4),   /* stores: alias class; 0 = global */
+  stream       : bits(5),  /* experimental ids to 31 */
+  class_id     : bits(6),   /* stores: alias class; 0 = global */
   has_class    : bool,      /* false for PAD-minted null pairs */
   link         : int,       /* stores: chain link offset, 0 = head */
-  dep          : bits(6),
+  dep          : bits(8),
   anchor       : int,       /* STA frontier snapshot at allocation */
   frontier_k   : int,       /* chained loads: frontier[class] snapshot */
   frontier_0   : int,       /* chained loads: frontier[0] snapshot */
@@ -78,7 +78,7 @@ struct lsq_entry = {
   resolved     : bool,      /* load value ready / fill issued / store committed */
   retired      : bool,      /* descriptor retire pointer has passed it */
   fault_addr   : xlenbits,
-  desc_cursor  : bits(8)    /* cursor at descriptor allocation (tcursor) */
+  desc_cursor  : int        /* internal cursor at descriptor allocation */
 }
 
 /* Checked-simulator state (D11, ruling 73). Simulation-only:
@@ -97,7 +97,7 @@ struct store_hist_entry = {
   addr_arrived : bool,
   data_arrived : bool,
   size         : bits(2),
-  class_id     : bits(4),
+  class_id     : bits(6),
   link         : int,
   addr         : xlenbits,
   data         : xlenbits
@@ -110,7 +110,7 @@ struct contract_check_entry = {
   size         : bits(2),
   addr         : xlenbits,
   anchor       : int,
-  dep          : bits(6),   /* guaranteed dep / chained class */
+  dep          : bits(8),   /* guaranteed dep / chained class */
   frontier_k   : int,
   frontier_0   : int,
   contract_raw : xlenbits,  /* raw bytes the contract delivered */
@@ -123,8 +123,8 @@ struct stream_desc = {
   valid       : bool,
   form        : bits(2),
   base        : xlenbits,
-  stride      : bits(16),
-  count       : bits(12),
+  stride      : int,        /* signed byte stride (exp: 32-bit) */
+  count       : int,
   intent      : bool,
   gran        : bits(2),
   gran_valid  : bool,

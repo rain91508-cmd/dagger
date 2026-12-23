@@ -15,7 +15,31 @@ function step() -> unit = {
     else ();
     raise_trap(6, PC, PC);
     if trace_enabled
-    then trace_end(nextPC, zero_extend(cursor), halted) else ();
+    then trace_end(nextPC, to_bits64(cursor_packed()), halted) else ();
+    PC = nextPC;
+    csr_instret = csr_instret + 0x0000000000000001;
+    csr_cycle = csr_cycle + 0x0000000000000001;
+    csr_time = csr_cycle
+  } else {
+  if exp_mode then {
+    /* Experimental fixed 128-bit fetch (experimental-encoding.md). */
+    let lo = mem_read64(PC);
+    let hi = mem_read64(PC + to_bits64(8));
+    cur_len = if xfield(lo, 0, 8) == 20
+              then 16 + 8 * (xfield(hi, 39, 5) + 1) else 16;
+    if host_trace_enabled() then {
+      print_bits("pc = ", cur_pc);
+      print_int("  len = ", cur_len);
+      print_bits("  insn = ", lo)
+    } else ();
+    if trace_enabled
+    then trace_begin(cur_pc, to_bits64(cur_len), lo,
+                     to_bits64(exp_trace_class(lo)))
+    else ();
+    execute_exp(lo, hi);
+    if trace_enabled
+    then trace_end(nextPC, to_bits64(cursor_packed()), halted)
+    else ();
     PC = nextPC;
     csr_instret = csr_instret + 0x0000000000000001;
     csr_cycle = csr_cycle + 0x0000000000000001;
@@ -34,18 +58,40 @@ function step() -> unit = {
   else ();
   execute(instr);
   if trace_enabled
-  then trace_end(nextPC, zero_extend(cursor), halted) else ();
+  then trace_end(nextPC, to_bits64(cursor_packed()), halted) else ();
   PC = nextPC;
   csr_instret = csr_instret + 0x0000000000000001;
   csr_cycle = csr_cycle + 0x0000000000000001;
   csr_time = csr_cycle   /* simulator ties time to cycle (S7.9) */
+  }
   }
 }
 
 function main() -> unit = {
   try {
     reset_state(to_bits64(elf_entry()));
-    trace_enabled = trace_init(to_bits64(nlanes));
+    exp_mode = host_exp_enabled();
+    if exp_mode then {
+      lim_lanes = unsigned(host_exp_limit(to_bits64(0)));
+      lim_hands = unsigned(host_exp_limit(to_bits64(1)));
+      lim_fibers = unsigned(host_exp_limit(to_bits64(2)));
+      lim_reach = unsigned(host_exp_limit(to_bits64(3)));
+      lim_remote = unsigned(host_exp_limit(to_bits64(4)));
+      lim_dest = unsigned(host_exp_limit(to_bits64(5)));
+      lim_alias = unsigned(host_exp_limit(to_bits64(6)));
+      lim_stream = unsigned(host_exp_limit(to_bits64(7)));
+      lim_result = unsigned(host_exp_limit(to_bits64(8)));
+      lim_loadwin = unsigned(host_exp_limit(to_bits64(9)));
+      lim_storewin = unsigned(host_exp_limit(to_bits64(10)));
+      lim_descwin = unsigned(host_exp_limit(to_bits64(11)));
+      lim_mailbox = unsigned(host_exp_limit(to_bits64(12)));
+      lim_dep = unsigned(host_exp_limit(to_bits64(13)));
+      lim_link = unsigned(host_exp_limit(to_bits64(14)));
+      lim_offset = unsigned(host_exp_limit(to_bits64(15)));
+      lim_remotewrite = unsigned(host_exp_limit(to_bits64(16)))
+    } else ();
+    trace_enabled = trace_init(to_bits64(
+      if exp_mode then lim_lanes else nlanes));
     check_contract_enabled = host_check_contract_enabled();
     var steps : int = 0;
     while halted == false {

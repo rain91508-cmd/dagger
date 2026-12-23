@@ -1,0 +1,506 @@
+# Experimental Encoding — 128-bit Upper-Boundary Format
+
+Status: experimental design + Sail support, December 2026.
+Companion to `isa-encoding.md` (the current ISA, spec of
+record) and `timing-model.md` (measurement). This note pins a
+wide fixed 128-bit encoding whose only job is to find the
+upper boundary of the DAGGER design space: compile the same
+programs with the current ISA's restrictions removed, measure
+how much performance the restrictions were costing, then
+re-impose restrictions one at a time as limit parameters
+below the field maxima and measure what each one costs.
+
+## 1. Purpose and rulings
+
+- **Upper boundary, not a product.** The 128-bit format is
+  never proposed as an encoding to ship. Code density is
+  deliberately unmeasured at the endpoint (16 bytes per
+  instruction); density enters only later, when a restriction
+  that turns out to be free is re-imposed and the question
+  becomes what encoding width buys it back (§8).
+- **Full-stack.** Every restriction the current encoding
+  imposes — operand locality, reach, hand/fiber/lane counts,
+  destination rules, descriptor field widths, window depths —
+  is lifted in one format, so the endpoint is the whole
+  design with no encoding-imposed constraint left. Anything
+  still constrained at the endpoint is either a semantic
+  invariant of the architecture (descriptor/phase structure,
+  alias-class contract modes, fiber chain) or a ruled
+  exclusion (§5.3).
+- **Restrictions are limit parameters.** Each lifted
+  restriction is a named knob with three values: the current
+  ISA's value, the endpoint value (the Sail state maximum),
+  and the field maximum (what the 128-bit layout can spell).
+  A sweep point is a knob assignment; the compiler must
+  respect it and the Sail model traps on violation, so a
+  sweep point cannot silently drift (§6).
+- **Unrestricted endpoint first.** The first measurement is
+  the endpoint (all knobs at maximum, except remote-write,
+  §5.3). Re-imposition is ablation from the endpoint, not
+  relaxation from the current ISA, so each restriction is
+  priced against the unconstrained design (§7).
+- **Semantics = current ISA.** Execution semantics are
+  exactly `isa-encoding.md` §7 with the restrictions in §5
+  lifted and nothing else changed. The Sail implementation
+  reuses the existing execute/memory machinery; an
+  experimental instruction is the current instruction with
+  wider fields and lifted checks. Where the current ISA has
+  no form at all (ternary integer ops, spec destinations),
+  the addition is stated explicitly in §5.2.
+
+## 2. Format layout
+
+Fixed 128-bit little-endian instructions, 2-byte aligned PC,
+sequential fetch advances 16 bytes (LDESC: 16 + 8n, §4).
+One frame for every operation; fields an operation does not
+use are MBZ and trap if set, so compiler bugs fail loudly
+instead of being silently ignored.
+
+| Bits | Field | Notes |
+|---|---|---|
+| [7:0] | op | §3 opcode map |
+| [9:8] | pmode | placement mode: 0 fiber-less (cursor context, no re-base), 1 absolute lane/fiber, 2 delta fiber; 3 reserved |
+| [13:10] | lane | pmode 1 placement lane; PAD target lane |
+| [20:14] | fiber | pmode 1 fiber; pmode 2 delta (forward, wraps at `fibers`) |
+| [23:21] | dst_mode | §2.2 |
+| [29:24] | dst_hand | dual/hand hand, spec id, or PAD hand |
+| [33:30] | dst_lane | destination lane, valid iff bit 34 |
+| [34] | dst_lane_valid | remote-write form (§5.3) |
+| [42:35] | funct | per-op group, §3 |
+| [62:43] | src1 | 20-bit source operand, §2.1 |
+| [82:63] | src2 | |
+| [102:83] | src3 | descriptor block overlay for LDOP/STOP, §4 |
+| [127:103] | tail | overlay fields, §4 |
+
+Placement is uniform: pmode 1/2 instructions re-base the
+fiber-select cursor to their placement fiber exactly as
+current absolute/delta forms do; pmode 0 instructions read
+sources in the cursor's lane/fiber and do not move it
+(descriptors, PAD, PUSH/POP, TRET are pmode 0 only; SETF is
+pmode 1 only). The architectural cursor packing in
+experimental mode is `lane * 256 + fiber` (RDCURSOR,
+tcursor); the current packing is unchanged in current mode.
+
+### 2.1 Source operand (20 bits)
+
+| Bits | Field |
+|---|---|
+| [1:0] | kind |
+| [5:2] | lane |
+| [11:6] | hand |
+| [19:12] | dist |
+
+- kind 0, **ring**: `lane`/`hand`/`dist` name a rotating
+  hand slot in any lane. Local and remote are the same form;
+  locality is just whether `lane` equals the placement lane.
+  Hands 13–15 are illegal here (they are phase hands, not
+  rings; load results are kind 1). Distance counts back from
+  that hand's write counter as of the consuming instruction's
+  program point — the current remote-binding rule
+  (ambiguity ruling 1) generalised to every ring source.
+- kind 1, **result**: `dist` is the combined load-result
+  distance (0 = most recent result-allocating descriptor);
+  lane/hand MBZ. This replaces the current hands-13/14/15
+  distance encoding with a direct distance.
+- kind 2, **special**: `dist` is the special id — 0 LR,
+  1 SP, 2 placement fiber register, 3 const 0, 4 TLS,
+  5 lane id, 6 PC, 7 cursor. Lane/hand MBZ. (Ids match the
+  trace format's special ids.)
+- kind 3, **fiber register**: `lane` + `dist` (= fiber)
+  name any fiber's chain register; hand MBZ. Reading the
+  placement fiber this way is the explicit chain source;
+  the implicit chain read of RR/RI/FP forms (SEL.C predicate
+  etc.) is unchanged.
+
+### 2.2 Destination field
+
+| dst_mode | Name | Semantics |
+|---|---|---|
+| 0 | none | dst_hand/dst_lane MBZ |
+| 1 | fiber | placement fiber register only |
+| 2 | dual | fiber register and next slot of hand `dst_hand` |
+| 3 | hand | next slot of hand `dst_hand` only |
+| 4 | spec | special `dst_hand` only (LR/SP/fiber/TLS) |
+| 5 | fiber+spec | fiber register and special |
+| 6–7 | — | reserved, illegal |
+
+Dual/hand writes to hands 13/14/15 are the memory phase
+writes, as in the current ISA. `dst_lane_valid` names a
+destination lane other than the placement lane — the
+remote-write form, gated by its own knob (§5.3). Source
+reads all complete before the destination write (ruling 21),
+unchanged.
+
+## 3. Opcode map
+
+| op | Group | funct | Sources | Tail/overlay |
+|---|---|---|---|---|
+| 0x00 | RR integer | RR48 funct table 0x00–0x12, plus 0x13 SEL3, 0x14 MADD | src1, src2 (+src3 for SEL3/MADD) | MBZ |
+| 0x01 | RI integer | 0 ADDI, 1 ANDI, 2 ORI, 3 XORI, 4 SLLI, 5 SRLI, 6 SRAI, 7 SLTI, 8 SLTIU, 9 SELI | src1 | imm32 [127:96] |
+| 0x02 | FP-ARITH | {fop, rm} as FP48 | src1, src2 (MBZ for FSQRT) | MBZ |
+| 0x03 | FP-MISC | fop as FP48 | src1, src2 (MBZ for FMV.D) | MBZ |
+| 0x04 | FP-CHAIN | {fop, rm} as FP48 | src1, src2 | MBZ |
+| 0x05 | RR3 | 0 FMA, 1 SEL | src1, src2, src3 | MBZ |
+| 0x06 | LI | MBZ | — | imm64 [127:64] |
+| 0x07 | BRCMP | 0 BEQ … 5 BGEU | src1, src2 | offset32 [127:96], bytes |
+| 0x08 | BR | 0 BRZ, 1 BRNZ | src1 | offset32, bytes |
+| 0x09 | BRS | 0 chain Z, 1 chain NZ | — | offset32, bytes |
+| 0x0A | CALL | link | — | offset32, bytes; LR = PC + 16 |
+| 0x0B | JMP | link | src1 | offset32 bytes added to src1; LR = PC + 16 if link |
+| 0x0C | LDOP | MBZ | — | descriptor block, §4 |
+| 0x0D | STOP | MBZ | — | descriptor block, §4 |
+| 0x0E | PAD | MBZ | — | count8 [110:103]; lane field = target lane, dst_hand = hand |
+| 0x0F | SETF | MBZ | — | pmode 1 only |
+| 0x10 | TAP | MBZ | src1 | MBZ; destination required |
+| 0x11 | RDSPEC | spec id 4–7 | — | MBZ |
+| 0x12 | CHAIN | chain funct 0–7 | — | imm32 [127:96] |
+| 0x13 | PFCONF | MBZ | src1 = base | §4 |
+| 0x14 | LDESC | MBZ | src1 = group base | n−1 [107:103], templates follow |
+| 0x15 | SYS | sysop, below | per sysop | csr12 [114:103] / n [110:103] |
+| rest | — | reserved, illegal | | |
+
+SYS funct: 0 ECALL, 1 EBREAK, 2 FENCE (reserved, illegal,
+as in v1), 3 SETTLS, 4 RDCSR (destination required),
+5 WRCSR, 22 PUSH n, 23 POP n, 24 TRET, 25 SETSP, 26 SETLR.
+PUSH/POP n is a count field, not encoded in the sysop.
+
+Immediate readings follow the current rules at the wider
+widths: imm32 sign-extended for ADDI/SLTI/SLTIU/SELI and
+CHAIN add/sub, zero-extended for logic, low 6 bits for
+shifts; LI imm64 is the full 64-bit pattern (no
+sign-extension tiers, no hi/lo materialisation sequences).
+Control offsets are signed **bytes** (not parcels) added to
+the instruction's own PC; the target must be 2-byte aligned
+by construction of the compiler, and an odd target faults
+at fetch exactly as today.
+
+## 4. Descriptor and stream overlays
+
+LDOP descriptor block at [102:83] upward (src1/src2 MBZ,
+pmode 0, no destination):
+
+| Bits | Field |
+|---|---|
+| [84:83] | size |
+| [86:85] | contract mode |
+| [88:87] | kind |
+| [93:89] | stream id (0 = none) |
+| [101:94] | dep (guaranteed distance / chained alias class) |
+| [102] | reuse |
+| [118:103] | reuse offset, signed 16-bit bytes |
+| [127:119] | MBZ |
+
+STOP descriptor block:
+
+| Bits | Field |
+|---|---|
+| [84:83] | size |
+| [90:85] | alias class |
+| [98:91] | chain link |
+| [99] | reuse |
+| [115:100] | reuse offset, signed 16-bit bytes |
+| [127:116] | MBZ |
+
+Field legality is the current §7.5 legality at the wider
+widths: kind 3 requires mode none; modes none/unknown
+require dep 0; chained dep is an alias class (< 64, so dep
+≥ 64 is illegal in chained mode); reuse 0 requires offset 0.
+Descriptor allocation, phase binding, contract resolution,
+frontier snapshots, and retire/fault delivery are unchanged;
+only the field widths and window depths (§6) grow.
+
+PFCONF: stream [107:103], form [109:108], intent [110],
+count [126:111] (16-bit), stride signed 32-bit at [95:64],
+bit 127 MBZ. LDESC: n−1 at [107:103], then n 8-byte literal
+templates in the current template format; total length
+16 + 8n. n is capped at 29 (not 31) so the trace record's
+u8 `len` field holds the total length (§9); the stream
+window itself is 31 deep and reachable via PFCONF/PUSH.
+PAD count is 8 bits (0–255) and PAD names its lane
+explicitly; PAD 13/14 null allocation is unchanged, PAD 15
+remains illegal.
+
+## 5. Semantics: what is lifted, precisely
+
+### 5.1 Lifted restrictions
+
+Each item states the current restriction and the endpoint
+rule. Knob names are §6.
+
+1. **Cross-lane operand locality** (`remote`). Current: a
+   remote source reads only the producer lane's hand 0,
+   distance < 28, no specials; every other source is local.
+   Endpoint: a ring source names any lane, any rotating
+   hand, any distance < `reach`; a fiber-register source
+   names any lane's fiber. Specials and load results remain
+   context values (kind 2/1), readable from any placement.
+2. **Reach** (`reach`). Current: distance ≤ 31 (≤ 27 on
+   hand 0, specials above), ring depth 32/28. Endpoint:
+   distance < 128 on every rotating hand including hand 0
+   (specials are kind 2, so hand-0 distances 28–127 are
+   ordinary ring slots), ring depth 128.
+3. **Hands per lane** (`hands`). Current: hand ids 0–15,
+   rotating 0–12. Endpoint: ids 0–31, rotating except the
+   phase hands 13/14/15.
+4. **Fibers per lane** (`fibers`). Current: 32; delta
+   placement 1–3 bits forward. Endpoint: 64; delta is a
+   7-bit field wrapping at `fibers`, absolute placement
+   names any fiber directly.
+5. **Lanes** (`lanes`). Current: 4 implemented (8 encoding
+   maximum). Endpoint: 8.
+6. **Destination freedom** (`dest`). Current: fiber/dual/
+   hand in the placement lane; SPEC destination only for
+   the SP stack-adjust pattern. Endpoint: any destination
+   mode in §2.2 from any operation, including spec writes
+   (LR/SP/TLS/fiber) and fiber+spec dual writes.
+7. **Source count and form.** Current: RR32 has one full +
+   one short (local, distance ≤ 7) source; two full sources
+   need RR48; three full sources exist only as RR3 FMA/SEL.
+   Endpoint: every operation carries up to three full
+   sources; RR gains SEL3 (src1 predicate) and MADD
+   (src1·src2 + src3) as the integer ternary forms.
+8. **Immediates and offsets.** Current: imm7/imm16,
+   LI imm26/imm42 sign-extended, branch offsets ≤ 15 bits
+   of parcels. Endpoint: imm32, LI imm64, offset32 bytes.
+9. **Alias classes** (`alias`). Current: 16 classes (4-bit
+   class, chained dep low 4 bits). Endpoint: 64 classes.
+10. **Descriptor dep/link/offset** (`dep`, `link`,
+    `offset`). Current: dep/link 6 bits, reuse offset
+    9 bits. Endpoint: dep/link 8 bits, offset 16 bits.
+11. **Stream window** (`stream`). Current: ids 1–7, PFCONF
+    stride 16 / count 12, LDESC ≤ 7 templates, PUSH/POP
+    n ≤ 8. Endpoint: ids 1–31, stride 32 / count 16,
+    LDESC ≤ 29 templates, PUSH/POP n ≤ `stream` + 1.
+12. **Load-result window** (`result`, `loadwin`,
+    `storewin`, `descwin`). Current: 96 results / 96 load
+    entries / 64 store entries / 160 live descriptors.
+    Endpoint: 256 / 256 / 128 / 384, result distance direct
+    (kind 1) instead of hand-encoded.
+13. **Mailbox** (`mailbox`). Current ABI: 8 argument slots
+    in lane-0 hand 0. Endpoint: 32 slots. This is an ABI
+    convention, not an encoding restriction; the knob is
+    compiler-side (§6) and the ECALL simulator convention
+    (number/args at hand-0 distances) is unchanged.
+14. **PAD.** Current: n ≤ 31, cursor lane only, hand ≤ 14.
+    Endpoint: n ≤ 255, explicit lane, any hand except 15.
+
+### 5.2 Additions with no current form
+
+SEL3 and MADD (above), spec/fiber+spec destinations,
+fiber-register sources, TAP with an arbitrary source and
+destination (current TAP.S exports only the chain value),
+RDSPEC/CHAIN with arbitrary destinations and imm32, and
+RDCSR with an arbitrary destination. These exist so the
+endpoint is not silently constrained by a missing form; if
+the endpoint measurement shows one is load-bearing, that is
+a finding about the current ISA, recorded as such.
+
+### 5.3 Not lifted
+
+- **Remote write** (`remotewrite`, separate knob, **OFF at
+  the endpoint** by ruling). A destination in another lane
+  is illegal at the endpoint; it is swept later, on its
+  own. Equivalence argument: with free instruction
+  placement per lane and remote read of any hand, a remote
+  write is placement-symmetric to a remote read — an
+  instruction placed in the producer lane writing remotely
+  into the consumer lane versus the same instruction placed
+  in the consumer lane reading remotely from the producer
+  lane produce the same value flow, and if interlane read
+  and write costs are equal the two placements are
+  equivalent. The residual value of remote write is only
+  where the symmetry breaks: **broadcast** (one producer
+  writing into several lanes, where remote read needs one
+  read per consumer — though each consumer still needs its
+  own instruction to consume, so the saving is the export
+  slot, not the instruction), **FU specialization** (the
+  producing operation must execute on a lane with a
+  particular functional unit while consumers sit elsewhere),
+  and **memory-lane affinity** (a value produced by the
+  memory system in one lane deposited directly into another
+  lane's hand). Endpoint writes stay lane-local so the
+  endpoint measures the read-side design; `remotewrite=1`
+  prices the residual separately.
+- **Descriptor/phase structure, contract modes, alias-class
+  chains, fiber chain semantics, trap/checkpoint model**:
+  architectural invariants, unchanged.
+- **FENCE/atomics**: still reserved/illegal (O4/O5 deferred
+  to the memory model); the experiment does not smuggle in
+  a memory-model decision.
+- **Specials as ring slots**: LR/SP/TLS remain thread
+  specials, not per-lane ring values.
+
+## 6. Limit parameters and the mode interface
+
+Experimental mode is selected by environment, not by an ELF
+flag: the same ELF sweeps across knob assignments without
+relinking, and the precedent is `DAGGER_CHECK_CONTRACT`.
+The ELF format is unchanged (EM_DAGGER, same entry
+convention); in experimental mode every instruction fetch
+is 128-bit.
+
+```
+DAGGER_EXP=1                          # enable; 0/absent = current ISA
+DAGGER_EXP_LIMITS=lanes=8,reach=64    # per-knob overrides
+```
+
+Defaults under `DAGGER_EXP=1` are the endpoint column.
+Unknown keys and out-of-range values are fatal (exit 70):
+a sweep point that silently differs from the requested one
+is worse than none. A field naming a value beyond its knob
+(e.g. distance ≥ `reach`, lane ≥ `lanes`, remote source
+under `remote=0`) is an illegal-instruction trap, checked
+before any state change. `DAGGER_EXP_LIMITS` without
+`DAGGER_EXP=1` is parsed (and validated) but does not
+enable the mode.
+
+| Knob | Meaning | Current | Endpoint | Field max | Sail-enforced |
+|---|---|---|---|---|---|
+| `lanes` | lanes | 4 | 8 | 16 | yes |
+| `hands` | hand ids/lane (incl. 13–15) | 16 | 32 | 64 | yes |
+| `fibers` | fibers/lane | 32 | 64 | 128 | yes |
+| `reach` | ring depth / max distance+1 | 32 (28 hand 0) | 128 | 256 | yes |
+| `remote` | 0 local only, 1 hand-0 only, 2 any hand | 1 | 2 | 2 | yes |
+| `remotewrite` | destination in another lane | 0 | **0** | 1 | yes |
+| `dest` | 0 current dst rules, 1 free | 0 | 1 | 1 | yes |
+| `alias` | alias classes | 16 | 64 | 64 | yes |
+| `stream` | stream window ids 1..n | 7 | 31 | 31 | yes |
+| `result` | load-result distance bound | 96 | 256 | 256 | yes |
+| `loadwin` | live load entries | 96 | 256 | — | yes (capacity) |
+| `storewin` | live store entries | 64 | 128 | — | yes (capacity) |
+| `descwin` | live descriptors | 160 | 384 | — | yes (capacity) |
+| `mailbox` | ABI argument slots | 8 | 32 | — | no (compiler ABI) |
+| `dep` | guaranteed dep bound | 63 | 255 | 255 | yes |
+| `link` | store chain link bound | 63 | 255 | 255 | yes |
+| `offset` | reuse offset in [−n, n) | 256 | 32768 | 32768 | yes |
+
+Re-imposing current values through the knobs
+(`lanes=4,hands=16,fibers=32,reach=32,remote=1,dest=0,
+alias=16,stream=7,result=96,loadwin=96,storewin=64,
+descwin=160,dep=63,link=63,offset=256`) reproduces the
+current restriction set inside the wide format — the
+control point that separates "wide format" effects
+(placement freedom, three sources, imm64) from restriction
+effects. Note `reach=32` gives hand 0 depth 32, not 28;
+the specials no longer occupy ring distances, so exact
+current hand-0 reach is `reach=28` for hand 0 only, which
+the single knob does not express — recorded, not hidden.
+
+Compiler-stage interface: `sail/tests/xasm.py` is the
+assembler of record for the format (opcode/funct maps,
+source/destination operand constructors, label-resolving
+emitter); the LLVM experimental target emits the same
+layout and takes the knob assignment as its restriction
+set. A compiled variant is identified by its knob string,
+which belongs in `DAGGER_TRACE_META` for every trace.
+
+## 7. Sweep methodology
+
+1. **Endpoint first.** Compile at the endpoint, measure
+   (§8). This is the upper boundary: no encoding restriction
+   remains, so any remaining gap to the ideal bound is
+   machine structure or compiler quality, not encoding.
+2. **Control point.** Compile at the re-imposed current
+   restriction set (above) in the wide format. The delta
+   endpoint−control is the total price of the current
+   restrictions; control−current-ISA is the wide-format
+   residue (placement/ternary/imm64 freedom).
+3. **One-knob ablation.** From the endpoint, re-impose one
+   knob at a time toward its current value (intermediate
+   values where the knob is a depth: reach 64/32, fibers
+   32, hands 24/16, result 128/96, …). Each delta prices
+   that restriction against the unconstrained design.
+4. **Interaction pairs.** Single-knob deltas do not sum:
+   restrictions substitute for each other (reach vs hands —
+   both are value-retention; remote vs lanes — remote read
+   is worthless at one lane; alias vs link/dep — chain
+   length vs class count; result vs loadwin — distance vs
+   live entries; fibers vs lanes — total chain contexts).
+   Price the named pairs jointly before drawing conclusions
+   from the single-knob ranking, and report the frontier
+   (Pareto set of knob assignments), not a single ranking.
+5. **Compiler honesty.** A knob the compiler cannot yet
+   exploit (e.g. it never emits distance > 31) measures
+   compiler quality, not the restriction. Each sweep point
+   reports knob utilisation from the trace (max distance,
+   hands/fibers/lanes actually used, remote-source share)
+   alongside performance; a knob with no utilisation change
+   between endpoint and re-imposed is unmeasured, not free.
+
+## 8. Measurement
+
+Per compiled variant, from one binary trace (format v1, §9):
+
+- **Dynamic instruction count** (trace END record) and its
+  decomposition: placement/SETF/PAD overhead, spill/recompute
+  (hand-ring eviction traffic), materialisation (LI/RI
+  chains), descriptor/phase instructions. The endpoint
+  should show which of these the restrictions were causing.
+- **Ideal bound and stall counters** (`timing-model.md`,
+  `dagger-ideal-v1`): the ISA-bound share at the endpoint is
+  the dataflow limit of the unconstrained program; the
+  drain categories show what the machine still loses.
+- **Cycles on `dagger-base-v1`**, reported two ways:
+  fixed machine (same profile for every variant — isolates
+  the ISA/compiler effect) and scaled machine (profile
+  deltas for the structures the knobs name: lanes, LSQ
+  entries, interlane ports/latency, fiber heads — prices
+  the hardware the endpoint assumes). Conflating the two
+  credits the encoding with machine growth.
+- **Encoding tax delta**: cycles(endpoint, fixed machine)
+  − cycles(current ISA, fixed machine), decomposed into
+  instruction-count delta, placement delta, and
+  producer-distance (interlane/reach latency) delta from
+  the stall counters. Density is reported separately as
+  static bytes and bytes/dynamic-instruction (16 at the
+  endpoint vs the current mix) and priced only through a
+  fetch-bandwidth sensitivity sweep, never folded into the
+  headline delta.
+
+## 9. Trace compatibility
+
+Experimental traces are format v1, same 136-byte records,
+no version bump. Placement fits because the record's
+lane/fiber/hand/dist fields are u8 each and endpoint maxima
+(8/64/32/128) sit inside them; `len` = 16 (LDESC 16+8n,
+n ≤ 29); class is the semantic-equivalent current class
+(RR→RR48, RI→RI48, LDOP→LDOPX, …) so the timing model
+needs no new classes; `insn` holds the low 64 bits of the
+128-bit instruction (the high half is not recoverable from
+the trace — producer/placement fields carry what replay
+needs). Wide descriptor fields ride the formerly-zero aux
+high bits with the v1 low packing holding their truncation
+(`sail/trace.h`); stream config/template wide stride/count
+ride aux2. Old readers ignore both. The trace validator's
+bounds are widened to the endpoint maxima; current traces
+sit strictly inside them. One owed timing-model item: its
+descriptor aux decode still reads the truncated low fields,
+so replaying a trace with stream > 7, dep/link > 63, or
+class > 15 needs the aux-extension decode before its
+numbers are trusted for those descriptors.
+
+## 10. Implementation map and limitations
+
+- `sail/experimental.sail`: decode/validate/execute for the
+  128-bit path; validation completes before any state
+  change. `sail/main.sail` fetches 128-bit instructions
+  only under `exp_mode`; the current path is unchanged.
+- State arrays are sized to endpoint maxima
+  (`sail/state.sail`); limit registers hold current values
+  in current mode, so capacities, depths, and window bounds
+  reproduce the current ISA exactly (live-entry counters
+  enforce `loadwin`/`storewin`/`descwin`).
+- `sail/platform.c`: `DAGGER_EXP` / `DAGGER_EXP_LIMITS`
+  parsing. `sail/tests/xasm.py` + `make_x_test.py`:
+  assembler and directed tests (`make test-exp` in `sail/`):
+  remote any-hand read, distance 100, hand 31, fiber 63,
+  lane 7, SEL3/MADD, spec destinations, alias class 40
+  chained load, result distance 100, stream 31, plus
+  remote-write and reach re-imposition traps.
+- Limitations, recorded: LDESC ≤ 29 templates (trace len,
+  §4); descriptor-stack memory image keeps the current
+  16-byte slot format, so wide stride/count truncate in the
+  spill image (window state is full-width; hint state only);
+  `mailbox` is not Sail-enforced; hand-0 reach under a
+  single `reach` knob (§6); timing-model aux-extension
+  decode owed (§9).

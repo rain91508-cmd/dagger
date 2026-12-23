@@ -42,18 +42,37 @@ static struct dgtr_record *event_queue;
 static size_t event_len;
 static size_t event_cap;
 
-/* Producer seq per architectural slot; -1 = initial value. */
-static int64_t hand_prod[8][13][32];
-static int64_t fiber_prod[8][32];
-static int64_t result_prod[96];
+/* Producer seq per architectural slot; -1 = initial value.
+ * Sized for the experimental endpoint (8 lanes x 32 hands x
+ * depth 128, 64 fibers/lane, 256 results); the record format
+ * is unchanged (experimental-encoding.md). */
+static int64_t hand_prod[8][32][128];
+static int64_t fiber_prod[8][64];
+static int64_t result_prod[256];
 static int64_t special_prod[8];
 
 /* Descriptor position -> descriptor record seq, ring-indexed
- * by the live window depths (96 load / 64 store entries). */
-static int64_t load_desc_seq[96];
-static int64_t load_desc_pos[96];
-static int64_t store_desc_seq[64];
-static int64_t store_desc_pos[64];
+ * by the endpoint window depths (256 load / 128 store). */
+static int64_t load_desc_seq[256];
+static int64_t load_desc_pos[256];
+static int64_t store_desc_seq[128];
+static int64_t store_desc_pos[128];
+
+/* Experimental cursor packing lane * 256 + fiber, vs the
+ * current lane[7:5] | fiber[4:0] (Sail pack_cursor). */
+static int exp_mode(void)
+{
+  const char *v = getenv("DAGGER_EXP");
+  return v && v[0] && strcmp(v, "0") != 0;
+}
+static int cursor_lane_of(uint64_t c)
+{
+  return exp_mode() ? (int)((c >> 8) & 0xff) : (int)((c >> 5) & 7);
+}
+static int cursor_fiber_of(uint64_t c)
+{
+  return exp_mode() ? (int)(c & 0xff) : (int)(c & 31);
+}
 
 static void trace_die(const char *what)
 {
@@ -150,11 +169,11 @@ static void add_dst(int kind, int lane, int hand, int fiber,
 static int64_t desc_seq_for(int is_store, int64_t pos)
 {
   if (is_store) {
-    int i = (int)(pos % 64);
+    int i = (int)(pos % 128);
     if (i < 0) i += 64;
     return store_desc_pos[i] == pos ? store_desc_seq[i] : -1;
   } else {
-    int i = (int)(pos % 96);
+    int i = (int)(pos % 256);
     if (i < 0) i += 96;
     return load_desc_pos[i] == pos ? load_desc_seq[i] : -1;
   }
@@ -196,16 +215,16 @@ bool dagger_trace_init(uint64_t nlanes)
 
   for (i = 0; i < 8; i++) {
     special_prod[i] = -1;
-    for (j = 0; j < 32; j++) fiber_prod[i][j] = -1;
-    for (j = 0; j < 13; j++)
-      for (k = 0; k < 32; k++) hand_prod[i][j][k] = -1;
+    for (j = 0; j < 64; j++) fiber_prod[i][j] = -1;
+    for (j = 0; j < 32; j++)
+      for (k = 0; k < 128; k++) hand_prod[i][j][k] = -1;
   }
-  for (i = 0; i < 96; i++) {
+  for (i = 0; i < 256; i++) {
     result_prod[i] = -1;
     load_desc_seq[i] = -1;
     load_desc_pos[i] = -1;
   }
-  for (i = 0; i < 64; i++) {
+  for (i = 0; i < 128; i++) {
     store_desc_seq[i] = -1;
     store_desc_pos[i] = -1;
   }
@@ -295,8 +314,8 @@ unit dagger_trace_end(uint64_t next_pc, uint64_t cursor,
   cls = pending.cls;
   pending.next_pc = next_pc;
   if (!trap_placement_valid) {
-    pending.lane = (uint8_t)((cursor >> 5) & 7);
-    pending.fiber = (uint8_t)(cursor & 31);
+    pending.lane = (uint8_t)cursor_lane_of(cursor);
+    pending.fiber = (uint8_t)cursor_fiber_of(cursor);
   }
   if (cls == DGTR_CALL32 || cls == DGTR_CALLX ||
       cls == DGTR_JMP48 ||
@@ -320,7 +339,7 @@ unit dagger_trace_read_ring(uint64_t lane, uint64_t hand,
   int64_t prod = -1;
   int kind = mark_remote_next ? DGTR_SRC_REMOTE : DGTR_SRC_HAND;
   mark_remote_next = 0;
-  if (lane < 8 && hand < 13 && slot < 32)
+  if (lane < 8 && hand < 32 && slot < 128)
     prod = hand_prod[lane][hand][slot];
   add_src(prod, kind, (int)lane, (int)hand, (int)dist);
   if (kind == DGTR_SRC_HAND)
@@ -332,7 +351,7 @@ unit dagger_trace_write_ring(uint64_t lane, uint64_t hand,
                              uint64_t slot, uint64_t w,
                              uint64_t fiber)
 {
-  if (pending_active && lane < 8 && hand < 13 && slot < 32)
+  if (pending_active && lane < 8 && hand < 32 && slot < 128)
     hand_prod[lane][hand][slot] = (int64_t)pending.seq;
   note_placement((int)lane, (int)fiber);
   add_dst(DGTR_DST_HAND, (int)lane, (int)hand, (int)fiber,
@@ -343,7 +362,7 @@ unit dagger_trace_write_ring(uint64_t lane, uint64_t hand,
 unit dagger_trace_read_result(uint64_t combined, uint64_t index,
                               uint64_t lane, uint64_t fiber)
 {
-  int64_t prod = result_prod[index % 96];
+  int64_t prod = result_prod[index % 256];
   note_placement((int)lane, (int)fiber);
   add_src(prod, DGTR_SRC_RESULT, (int)lane,
           13 + (int)(combined / 32), (int)(combined % 32));
@@ -357,7 +376,7 @@ unit dagger_trace_read_fiber(uint64_t lane, uint64_t fiber)
     return UNIT;
   }
   note_placement((int)lane, (int)fiber);
-  add_src(fiber_prod[lane & 7][fiber & 31], DGTR_SRC_CHAIN,
+  add_src(fiber_prod[lane & 7][fiber & 63], DGTR_SRC_CHAIN,
           (int)lane, 0, (int)fiber);
   return UNIT;
 }
@@ -365,7 +384,7 @@ unit dagger_trace_read_fiber(uint64_t lane, uint64_t fiber)
 unit dagger_trace_write_fiber(uint64_t lane, uint64_t fiber)
 {
   if (pending_active)
-    fiber_prod[lane & 7][fiber & 31] = (int64_t)pending.seq;
+    fiber_prod[lane & 7][fiber & 63] = (int64_t)pending.seq;
   note_placement((int)lane, (int)fiber);
   add_dst(DGTR_DST_FIBER, (int)lane, 0, (int)fiber,
           (int32_t)fiber);
@@ -410,7 +429,7 @@ unit dagger_trace_read_special(uint64_t id, uint64_t lane,
       id == DGTR_SPEC_TLS)
     prod = special_prod[id];
   else if (id == DGTR_SPEC_FIBER) {
-    prod = fiber_prod[lane & 7][fiber & 31];
+    prod = fiber_prod[lane & 7][fiber & 63];
     kind = DGTR_SRC_CHAIN;
   }
   add_src(prod, kind, (int)lane, 0,
@@ -470,10 +489,10 @@ unit dagger_trace_desc_load(uint64_t pos, uint64_t result_index,
   note_placement((int)lane, (int)fiber);
   add_dst(DGTR_DST_DESC_LOAD, (int)lane, 13, (int)fiber,
           (int32_t)pos);
-  load_desc_seq[pos % 96] = (int64_t)pending.seq;
-  load_desc_pos[pos % 96] = (int64_t)pos;
+  load_desc_seq[pos % 256] = (int64_t)pending.seq;
+  load_desc_pos[pos % 256] = (int64_t)pos;
   if (ri >= 0) {
-    result_prod[ri % 96] = (int64_t)pending.seq;
+    result_prod[ri % 256] = (int64_t)pending.seq;
     add_dst(DGTR_DST_RESULT, (int)lane, 13, (int)fiber,
             (int32_t)ri);
   }
@@ -491,8 +510,8 @@ unit dagger_trace_desc_store(uint64_t pos, uint64_t aux,
   note_placement((int)lane, (int)fiber);
   add_dst(DGTR_DST_DESC_STORE, (int)lane, 14, (int)fiber,
           (int32_t)pos);
-  store_desc_seq[pos % 64] = (int64_t)pending.seq;
-  store_desc_pos[pos % 64] = (int64_t)pos;
+  store_desc_seq[pos % 128] = (int64_t)pending.seq;
+  store_desc_pos[pos % 128] = (int64_t)pos;
   return UNIT;
 }
 
@@ -513,10 +532,10 @@ unit dagger_trace_desc_pad_entry(uint64_t is_store,
   } else {
     add_dst(DGTR_DST_DESC_LOAD, (int)lane, 13, (int)fiber,
             (int32_t)pos);
-    load_desc_seq[pos % 96] = (int64_t)pending.seq;
-    load_desc_pos[pos % 96] = (int64_t)pos;
+    load_desc_seq[pos % 256] = (int64_t)pending.seq;
+    load_desc_pos[pos % 256] = (int64_t)pos;
     if (ri >= 0) {
-      result_prod[ri % 96] = (int64_t)pending.seq;
+      result_prod[ri % 256] = (int64_t)pending.seq;
       add_dst(DGTR_DST_RESULT, (int)lane, 13, (int)fiber,
               (int32_t)ri);
     }
@@ -580,6 +599,11 @@ static void stream_event(int subtype, uint64_t id, uint64_t base,
                      ((uint64_t)(valid ? 1 : 0) << 25) |
                      ((stride & 0xffff) << 26) |
                      ((count & 0xfff) << 42));
+  /* Experimental wide stride/count ride aux2 for config and
+   * template events (aux2 was unused there; PUSH/POP keep
+   * pfsp). Old readers ignore it. */
+  if (subtype == 0 || subtype == 1)
+    aux2 = (stride & 0xffffffffULL) | ((count & 0xffffULL) << 32);
   ev.aux2 = (int64_t)aux2;
   ev.lane = (uint8_t)lane;
   ev.fiber = (uint8_t)fiber;
@@ -632,16 +656,16 @@ unit dagger_trace_trap(uint64_t cause, uint64_t fault_addr,
     ev.mem_ea = fault_addr;
     ev.aux = (int64_t)cause;
     ev.aux2 = (int64_t)saved_cursor;
-    ev.lane = (uint8_t)((saved_cursor >> 5) & 7);
-    ev.fiber = (uint8_t)(saved_cursor & 31);
+    ev.lane = (uint8_t)cursor_lane_of(saved_cursor);
+    ev.fiber = (uint8_t)cursor_fiber_of(saved_cursor);
     ev.flags = DGTR_F_EVENT | DGTR_F_TRAP;
     queue_event(&ev);
   } else if (pending_active) {
     pending.flags |= DGTR_F_TRAP;
     pending.mem_ea = fault_addr;
     pending.aux2 = (int64_t)cause;
-    pending.lane = (uint8_t)((saved_cursor >> 5) & 7);
-    pending.fiber = (uint8_t)(saved_cursor & 31);
+    pending.lane = (uint8_t)cursor_lane_of(saved_cursor);
+    pending.fiber = (uint8_t)cursor_fiber_of(saved_cursor);
     trap_placement_valid = 1;
   } else {
     struct dgtr_record ev;
@@ -650,8 +674,8 @@ unit dagger_trace_trap(uint64_t cause, uint64_t fault_addr,
     ev.mem_ea = fault_addr;
     ev.aux = (int64_t)cause;
     ev.aux2 = (int64_t)saved_cursor;
-    ev.lane = (uint8_t)((saved_cursor >> 5) & 7);
-    ev.fiber = (uint8_t)(saved_cursor & 31);
+    ev.lane = (uint8_t)cursor_lane_of(saved_cursor);
+    ev.fiber = (uint8_t)cursor_fiber_of(saved_cursor);
     ev.flags = DGTR_F_EVENT | DGTR_F_TRAP;
     queue_event(&ev);
   }

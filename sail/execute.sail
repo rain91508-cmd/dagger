@@ -15,14 +15,16 @@
 
 function place_delta(delta : int) -> (int, int) = {
   let lane = cursor_lane();
-  let fiber = fmod_int(cursor_fiber() + delta, 32);
-  cursor = to_bits8(lane * 32 + fiber);
+  let fiber = fmod_int(cursor_fiber() + delta, lim_fibers);
+  cursor = lane * 128 + fiber;
   (lane, fiber)
 }
 
 function place_abs(absfiber : bits(8)) -> (int, int) = {
-  cursor = absfiber;
-  (unsigned(absfiber[7 .. 5]), unsigned(absfiber[4 .. 0]))
+  let lane = unsigned(absfiber[7 .. 5]);
+  let fiber = unsigned(absfiber[4 .. 0]);
+  cursor = lane * 128 + fiber;
+  (lane, fiber)
 }
 
 /* RR32 operation semantics follow RV64I (S7.1); SEL is the
@@ -151,7 +153,8 @@ function csr_write(addr : int, value : xlenbits) -> bool =
     1987 => { tfaddr = value; true },
     1988 => { tepc = value; true },
     1989 => { tvec = value; true },
-    1990 => { tcursor = zero_extend(value[7 .. 0]); true },
+    1990 => { tcursor = if exp_mode then zero_extend(value[15 .. 0])
+                         else zero_extend(value[7 .. 0]); true },
     _     => false   /* read-only counters and undefined CSRs */
   }
 
@@ -190,7 +193,7 @@ function execute_sys(sysop : int) -> unit = {
   else if sysop == 1 then handle_ebreak()
   else if sysop == 22 then {
     nextPC = tepc;
-    cursor = tcursor[7 .. 0]
+    tret_cursor()
   }
   else if 6 <= sysop & sysop <= 13 then {
     let _ = push_window(sysop - 5);
@@ -203,7 +206,7 @@ function execute(instr : ast) -> unit = {
   nextPC = cur_pc + to_bits64(cur_len);
   match instr {
     ILLEGAL() => raise_trap(0, 0x0000000000000000, cur_pc),
-    SETF(absfiber) => cursor = absfiber,
+    SETF(absfiber) => { let _ = place_abs(absfiber); () },
     PAD(hand, n) => {
       let h = unsigned(hand);
       let cnt = unsigned(n);
@@ -242,7 +245,7 @@ function execute(instr : ast) -> unit = {
         0 => TLS,
         1 => to_bits64(lane),
         2 => cur_pc,
-        _ => zero_extend(cursor)   /* RDCURSOR: placement cursor */
+        _ => to_bits64(pack_cursor(lane, fiber)) /* RDCURSOR */
       };
       set_fiber(lane, fiber, value)
     },
@@ -381,7 +384,7 @@ function execute(instr : ast) -> unit = {
       else if op == 1 then handle_ebreak()
       else if op == 22 then {
         nextPC = tepc;
-        cursor = tcursor[7 .. 0]
+        tret_cursor()
       } else if op == 3 then {
         let v = read_src(cursor_lane(), cursor_fiber(), src1);
         if trace_enabled
@@ -432,14 +435,14 @@ function execute(instr : ast) -> unit = {
          Decode has rejected every other unhandled sysop. */
     },
     LDOP16(size, mode, stream, kind) =>
-      alloc_load(size, mode, stream, kind, 0b000000, false, 0),
+      alloc_load(size, mode, 0b00 @ stream, kind, 0b00000000, false, 0),
     STOP16(size, link, class_id) =>
-      alloc_store(size, class_id, unsigned(link), false, 0),
+      alloc_store(size, 0b00 @ class_id, unsigned(link), false, 0),
     LDOPX(size, mode, stream, kind, dep, reuse, offset) =>
-      alloc_load(size, mode, stream, kind, dep, reuse == 0b1,
+      alloc_load(size, mode, 0b00 @ stream, kind, 0b00 @ dep, reuse == 0b1,
                  signed(offset)),
     STOPX(size, class_id, dep, reuse, offset) =>
-      alloc_store(size, class_id, unsigned(dep), reuse == 0b1,
+      alloc_store(size, 0b00 @ class_id, unsigned(dep), reuse == 0b1,
                   signed(offset)),
     FP48(op, absfiber, dst, src1, src2, funct) => {
       /* Absolute placement; sources and the chain value are read
@@ -490,7 +493,7 @@ function execute(instr : ast) -> unit = {
       check_pf_configured("PFCONF");
       let (lane, fiber) = place_abs(absfiber);
       let base = read_src(lane, fiber, src);
-      configure_stream(stream_id, base, stride, form, count,
+      configure_stream(0b00 @ stream_id, base, signed(stride), form, unsigned(count),
                        intent == 0b1)
     },
     LDESC(absfiber, cnt, src1) => {
@@ -533,8 +536,8 @@ function execute(instr : ast) -> unit = {
             let off : xlenbits = sign_extend(t[63 .. 32]);
             stream_window[idx] = struct {
               valid = true, form = t[3 .. 2],
-              base = group_base + off, stride = t[19 .. 4],
-              count = t[31 .. 20], intent = t[1] == 0b1,
+              base = group_base + off, stride = signed(t[19 .. 4]),
+              count = unsigned(t[31 .. 20]), intent = t[1] == 0b1,
               gran = 0b00, gran_valid = false, watermark = 0
             };
             if trace_enabled

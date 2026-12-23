@@ -27,7 +27,7 @@ SOFTFLOAT_INC   ?= -I$(SOFTFLOAT_DIR)/source/include \
                    -I$(SOFTFLOAT_DIR)/source/RISCV \
                    -I$(SOFTFLOAT_BUILD)
 
-MODEL := types.sail state.sail platform.sail memory.sail decode.sail fp.sail execute.sail main.sail
+MODEL := types.sail state.sail platform.sail memory.sail decode.sail fp.sail execute.sail experimental.sail main.sail
 SAIL_LIB := $(shell $(SAIL) --dir)/lib
 # elf.c is vendored locally (EM_DAGGER acceptance, ruling 32).
 RUNTIME := $(SAIL_LIB)/sail.c $(SAIL_LIB)/sail_config.c $(SAIL_LIB)/rts.c \
@@ -76,6 +76,41 @@ trace-dump: ../timing/trace_dump.c trace.h
 
 test-trace: dagger-sim trace-dump $(TEST_ELFS)
 	./tests/run_trace_tests.sh
+
+# Experimental 128-bit encoding (docs/design/
+# experimental-encoding.md): directed tests under DAGGER_EXP=1,
+# limit re-imposition, remote-write knob, trace validation.
+X_TEST_ELFS := tests/x/x_core.elf tests/x/x_mem.elf \
+               tests/x/x_remote_write.elf \
+               tests/x/x_limit_reach.elf tests/x/x_illegal.elf
+$(X_TEST_ELFS) &: tests/make_x_test.py tests/xasm.py
+	$(PYTHON) tests/make_x_test.py
+
+test-exp: dagger-sim trace-dump $(X_TEST_ELFS)
+	@for t in x_core x_mem x_limit_reach; do \
+		DAGGER_EXP=1 ./dagger-sim -e tests/x/$$t.elf; rc=$$?; \
+		if [ $$rc -ne 0 ]; then echo "FAIL: $$t exit $$rc"; exit 1; fi; \
+		echo "PASS: $$t (experimental endpoint)"; \
+	done
+	@DAGGER_EXP=1 ./dagger-sim -e tests/x/x_remote_write.elf >/dev/null 2>&1; rc=$$?; \
+	if [ $$rc -ne 128 ]; then echo "FAIL: x_remote_write endpoint exit $$rc, want 128"; exit 1; fi; \
+	echo "PASS: x_remote_write illegal at endpoint (remotewrite=0)"
+	@DAGGER_EXP=1 DAGGER_EXP_LIMITS=remotewrite=1 ./dagger-sim -e tests/x/x_remote_write.elf; rc=$$?; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: x_remote_write remotewrite=1 exit $$rc"; exit 1; fi; \
+	echo "PASS: x_remote_write with remotewrite=1"
+	@DAGGER_EXP=1 DAGGER_EXP_LIMITS=reach=32 ./dagger-sim -e tests/x/x_limit_reach.elf >/dev/null 2>&1; rc=$$?; \
+	if [ $$rc -ne 128 ]; then echo "FAIL: x_limit_reach reach=32 exit $$rc, want 128"; exit 1; fi; \
+	echo "PASS: x_limit_reach illegal with reach=32 re-imposed"
+	@DAGGER_EXP=1 ./dagger-sim -e tests/x/x_illegal.elf >/dev/null 2>&1; rc=$$?; \
+	if [ $$rc -ne 128 ]; then echo "FAIL: x_illegal exit $$rc, want 128"; exit 1; fi; \
+	echo "PASS: x_illegal reserved opcode traps"
+	@tmp=$$(mktemp); \
+	DAGGER_EXP=1 DAGGER_TRACE_FILE=$$tmp ./dagger-sim -e tests/x/x_core.elf && \
+	./trace-dump --check $$tmp && \
+	DAGGER_EXP=1 DAGGER_TRACE_FILE=$$tmp ./dagger-sim -e tests/x/x_mem.elf && \
+	./trace-dump --check $$tmp; rc=$$?; rm -f $$tmp; \
+	if [ $$rc -ne 0 ]; then echo "FAIL: experimental trace validation"; exit 1; fi; \
+	echo "PASS: experimental traces validate (format v1)"
 
 $(SOFTFLOAT_LIB):
 	@echo "FAIL: SoftFloat library not found at $(SOFTFLOAT_LIB)"; \
@@ -237,7 +272,7 @@ test: dagger-sim $(TEST_ELFS)
 	echo "PASS: check_bad_overwritten.elf (checked catches overwritten producer, exit $$rc)"
 
 clean:
-	rm -f dagger.c dagger.h dagger-sim trace-dump tests/*.elf
+	rm -f dagger.c dagger.h dagger-sim trace-dump tests/*.elf tests/x/*.elf
 	rm -rf sail_smt_cache
 
-.PHONY: all test test-trace clean
+.PHONY: all test test-trace test-exp clean

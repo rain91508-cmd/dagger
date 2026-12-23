@@ -119,26 +119,28 @@ static void print_record(const struct dgtr_record *r)
   /* Decoded annotations for the packed aux fields. */
   if (r->cls == DGTR_LDOP16 || r->cls == DGTR_LDOPX) {
     uint64_t a = (uint64_t)r->aux;
+    /* Wide experimental fields ride aux[25:] (trace.h); the
+     * low packing is the v1 truncation of the same values. */
     printf(" desc_load size=%llu mode=%llu stream=%llu "
            "kind=%llu dep=%llu reuse=%llu offset=%lld "
            "anchor=%lld",
            (unsigned long long)(a & 3),
            (unsigned long long)((a >> 2) & 3),
-           (unsigned long long)((a >> 4) & 7),
+           (unsigned long long)((a >> 25) & 31),
            (unsigned long long)((a >> 7) & 3),
-           (unsigned long long)((a >> 9) & 63),
+           (unsigned long long)((a >> 30) & 255),
            (unsigned long long)((a >> 15) & 1),
-           (long long)((a >> 16) & 511) - 256,
+           (long long)((a >> 38) & 65535) - 32768,
            (long long)r->aux2);
   } else if (r->cls == DGTR_STOP16 || r->cls == DGTR_STOPX) {
     uint64_t a = (uint64_t)r->aux;
     printf(" desc_store size=%llu class=%llu link=%llu "
            "reuse=%llu offset=%lld pred=%lld",
            (unsigned long long)(a & 3),
-           (unsigned long long)((a >> 2) & 15),
-           (unsigned long long)((a >> 6) & 63),
+           (unsigned long long)((a >> 22) & 63),
+           (unsigned long long)((a >> 28) & 255),
            (unsigned long long)((a >> 12) & 1),
-           (long long)((a >> 13) & 511) - 256,
+           (long long)((a >> 36) & 65535) - 32768,
            (long long)r->aux2);
   } else if (r->cls == DGTR_PAD) {
     printf(" pad hand=%lld count=%lld", (long long)r->aux2,
@@ -155,8 +157,11 @@ static void print_record(const struct dgtr_record *r)
            (unsigned long long)((a >> 16) & 0xff),
            (unsigned long long)((a >> 24) & 1),
            (unsigned long long)((a >> 25) & 1),
-           (int)(int16_t)((a >> 26) & 0xffff),
-           (unsigned long long)((a >> 42) & 0xfff),
+           s < 2 ? (int)(int32_t)((uint64_t)r->aux2 & 0xffffffff)
+                 : (int)(int16_t)((a >> 26) & 0xffff),
+           s < 2 ? (unsigned long long)(((uint64_t)r->aux2 >> 32)
+                                        & 0xffff)
+                 : (unsigned long long)((a >> 42) & 0xfff),
            (unsigned long long)r->aux2);
   } else if (r->cls == DGTR_EVENT_LATE_EA) {
     printf(" late_ea store=%lld pos=%lld",
@@ -269,20 +274,20 @@ int main(int argc, char **argv)
       if (!(r.flags & DGTR_F_EVENT))
         fail(r.seq, "event class without event flag");
       if (r.len != 0) fail(r.seq, "event len nonzero");
-      if (r.lane >= hdr.nlanes || r.fiber >= 32)
+      if (r.lane >= hdr.nlanes || r.fiber >= 64)
         fail(r.seq, "event placement out of bounds");
     } else {
       instr++;
       if (r.flags & DGTR_F_EVENT)
         fail(r.seq, "instruction with event flag");
-      if (r.lane >= hdr.nlanes || r.fiber >= 32)
+      if (r.lane >= hdr.nlanes || r.fiber >= 64)
         fail(r.seq, "placement out of bounds");
       if (r.cls == DGTR_LDESC) {
-        if (r.len < 16 || r.len > 64 || r.len % 8 != 0)
-          fail(r.seq, "LDESC len not 16..64 step 8");
+        if (r.len < 16 || r.len > 248 || r.len % 8 != 0)
+          fail(r.seq, "LDESC len not 16..248 step 8");
       } else if (r.len != 2 && r.len != 4 && r.len != 6 &&
-                 r.len != 8) {
-        fail(r.seq, "instruction len not in {2,4,6,8}");
+                 r.len != 8 && r.len != 16) {
+        fail(r.seq, "instruction len not in {2,4,6,8,16}");
       }
     }
     if (r.nsrc > 4) fail(r.seq, "nsrc > 4");
@@ -296,11 +301,17 @@ int main(int argc, char **argv)
         fail(r.seq, "bad source kind");
       if (lane >= (int)hdr.nlanes)
         fail(r.seq, "source lane out of bounds");
-      if ((kind == DGTR_SRC_HAND && hand > 12) ||
-          (kind == DGTR_SRC_REMOTE && (hand != 0 || dist >= 28)) ||
+      /* Bounds are the experimental endpoint maxima; current
+       * traces sit strictly inside them. */
+      if ((kind == DGTR_SRC_HAND &&
+           (hand > 31 || (hand >= 13 && hand <= 15) ||
+            dist >= 128)) ||
+          (kind == DGTR_SRC_REMOTE &&
+           (hand > 31 || (hand >= 13 && hand <= 15) ||
+            dist >= 128)) ||
           (kind == DGTR_SRC_RESULT &&
-           (hand < 13 || hand > 15 || dist >= 32)) ||
-          (kind == DGTR_SRC_CHAIN && dist >= 32))
+           (hand < 13 || hand > 20 || dist >= 32)) ||
+          (kind == DGTR_SRC_CHAIN && dist >= 64))
         fail(r.seq, "source hand/dist out of bounds");
       if (r.src_prod[i] < -1 ||
           r.src_prod[i] >= (int64_t)r.seq)
@@ -316,9 +327,10 @@ int main(int argc, char **argv)
       if (kind == DGTR_DST_NONE ||
           kind >= DGTR_DST_KIND_COUNT)
         fail(r.seq, "bad destination kind");
-      if (lane >= (int)hdr.nlanes || fiber >= 32)
+      if (lane >= (int)hdr.nlanes || fiber >= 64)
         fail(r.seq, "destination lane/fiber out of bounds");
-      if ((kind == DGTR_DST_HAND && hand > 12) ||
+      if ((kind == DGTR_DST_HAND &&
+           (hand > 31 || (hand >= 13 && hand <= 15))) ||
           (kind == DGTR_DST_PHASE && (hand < 13 || hand > 15)))
         fail(r.seq, "destination hand out of bounds");
     }

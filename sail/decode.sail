@@ -48,11 +48,11 @@ union clause ast = LDESC  : (bits(8), bits(3), srcbits)
 function valid_src(src : srcbits) -> bool =
   if src[9] == 0b1
   then src[8] == 0b0 & unsigned(src[4 .. 0]) < 28
-       & unsigned(src[7 .. 5]) < nlanes
+       & unsigned(src[7 .. 5]) < lim_lanes
   else true
 
 function valid_abs(absfiber : bits(8)) -> bool =
-  unsigned(absfiber[7 .. 5]) < nlanes
+  unsigned(absfiber[7 .. 5]) < lim_lanes
 
 /* S10 items 4/19: SPEC destination only in the stack-adjust
    pattern (decode checks separately for RI ADDI); FIBER-mode

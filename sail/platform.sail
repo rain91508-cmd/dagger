@@ -31,6 +31,16 @@ val host_check_contract_enabled
              _: "dagger_check_contract_enabled" }
   : unit -> bool
 
+/* Experimental mode (DAGGER_EXP / DAGGER_EXP_LIMITS,
+   platform.c): host_exp_limit(id) returns the limit for the
+   id table in experimental-encoding.md, endpoint defaults. */
+val host_exp_enabled
+  = impure { c: "dagger_exp_enabled", _: "dagger_exp_enabled" }
+  : unit -> bool
+val host_exp_limit
+  = impure { c: "dagger_exp_limit", _: "dagger_exp_limit" }
+  : bits(64) -> bits(64)
+
 function mem_read8(addr : xlenbits) -> bits(8) =
   __read_mem(Read_plain, 64, addr, 1)
 
@@ -49,10 +59,12 @@ function mem_write8(addr : xlenbits, value : bits(8)) -> unit = {
    reports the trap and halts with exit code 128 + cause. With a
    handler installed the architectural path is taken exactly. */
 function raise_trap_cursor(cause : int, fault_addr : xlenbits,
-                           epc : xlenbits, saved_cursor : bits(8)) -> unit = {
+                           epc : xlenbits, saved_cursor : int) -> unit = {
   if trace_enabled
   then trace_trap(to_bits64(cause), fault_addr, epc,
-                  zero_extend(saved_cursor))
+                  to_bits64(pack_cursor(
+                    fdiv_int(saved_cursor, 128),
+                    fmod_int(saved_cursor, 128))))
   else ();
   trap_entry_saved(cause, fault_addr, epc, saved_cursor);
   if tvec == 0x0000000000000000 then {

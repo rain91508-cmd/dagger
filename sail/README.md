@@ -53,6 +53,10 @@ DAGGER_TRACE_FILE=out.dgtr ./dagger-sim -e tests/test.elf
 # for a pipe. Inspect/validate: make trace-dump && ./trace-dump --check out.dgtr
 DAGGER_CHECK_CONTRACT=1 ./dagger-sim -e tests/check_pass.elf
 # checked-simulator full-CAM contract verification (below)
+make test-exp     # experimental 128-bit encoding tests
+DAGGER_EXP=1 ./dagger-sim -e tests/x/x_core.elf
+# experimental upper-boundary encoding; DAGGER_EXP_LIMITS=
+# lanes=8,reach=64,... re-imposes restrictions (below)
 ```
 
 The C emulator is linked manually against the Sail runtime
@@ -80,10 +84,12 @@ test ELFs) are git-ignored.
 | `decode.sail` | parcel-length decode, AST, field extraction, illegal-encoding checks |
 | `fp.sail` | FP48/RR3 semantics over Berkeley SoftFloat foreign calls |
 | `execute.sail` | execute semantics for every defined encoding (exhaustive match, no stubs) |
+| `experimental.sail` | experimental 128-bit encoding decode/validate/execute (DAGGER_EXP=1; docs/design/experimental-encoding.md) |
 | `platform.c` | host hooks: putchar, exit, trace and checked-contract environment flags |
 | `softfloat.c` / `fp_foreign.h` | SoftFloat wrappers and their C prototypes |
 | `main.sail` | reset, fetch/decode/execute step loop |
 | `tests/make_test.py` | hand encoder + ELF writer for the test programs |
+| `tests/xasm.py` / `tests/make_x_test.py` | experimental-encoding assembler + directed tests (`make test-exp`) |
 
 ## State model
 

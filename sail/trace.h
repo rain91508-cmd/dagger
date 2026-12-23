@@ -74,6 +74,19 @@
  *   STOP16/STOPX: [1:0] size [5:2] alias class [11:6] link
  *     [12] reuse [21:13] offset+256; aux2 = chain predecessor
  *     STA position (pos-link), or -1 for a chain head.
+ *   Experimental wide descriptor fields (experimental-
+ *     encoding.md) ride the formerly-zero aux high bits, with
+ *     the low packing above holding their truncation:
+ *     LDOP aux [29:25] stream [37:30] dep [53:38] offset+32768;
+ *     STOP aux [27:22] class [35:28] link [51:36] offset+32768.
+ *     EVENT_STREAM config/template aux2 = stride32 |
+ *     count16<<32 (aux2 was unused for those subtypes).
+ *     Experimental records otherwise fit v1 exactly: len = 16
+ *     (LDESC 16+8n, n <= 29), lane/fiber/hand/dist are the u8
+ *     fields above at endpoint maxima 8/64/32/128, class is
+ *     the semantic-equivalent current class, and insn holds
+ *     the low 64 bits of the 128-bit instruction. No version
+ *     bump: old readers ignore the aux high bits and aux2.
  *   PAD: aux = count, aux2 = hand.
  *   SYS16/SYS32/SYS64: aux = sysop.
  *   Phase write (any class with a PHASE destination):

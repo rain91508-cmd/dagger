@@ -49,47 +49,47 @@
    the descriptor window and its spill image in stack memory. */
 
 function load_slot(pos : int) -> int = {
-  let i = fmod_int(pos, 96);
-  assert (0 <= i & i < 96);
+  let i = fmod_int(pos, 256);
+  assert (0 <= i & i < 256);
   i
 }
 
 function store_slot(pos : int) -> int = {
-  let i = fmod_int(pos, 64);
-  assert (0 <= i & i < 64);
+  let i = fmod_int(pos, 128);
+  assert (0 <= i & i < 128);
   i
 }
 
 function result_slot(idx : int) -> int = {
-  let i = fmod_int(idx, 96);
-  assert (0 <= i & i < 96);
+  let i = fmod_int(idx, 256);
+  assert (0 <= i & i < 256);
   i
 }
 
 function desc_slot(seq : int) -> int = {
-  let i = fmod_int(seq, 160);
-  assert (0 <= i & i < 160);
+  let i = fmod_int(seq, 384);
+  assert (0 <= i & i < 384);
   i
 }
 
 function get_load(pos : int) -> lsq_entry = {
   let i = load_slot(pos);
-  assert (0 <= i & i < 96);
+  assert (0 <= i & i < 256);
   lsq_loads[i]
 }
 function set_load(pos : int, e : lsq_entry) -> unit = {
   let i = load_slot(pos);
-  assert (0 <= i & i < 96);
+  assert (0 <= i & i < 256);
   lsq_loads[i] = e
 }
 function get_store(pos : int) -> lsq_entry = {
   let i = store_slot(pos);
-  assert (0 <= i & i < 64);
+  assert (0 <= i & i < 128);
   lsq_stores[i]
 }
 function set_store(pos : int, e : lsq_entry) -> unit = {
   let i = store_slot(pos);
-  assert (0 <= i & i < 64);
+  assert (0 <= i & i < 128);
   lsq_stores[i] = e
 }
 
@@ -179,17 +179,16 @@ function check_pf_configured(what : string) -> unit =
    The watermark is a linearised element position in
    [0, total] for a configured descriptor. */
 function stream_total(d : stream_desc) -> int =
-  if d.form == 0b00 then unsigned(d.count) + 1
-  else (unsigned(d.count[11 .. 6]) + 1)
-       * (unsigned(d.count[5 .. 0]) + 1)
+  if d.form == 0b00 then d.count + 1
+  else (fdiv_int(d.count, 64) + 1) * (fmod_int(d.count, 64) + 1)
 
 /* Descriptor stack image, 16 bytes little-endian (S7.10):
    base [63:0], stride [79:64], count [91:80], form [93:92],
    intent [94], valid [95], granularity [97:96],
    gran-valid [98], watermark [111:99], rsv [127:112] zero. */
 function desc_image_hi(d : stream_desc) -> xlenbits = {
-  var hi : xlenbits = zero_extend(d.stride);
-  hi = hi | sail_shiftleft(zero_extend(d.count), 16);
+  var hi : xlenbits = to_bits64(fmod_int(d.stride, 65536));
+  hi = hi | sail_shiftleft(to_bits64(fmod_int(d.count, 4096)), 16);
   hi = hi | sail_shiftleft(zero_extend(d.form), 28);
   if d.intent then hi = hi | sail_shiftleft(to_bits64(1), 30)
   else ();
@@ -218,8 +217,8 @@ function read_desc_image(addr : xlenbits) -> stream_desc = {
     valid = hi[31] == 0b1,
     form = hi[29 .. 28],
     base = lo,
-    stride = hi[15 .. 0],
-    count = hi[27 .. 16],
+    stride = signed(hi[15 .. 0]),
+    count = unsigned(hi[27 .. 16]),
     intent = hi[30] == 0b1,
     gran = hi[33 .. 32],
     gran_valid = hi[34] == 0b1,
@@ -232,14 +231,22 @@ function read_desc_image(addr : xlenbits) -> stream_desc = {
    the leaving descriptors would lose renumbered survivors'
    updates when POP refills them from their stack slots. */
 function writeback_window() -> unit = {
-  foreach (i from 0 to 6) {
-    write_desc_image(pfsp + to_bits64(i * 16), stream_window[i])
+  var i : int = 0;
+  while i < lim_stream {
+    let idx = i;
+    assert (0 <= idx & idx < 31);
+    write_desc_image(pfsp + to_bits64(i * 16), stream_window[idx]);
+    i = i + 1
   }
 }
 
 function refill_window() -> unit = {
-  foreach (i from 0 to 6) {
-    stream_window[i] = read_desc_image(pfsp + to_bits64(i * 16))
+  var i : int = 0;
+  while i < lim_stream {
+    let idx = i;
+    assert (0 <= idx & idx < 31);
+    stream_window[idx] = read_desc_image(pfsp + to_bits64(i * 16));
+    i = i + 1
   }
 }
 
@@ -249,12 +256,12 @@ function refill_window() -> unit = {
    read-for-ownership) is recorded state only here: fills are
    hint-only and functional memory is all-cacheable (ruling 12),
    so intent has no observable fill effect in this model. */
-function configure_stream(stream_id : bits(3), base : xlenbits,
-                          stride : bits(16), form : bits(2),
-                          count : bits(12), intent : bool) -> unit = {
+function configure_stream(stream_id : bits(5), base : xlenbits,
+                          stride : int, form : bits(2),
+                          count : int, intent : bool) -> unit = {
   check_pf_configured("PFCONF");
   let idx = unsigned(stream_id) - 1;
-  assert (0 <= idx & idx < 7);
+  assert (0 <= idx & idx < 31);
   stream_window[idx] = struct {
     valid = true, form = form, base = base, stride = stride,
     count = count, intent = intent,
@@ -262,8 +269,8 @@ function configure_stream(stream_id : bits(3), base : xlenbits,
   };
   if trace_enabled
   then trace_stream_cfg(zero_extend(stream_id), base,
-                        zero_extend(stride), zero_extend(form),
-                        zero_extend(count), intent,
+                        to_bits64(stride), zero_extend(form),
+                        to_bits64(count), intent,
                         to_bits64(cursor_lane()),
                         to_bits64(cursor_fiber()))
   else ()
@@ -282,12 +289,12 @@ function configure_stream(stream_id : bits(3), base : xlenbits,
    (monotonic, capped at the pattern total); this sequential
    model uses degree 1: one element per trigger. The fill
    itself is hint-only with no architectural effect. */
-function trigger_stream(stream_id : bits(3), size : bits(2)) -> unit =
-  if stream_id == 0b000 then ()
+function trigger_stream(stream_id : bits(5), size : bits(2)) -> unit =
+  if stream_id == 0b00000 then ()
   else {
     check_pf_configured("stream trigger");
     let idx = unsigned(stream_id) - 1;
-    assert (0 <= idx & idx < 7);
+    assert (0 <= idx & idx < 31);
     let d = stream_window[idx];
     if not_bool(d.valid)
     then contract_breach("stream trigger on invalid descriptor")
@@ -329,14 +336,14 @@ function push_window(n : int) -> bool =
     writeback_window();
     /* Descending, so each survivor source slot is read before
        it is overwritten. */
-    var i : int = 6;
+    var i : int = lim_stream - 1;
     while i >= 0 {
       let idx = i;
-      assert (0 <= idx & idx < 7);
+      assert (0 <= idx & idx < 31);
       if idx < n then stream_window[idx] = default_stream_desc()
       else {
         let src_idx = idx - n;
-        assert (0 <= src_idx & src_idx < 7);
+        assert (0 <= src_idx & src_idx < 31);
         stream_window[idx] = stream_window[src_idx]
       };
       i = i - 1
@@ -417,7 +424,7 @@ function get_contract_prod(i : int) -> int = {
 }
 
 function hist_record_alloc(pos : int, size : bits(2),
-                           class_id : bits(4), link : int,
+                           class_id : bits(6), link : int,
                            is_null : bool) -> unit =
   if check_contract_enabled then {
     if pos >= 1048576
@@ -473,7 +480,7 @@ function fill_load_addr(pos : int, addr : xlenbits) -> unit = {
                         fault = f, fault_addr = addr});
   if f & e.result_index >= 0 then {
     let ri = result_slot(e.result_index);
-    assert (0 <= ri & ri < 96);
+    assert (0 <= ri & ri < 256);
     result_fault[ri] = true
   } else ()
 }
@@ -590,7 +597,7 @@ function fail_checked_contract(c, expected_raw, bad_byte, walk_bad) = {
   print_int("  anchor = ", c.anchor);
   if c.mode == 0b10 then print_int("  dep = ", unsigned(c.dep))
   else {
-    print_int("  class = ", unsigned(c.dep[3 .. 0]));
+    print_int("  class = ", unsigned(c.dep[5 .. 0]));
     print_int("  frontier_k = ", c.frontier_k);
     print_int("  frontier_0 = ", c.frontier_0)
   };
@@ -698,7 +705,7 @@ function try_check_contract(idx : int) -> bool = {
           var advance_k : bool = false;
           if hk > h0 then {
             spos = hk;
-            chain_class = unsigned(c.dep[3 .. 0]);
+            chain_class = unsigned(c.dep[5 .. 0]);
             advance_k = true
           } else {
             spos = h0;
@@ -819,7 +826,7 @@ function record_contract_check(e : lsq_entry, raw : xlenbits)
 function finish_load(pos : int, e : lsq_entry, raw : xlenbits) -> bool = {
   record_contract_check(e, raw);
   let ri = result_slot(e.result_index);
-  assert (0 <= ri & ri < 96);
+  assert (0 <= ri & ri < 256);
   result_slots[ri] = extend_load(raw, size_bytes(e.size), e.kind);
   result_ready[ri] = true;
   result_fault[ri] = false;
@@ -877,7 +884,7 @@ function try_resolve_load(pos : int) -> bool = {
         }
       },
       _ => { /* chained: merge-walk k union 0 (O14) */
-        let k = unsigned(e.dep[3 .. 0]);
+        let k = unsigned(e.dep[5 .. 0]);
         var hk : int = e.frontier_k;
         var h0 : int = e.frontier_0;
         var raw = mem_read_raw(e.addr, lbytes);
@@ -938,7 +945,7 @@ function try_resolve_load(pos : int) -> bool = {
 
 function older_load_unresolved(seq : int) -> bool = {
   var blocked : bool = false;
-  var p : int = load_desc_W - 96;
+  var p : int = load_desc_W - 256;
   if p < 0 then p = 0 else ();
   while p < load_desc_W {
     let e = get_load(p);
@@ -984,7 +991,7 @@ function try_commit_stores() -> bool = {
    address is known (S7.5). */
 function propagate_reuse() -> bool = {
   var changed : bool = false;
-  var p : int = load_desc_W - 96;
+  var p : int = load_desc_W - 256;
   if p < 0 then p = 0 else ();
   while p < load_desc_W {
     let e = get_load(p);
@@ -1000,7 +1007,7 @@ function propagate_reuse() -> bool = {
     } else ();
     p = p + 1
   };
-  var q : int = sta_W - 64;
+  var q : int = sta_W - 128;
   if q < 0 then q = 0 else ();
   while q < sta_W {
     let e = get_store(q);
@@ -1027,7 +1034,7 @@ function propagate_reuse() -> bool = {
    any, already fired at descriptor allocation (ruling 24). */
 function issue_prefetches() -> bool = {
   var changed : bool = false;
-  var p : int = load_desc_W - 96;
+  var p : int = load_desc_W - 256;
   if p < 0 then p = 0 else ();
   while p < load_desc_W {
     let e = get_load(p);
@@ -1056,7 +1063,7 @@ function retire_cascade() -> (bool, bool) = {
   var go : bool = true;
   while go & desc_retire_W < desc_W {
     let di = desc_slot(desc_retire_W);
-    assert (0 <= di & di < 160);
+    assert (0 <= di & di < 384);
     let code = desc_queue[di];
     if code >= 0 then {
       let e = get_load(code);
@@ -1064,10 +1071,12 @@ function retire_cascade() -> (bool, bool) = {
       then contract_breach("load entry overwritten before retire (window exceeded)")
       else if e.resolved | e.is_null then {
         set_load(code, {e with retired = true});
+        live_loads = live_loads - 1;
         desc_retire_W = desc_retire_W + 1;
         changed = true
       } else if e.fault & e.addr_arrived then {
         set_load(code, {e with retired = true});
+        live_loads = live_loads - 1;
         desc_retire_W = desc_retire_W + 1;
         changed = true;
         trapped = true;
@@ -1081,10 +1090,12 @@ function retire_cascade() -> (bool, bool) = {
       then contract_breach("store entry overwritten before retire (window exceeded)")
       else if e.resolved | e.is_null then {
         set_store(pos, {e with retired = true});
+        live_stores = live_stores - 1;
         desc_retire_W = desc_retire_W + 1;
         changed = true
       } else if e.fault & e.addr_arrived & e.data_arrived then {
         set_store(pos, {e with retired = true});
+        live_stores = live_stores - 1;
         desc_retire_W = desc_retire_W + 1;
         if store_commit_W == pos then store_commit_W = pos + 1 else ();
         changed = true;
@@ -1109,7 +1120,7 @@ function progress_memory() -> bool = {
     else {
       if propagate_reuse() then changed = true else ();
       if issue_prefetches() then changed = true else ();
-      var p : int = load_desc_W - 96;
+      var p : int = load_desc_W - 256;
       if p < 0 then p = 0 else ();
       while p < load_desc_W {
         if try_resolve_load(p) then changed = true else ();
@@ -1134,7 +1145,7 @@ function progress_memory() -> bool = {
 function phase_write(hand : int, value : xlenbits) -> unit = {
   if hand == 13 then {
     var found : int = -1;
-    var p : int = load_desc_W - 96;
+    var p : int = load_desc_W - 256;
     if p < 0 then p = 0 else ();
     while p < load_desc_W {
       let e = get_load(p);
@@ -1157,7 +1168,7 @@ function phase_write(hand : int, value : xlenbits) -> unit = {
     }
   } else if hand == 14 then {
     var found : int = -1;
-    var p : int = sta_W - 64;
+    var p : int = sta_W - 128;
     if p < 0 then p = 0 else ();
     while p < sta_W {
       let e = get_store(p);
@@ -1180,7 +1191,7 @@ function phase_write(hand : int, value : xlenbits) -> unit = {
     }
   } else {
     var found : int = -1;
-    var p : int = sta_W - 64;
+    var p : int = sta_W - 128;
     if p < 0 then p = 0 else ();
     while p < sta_W {
       let e = get_store(p);
@@ -1239,8 +1250,18 @@ function write_dst(lane : int, fiber : int, dst : dstbits,
    sequential model flags it as a contract breach instead --
    a model limitation (ruling 16). */
 function check_desc_capacity() -> unit =
-  if desc_W - desc_retire_W >= 160
-  then contract_breach("descriptor window exceeded (160 live descriptors)")
+  if desc_W - desc_retire_W >= lim_descwin
+  then contract_breach("descriptor window exceeded (live descriptors)")
+  else ()
+
+function check_load_capacity() -> unit =
+  if live_loads >= lim_loadwin
+  then contract_breach("load descriptor window exceeded (live load entries)")
+  else ()
+
+function check_store_capacity() -> unit =
+  if live_stores >= lim_storewin
+  then contract_breach("store descriptor window exceeded (live store entries)")
   else ()
 
 /* Load descriptor allocation (S7.5, S9.3): snapshot the anchor
@@ -1249,14 +1270,15 @@ function check_desc_capacity() -> unit =
    kind = 3 (no result, no anchor, no snapshot, mode = none).
    PAD 13 null entries do not become the reuse predecessor;
    reuse binds to the last real load descriptor (ruling 14). */
-function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
-                    kind : bits(2), dep : bits(6), reuse_flag : bool,
+function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(5),
+                    kind : bits(2), dep : bits(8), reuse_flag : bool,
                     offset : int) -> unit = {
   check_desc_capacity();
+  check_load_capacity();
   let pos = load_desc_W;
   let occ = get_load(pos);
   if occ.valid & occ.pos != pos & not_bool(occ.retired)
-  then contract_breach("load descriptor window exceeded (96 live load entries)")
+  then contract_breach("load descriptor window exceeded (live load entries)")
   else ();
   let reuse_pred = if reuse_flag then last_load_desc else -1;
   if reuse_flag & reuse_pred < 0
@@ -1279,8 +1301,8 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
     anchor = sta_W - 1;
     if mode == 0b11 then {
       snap = true;
-      let k = unsigned(dep[3 .. 0]);
-      assert (0 <= k & k < 16);
+      let k = unsigned(dep[5 .. 0]);
+      assert (0 <= k & k < 64);
       if k != 0 & frontier_valid[k] then fk = frontier_pos[k] else ();
       if frontier_valid[0] then f0 = frontier_pos[0] else ()
     } else ()
@@ -1289,7 +1311,7 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
   if not_bool(is_pf) then {
     result_index = result_W;
     let ri = result_slot(result_index);
-    assert (0 <= ri & ri < 96);
+    assert (0 <= ri & ri < 256);
     result_slots[ri] = 0x0000000000000000;
     result_ready[ri] = false;
     result_fault[ri] = false;
@@ -1304,19 +1326,24 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
     pos = pos, seq = desc_W, is_prefetch = is_pf,
     offset = offset, reuse_pred = reuse_pred,
     desc_cursor = cursor});
-  { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = pos };
+  { let di = desc_slot(desc_W); assert (0 <= di & di < 384); desc_queue[di] = pos };
   desc_W = desc_W + 1;
   load_desc_W = load_desc_W + 1;
+  live_loads = live_loads + 1;
   if not_bool(reuse_flag) then lda_W = lda_W + 1 else ();
   last_load_desc = pos;
   if trace_enabled
   then trace_desc_load(
     to_bits64(pos), to_bits64(result_index),
     to_bits64(unsigned(size) + unsigned(mode) * 4
-              + unsigned(stream_id) * 16 + unsigned(kind) * 128
-              + unsigned(dep) * 512
+              + fmod_int(unsigned(stream_id), 8) * 16
+              + unsigned(kind) * 128
+              + fmod_int(unsigned(dep), 64) * 512
               + (if reuse_flag then 32768 else 0)
-              + (offset + 256) * 65536),
+              + fmod_int(offset + 256, 512) * 65536
+              + unsigned(stream_id) * 33554432
+              + unsigned(dep) * 1073741824
+              + (offset + 32768) * 274877906944),
     to_bits64(anchor), to_bits64(cursor_lane()),
     to_bits64(cursor_fiber()))
   else ();
@@ -1335,13 +1362,14 @@ function alloc_load(size : bits(2), mode : bits(2), stream_id : bits(3),
    reuse included). PAD 14 null pairs carry no class and update
    no frontier. PAD 14 does not become the reuse predecessor;
    reuse binds to the last real store descriptor (ruling 14). */
-function alloc_store(size : bits(2), class_id : bits(4), link : int,
+function alloc_store(size : bits(2), class_id : bits(6), link : int,
                      reuse_flag : bool, offset : int) -> unit = {
   check_desc_capacity();
+  check_store_capacity();
   let pos = sta_W;
   let occ = get_store(pos);
   if occ.valid & occ.pos != pos & not_bool(occ.retired)
-  then contract_breach("store descriptor window exceeded (64 live store entries)")
+  then contract_breach("store descriptor window exceeded (live store entries)")
   else ();
   let reuse_pred = if reuse_flag then last_store_desc else -1;
   if reuse_flag & reuse_pred < 0
@@ -1357,22 +1385,26 @@ function alloc_store(size : bits(2), class_id : bits(4), link : int,
     pos = pos, seq = desc_W, offset = offset,
     reuse_pred = reuse_pred, desc_cursor = cursor});
   hist_record_alloc(pos, size, class_id, link, false);
-  { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = 0 - 1 - pos };
+  { let di = desc_slot(desc_W); assert (0 <= di & di < 384); desc_queue[di] = 0 - 1 - pos };
   desc_W = desc_W + 1;
   sta_W = sta_W + 1;
   std_W = sta_W;
+  live_stores = live_stores + 1;
   let ci = unsigned(class_id);
-  assert (0 <= ci & ci < 16);
+  assert (0 <= ci & ci < 64);
   frontier_pos[ci] = pos;
   frontier_valid[ci] = true;
   last_store_desc = pos;
   if trace_enabled
   then trace_desc_store(
     to_bits64(pos),
-    to_bits64(unsigned(size) + unsigned(class_id) * 4
-              + link * 64
+    to_bits64(unsigned(size) + fmod_int(unsigned(class_id), 16) * 4
+              + fmod_int(link, 64) * 64
               + (if reuse_flag then 4096 else 0)
-              + (offset + 256) * 8192),
+              + fmod_int(offset + 256, 512) * 8192
+              + unsigned(class_id) * 4194304
+              + link * 268435456
+              + (offset + 32768) * 68719476736),
     to_bits64(if link == 0 then -1 else pos - link),
     to_bits64(cursor_lane()), to_bits64(cursor_fiber()))
   else ();
@@ -1393,13 +1425,14 @@ function alloc_pad_loads(n : int) -> unit = {
   var i : int = 0;
   while i < n {
     check_desc_capacity();
+    check_load_capacity();
     let pos = load_desc_W;
     let occ = get_load(pos);
     if occ.valid & occ.pos != pos & not_bool(occ.retired)
-    then contract_breach("load descriptor window exceeded (96 live load entries)")
+    then contract_breach("load descriptor window exceeded (live load entries)")
     else ();
     let ri = result_slot(result_W);
-    assert (0 <= ri & ri < 96);
+    assert (0 <= ri & ri < 256);
     result_slots[ri] = 0x0000000000000000;
     result_ready[ri] = true;
     result_fault[ri] = false;
@@ -1409,9 +1442,10 @@ function alloc_pad_loads(n : int) -> unit = {
       result_index = result_W, desc_pc = cur_pc,
       pos = pos, seq = desc_W, desc_cursor = cursor});
     result_W = result_W + 1;
-    { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = pos };
+    { let di = desc_slot(desc_W); assert (0 <= di & di < 384); desc_queue[di] = pos };
     desc_W = desc_W + 1;
     load_desc_W = load_desc_W + 1;
+    live_loads = live_loads + 1;
     if trace_enabled
     then trace_desc_pad_entry(to_bits64(0), to_bits64(pos),
                               to_bits64(result_W - 1),
@@ -1431,21 +1465,23 @@ function alloc_pad_stores(n : int) -> unit = {
   var i : int = 0;
   while i < n {
     check_desc_capacity();
+    check_store_capacity();
     let pos = sta_W;
     let occ = get_store(pos);
     if occ.valid & occ.pos != pos & not_bool(occ.retired)
-    then contract_breach("store descriptor window exceeded (64 live store entries)")
+    then contract_breach("store descriptor window exceeded (live store entries)")
     else ();
     set_store(pos, {default_lsq_entry() with
       valid = true, is_store = true, is_null = true,
       addr_arrived = true, data_arrived = true, resolved = true,
       desc_pc = cur_pc, pos = pos, seq = desc_W,
       desc_cursor = cursor});
-    hist_record_alloc(pos, 0b00, 0b0000, 0, true);
-    { let di = desc_slot(desc_W); assert (0 <= di & di < 160); desc_queue[di] = 0 - 1 - pos };
+    hist_record_alloc(pos, 0b00, 0b000000, 0, true);
+    { let di = desc_slot(desc_W); assert (0 <= di & di < 384); desc_queue[di] = 0 - 1 - pos };
     desc_W = desc_W + 1;
     sta_W = sta_W + 1;
     std_W = sta_W;
+    live_stores = live_stores + 1;
     if trace_enabled
     then trace_desc_pad_entry(to_bits64(1), to_bits64(pos),
                               to_bits64(-1),
