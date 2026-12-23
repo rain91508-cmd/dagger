@@ -455,7 +455,14 @@ Per compiled variant, from one binary trace (format v1, §9):
   static bytes and bytes/dynamic-instruction (16 at the
   endpoint vs the current mix) and priced only through a
   fetch-bandwidth sensitivity sweep, never folded into the
-  headline delta.
+  headline delta. Concretely, the endpoint timing profile
+  must lift the fetch byte limit: at 16 bytes per
+  instruction, the current 16 B/cycle fetch cap would admit
+  one instruction per cycle and charge encoding width as a
+  fetch bottleneck in every endpoint number, confounding
+  restriction pricing. Fetch sensitivity is measured
+  separately by re-imposing byte caps on the endpoint
+  profile.
 
 ## 9. Trace compatibility
 
@@ -504,3 +511,60 @@ numbers are trusted for those descriptors.
   `mailbox` is not Sail-enforced; hand-0 reach under a
   single `reach` knob (§6); timing-model aux-extension
   decode owed (§9).
+
+## 11. Compiler support (Stage X1b)
+
+The LLVM target implements the format end to end: MC
+assembler/disassembler (`x.` syntax, e.g.
+`x.add @7.63, >h31, r7.31.100, r0.0.127`), allocator limit
+plumbing, and experimental emission executable under
+`DAGGER_EXP=1`. Current-syntax assembly (crt0, runtime)
+assembles to the wide format when the mode is on, so one
+flag set builds a whole program; every object in a link
+must share the assignment (the ELF carries no mode flag).
+
+Interface (options live in the MC descriptor library, so
+clang `-mllvm`, llc, llvm-mc, and llvm-objdump agree):
+
+- `-dagger-exp`: experimental mode at endpoint limits.
+- `-dagger-exp-preset=endpoint|current`: endpoint, or the
+  control point (current restrictions re-imposed, §7).
+- `-dagger-exp-limits=lanes=8,hands=32,...`: per-knob
+  overrides on either preset; without enabling the mode
+  they are parsed and validated but inert, mirroring Sail.
+  Unknown keys and out-of-range values are fatal, and the
+  encoder rejects emission beyond the assignment (e.g.
+  remote write at the endpoint, distance >= reach).
+
+Knob status in the compiler (honesty rule, §7.5):
+
+| Knob | Status |
+|---|---|
+| lanes | real, as a cap: allocator lane count stays `-dagger-alloc-lanes` (default 2); raise it explicitly to use more lanes. `remote=0` forces one lane |
+| hands | real: free-hand pool extends over hands 16..hands-1 |
+| fibers | real: fiber budget cap |
+| reach | real: hand distance bound (all hands; §6 inexactness at the control point) |
+| remote | real: 0 one lane, 1 cross-lane exports via hand 0, 2 any-hand remote read |
+| alias | real: alias-class bound, frame class = alias-1 |
+| stream | real: region stream cap, effectively min(stream, 29) (LDESC bound, §4) |
+| result | real: load-result distance bound |
+| dep, link, offset | real: descriptor field bounds in planning/checking |
+| dest | emission-only: encoder/Sail validation; allocator does not exploit spec or fiber+spec destinations (frame SP adjust falls back to hand+SETSP at dest=0) |
+| remotewrite | emission-only: assemblable/validated, never emitted; OFF at the endpoint |
+| loadwin, storewin, descwin | emission-only: descriptor capacities; allocator live-entry counts stay inside current capacities, endpoint only raises them |
+| mailbox | not yet exploited: parsed/validated, but the ABI still uses 8 slots in call/frame lowering and crt0 priming |
+
+Verified (`llvm/tests/run_exp_tests.sh`): MC round-trip
+byte-identical over endpoint-only field values; limit
+validation negatives; C corpus (hello/fib/mem/fp/abi/
+condmem) at the endpoint and at the control preset under
+Sail `DAGGER_EXP=1` with matching limits and contract
+checking, output identical to the current encoding.
+Allocator lane counts 4 and 8 and an intermediate
+hands/reach point also run the corpus clean. Known
+limitations: `h<hand>.<dist>` source syntax covers hands
+0-15 only (use `r<lane>.<hand>.<dist>` above that);
+placement syntax caps lane at 7 (endpoint), below the
+field maximum 16; skeleton (`-dagger-alloc=off`) fib is
+Sail-bound slow at the endpoint and was not run to
+completion there.
