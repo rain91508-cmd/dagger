@@ -5,7 +5,7 @@
 //!   dagger-timing --profile profiles/dagger-base-v1.toml \
 //!       [--delta sweep.toml]... [--json] <trace.dgtr | ->
 
-use dagger_timing::{read_trace, run, Profile};
+use dagger_timing::{read_trace, run_with_options, Profile};
 use std::io::Read;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -25,6 +25,7 @@ fn real_main() -> Result<(), String> {
     let mut profile_path: Option<String> = None;
     let mut delta_paths: Vec<String> = Vec::new();
     let mut json = false;
+    let mut stall_counters = false;
     let mut trace_path: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -38,9 +39,10 @@ fn real_main() -> Result<(), String> {
                 delta_paths.push(args.get(i).cloned().ok_or("--delta needs a path")?);
             }
             "--json" => json = true,
+            "--stall-counters" => stall_counters = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: dagger-timing --profile <profile.toml> [--delta <delta.toml>]... [--json] <trace.dgtr | ->"
+                    "usage: dagger-timing --profile <profile.toml> [--delta <delta.toml>]... [--json] [--stall-counters] <trace.dgtr | ->"
                 );
                 return Ok(());
             }
@@ -83,7 +85,7 @@ fn real_main() -> Result<(), String> {
     };
 
     let t0 = Instant::now();
-    let report = run(&trace, &profile)?;
+    let report = run_with_options(&trace, &profile, stall_counters)?;
     let elapsed = t0.elapsed();
     let mips = if elapsed.as_secs_f64() > 0.0 {
         report.instructions as f64 / elapsed.as_secs_f64() / 1e6
@@ -119,6 +121,42 @@ fn real_main() -> Result<(), String> {
             );
         }
         println!("  }},");
+        if let Some(stall) = &report.stall {
+            println!("  \"stall_counters\": {{");
+            println!("    \"ideal_cycles\": {},", stall.ideal_cycles);
+            println!("    \"ideal_breakdown\": {{");
+            let n = stall.ideal_breakdown.len();
+            for (idx, (k, v)) in stall.ideal_breakdown.iter().enumerate() {
+                println!(
+                    "      {:?}: {}{}",
+                    k,
+                    v,
+                    if idx + 1 == n { "" } else { "," }
+                );
+            }
+            println!("    }},");
+            println!("    \"stalls\": {{");
+            let n = stall.stalls.len();
+            for (idx, (k, v)) in stall.stalls.iter().enumerate() {
+                println!(
+                    "      {:?}: {}{}",
+                    k,
+                    v,
+                    if idx + 1 == n { "" } else { "," }
+                );
+            }
+            println!("    }},");
+            println!(
+                "    \"interaction_overlap\": {},",
+                stall.interaction_overlap
+            );
+            println!(
+                "    \"isa_fixed_critical_path\": {},",
+                stall.isa_fixed_critical_path
+            );
+            println!("    \"total_cycles\": {}", stall.total_cycles);
+            println!("  }},");
+        }
         println!("  \"stats\": {{");
         let n = report.stats.len();
         for (idx, (k, v)) in report.stats.iter().enumerate() {
@@ -149,6 +187,44 @@ fn real_main() -> Result<(), String> {
                 0.0
             };
             println!("  {k:<12} {v:>12}  {pct:5.1}%");
+        }
+        if let Some(stall) = &report.stall {
+            let pct = |v: i64| {
+                if report.cycles > 0 {
+                    100.0 * v as f64 / report.cycles as f64
+                } else {
+                    0.0
+                }
+            };
+            println!(
+                "stall counters vs ideal machine (ideal + stalls + interaction = total):"
+            );
+            println!(
+                "  ideal cycles (ISA/fixed-latency upper boundary): {}  {:.1}%",
+                stall.ideal_cycles,
+                pct(stall.ideal_cycles)
+            );
+            for (k, v) in &stall.ideal_breakdown {
+                if *v != 0 {
+                    println!("    isa.{k:<28} {v:>12}  {:5.1}%", pct(*v));
+                }
+            }
+            for (k, v) in &stall.stalls {
+                if *v != 0 {
+                    println!("  stall.{k:<30} {v:>12}  {:5.1}%", pct(*v));
+                }
+            }
+            println!(
+                "  interaction_overlap (stall hidden under ideal latency): {}  {:.1}%",
+                stall.interaction_overlap,
+                pct(stall.interaction_overlap)
+            );
+            println!(
+                "  isa fixed on real critical path: {}  {:.1}%",
+                stall.isa_fixed_critical_path,
+                pct(stall.isa_fixed_critical_path)
+            );
+            println!("  total cycles: {}", stall.total_cycles);
         }
         println!("stats:");
         for (k, v) in &report.stats {

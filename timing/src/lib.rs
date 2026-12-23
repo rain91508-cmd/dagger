@@ -7,6 +7,6 @@ pub mod core;
 pub mod profile;
 pub mod trace;
 
-pub use core::{run, Report};
+pub use core::{run, run_with_options, Report, StallReport};
 pub use profile::Profile;
 pub use trace::{parse_trace, read_trace, Trace};

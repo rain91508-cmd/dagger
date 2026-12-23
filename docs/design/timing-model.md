@@ -657,3 +657,84 @@ trace class); speculative waiters whose address phase lags the
 consumer adjust completion but not already-finalized commit.
 Next: stage 3 memory depth, then stage 4 sweeps + 4-lane after
 acceptance-gate fix (§6.4).
+
+## Stall counters vs ideal machine (2026-12-22, user rulings)
+
+Implemented in `timing/` (`--stall-counters`, text + JSON;
+`timing/tests/stall_counters.rs`, 9 analytic gates exact: pure
+chain all-ideal, head-width, L1 hit, DRAM miss + replay, L2 hit,
+mispredict, MSHR capacity, remote latency, contract unknown).
+Existing microbench suite unchanged; benchmark cycle totals
+identical to stage 2 (attribution only, no timing change).
+
+Ideal machine definition (ruled): pure dataflow issue, unlimited
+fetch/dispatch/issue/ROB/commit, L1 always hit at profile L1
+latency, arithmetic latencies identical to the performance
+profile, MSHR/LSQ capacity and contract gates removed (so their
+constraints are measurable), perfect prediction, remote reads
+zero-latency. Ideal cycles = true-dependency critical path;
+breakdown by producer class (int/fp/load-L1/forward/
+descriptor-phase/branch-resolution/call-return/sys/li/
+chain-cadence/trap-serialization) is the ISA / fixed-latency
+architecture stall taxonomy — the upper boundary, collected to
+guide ISA improvement. `profiles/dagger-ideal-v1.toml` encodes
+the same machine as a versioned delta over dagger-base-v1
+(latencies pinned equal to base); standalone replay retains
+chain cadence, so the dataflow bound in counter mode is
+authoritative (Dhrystone lanes1: bound 132,878, standalone
+132,779).
+
+Attribution (ruled 1a, binding constraint): in commit order,
+each instruction's real commit advance minus the ideal
+schedule's advance at the same commit point is charged to the
+constraint that bound that instruction. Each component names
+its stall category (fetch/dispatch/ROB/head/promote/FU, L1->L2,
+L2->DRAM, MSHR, bandwidth, prefetch contention, LSQ
+capacity/contract, branch mispredict, remote latency/ports,
+replay waste, commit width, plus occupancy categories);
+queueing waits root-cause to the blocking predecessor's
+category (slot-owner inheritance in width/MSHR/LSQ resources,
+backlog-drain inheritance at commit). Overlap nets out by
+construction: categories sum exactly to total - ideal
+(interaction_overlap reported at zero). Negative values occur
+where a mechanism beats the ideal bound (guaranteed forwarding
+vs L1 latency). Replay waste charges cycles only when wasted
+slots bind other instructions; re-execution latency itself
+occupies the ideal cone cycles (wasted-slot counts remain in
+stats). Categories show where drain manifests under the
+binding constraint, not relaxation value — sensitivity deltas
+price relaxation (below).
+
+Private benchmarks, dagger-base-v1, whole-program traces
+(numbers only, no benchmark source in repo):
+
+| trace | total | ideal (ISA-bound share) | top drain categories |
+|---|---:|---:|---|
+| CoreMark 1L | 1,159,726 | 681,864 (58.8%) | dispatch 147,079; fetch 105,507; promote 77,892; head 73,595; branch 40,185 |
+| CoreMark 2L | 1,172,455 | 664,064 (56.6%) | dispatch 143,293; fetch 115,281; promote 88,160; head 79,466; branch 41,205 |
+| Dhrystone 1L | 432,543 | 132,878 (30.7%) | dispatch 89,290; head 79,786; fetch 57,256; promote 45,284 |
+| Dhrystone 2L | 423,082 | 103,782 (24.5%) | dispatch 89,474; head 76,235; fetch 66,637; promote 45,221 |
+
+Ideal breakdown: CoreMark int chain ~423k (36%), load-L1 chain
+188-203k (16-17%), descriptor phase ~47-51k (4%); Dhrystone int
+chain 54-68k, load-L1 40-52k, descriptor phase 10-13k. ISA
+improvement surface is integer dependency chains first, then
+load-latency chains, then descriptor/phase serialization.
+Contract wait ~0, DRAM miss 1.3-2.4%, branch 1.7-3.5%, remote
+latency 0.4% (CoreMark 2L) / 2.8% (Dhrystone 2L), replay ~0.
+
+Reading with sensitivity: drain manifests mostly in
+front-end/issue structural categories, but relaxing them
+recovers little — wide front-end delta (fetch/dispatch/commit
+16, ROB 8192, FIFO/checkpoint 4096) moves CoreMark 1L
+1,159,726 -> 1,120,929 (-3.3%) and Dhrystone 1L 432,543 ->
+424,190 (-1.9%); ideal LSQ moves totals -0.15% / -0.6%,
+confirming contract ~0. Structural drain is distributed
+queueing/occupancy interaction across fetch/dispatch/fiber
+FIFO/ROB/LSQ at this profile, not a single structure; Dhrystone
+ideal IPC 4.9 exceeds fetch/dispatch width 4, so part of its
+front-end share is a hard width bound. Lane split lowers the
+ideal bound (more dataflow parallelism exposed: Dhrystone
+ideal -22% at 2L) while structural drain grows — the 1-vs-2-lane
+question is whether the machine can feed the parallelism the
+compiler exposes.

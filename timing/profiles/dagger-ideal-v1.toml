@@ -1,0 +1,54 @@
+# dagger-ideal-v1: ideal-machine profile delta (user rulings
+# 2026-12-22). Merge over dagger-base-v1:
+#   dagger-timing --profile profiles/dagger-base-v1.toml \
+#       --delta profiles/dagger-ideal-v1.toml trace.dgtr
+# Unlimited fetch/dispatch/issue/ROB/commit, L1 always hit,
+# MSHR/LSQ capacity and contract gates removed, perfect
+# prediction, remote reads zero-latency. Latencies are IDENTICAL
+# to dagger-base-v1 (L1 4, ALU 1, FP 4, branch 1, sys 8, LI 1):
+# the ideal machine removes resource constraints, not fixed
+# latencies. Its cycle count is the true-dependency critical
+# path (ISA / fixed-latency upper boundary). The stall-counter
+# mode (--stall-counters) computes the same bound by pure
+# dataflow from the performance profile directly; this delta
+# exists so the ideal machine is also runnable standalone.
+# Note: chain cadence remains in the replay core, so standalone
+# ideal runs can differ from the dataflow bound on FP-latency
+# chains; --stall-counters is authoritative.
+
+[core]
+promote_latency = 0
+checkpoint_cap = 1000000
+fiber_fifo_depth = 1000000
+speculative_issue = false
+
+[fetch]
+impl = "ideal"
+
+[predictor]
+impl = "ideal"
+
+[cache]
+impl = "fixed-latency"
+fixed_latency = 4
+l1_latency = 4
+
+[prefetcher]
+impl = "off"
+
+[lsq]
+impl = "ideal"
+
+[issue]
+impl = "unbounded"
+alu_latency = 1
+fp_latency = 4
+branch_latency = 1
+sys_latency = 8
+li_latency = 1
+
+[interlane]
+impl = "ideal"
+
+[rob]
+impl = "unbounded"

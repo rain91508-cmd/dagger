@@ -76,3 +76,37 @@ no calibration oracle yet, so rankings need sensitivity ranges.
 Total cycles, CPI/IPC, CPI stack (base / branch / l1 / l2 / dram /
 contract / structural / replay; sums to total cycles), per-component
 stats, replay MIPS. `--json` for sweep tooling.
+
+## Stall counters vs ideal machine
+
+```sh
+./target/release/dagger-timing --profile profiles/dagger-base-v1.toml \
+  --stall-counters [--json] trace.dgtr
+```
+
+Ideal machine (user rulings 2026-12-22): pure dataflow issue
+(operands ready => issue, no fiber-order constraint), unlimited
+fetch/dispatch/issue/ROB/commit, L1 always hit, MSHR/LSQ
+capacity and contract gates removed, perfect prediction, remote
+reads zero-latency; L1 and arithmetic latencies identical to the
+performance profile. Its cycle count is the true-dependency
+critical path — the ISA / fixed-latency upper boundary — broken
+down by producer class (int/fp/load-L1/forward/descriptor-phase/
+branch/call-return/sys/li/chain-cadence/trap chains) to guide ISA
+improvement. `profiles/dagger-ideal-v1.toml` is the same machine
+as a versioned delta over base, runnable standalone (the
+`--stall-counters` dataflow bound is authoritative; standalone
+replay retains chain cadence).
+
+Real stalls: per-instruction binding-constraint attribution of
+net drain. In commit order, each instruction's real commit
+advance is compared with the ideal schedule's advance at the
+same commit point; the excess is charged to the constraint that
+bound that instruction (each component names its stall category;
+queueing waits root-cause to the blocking predecessor's
+category). Overlap nets out by construction, so categories sum
+exactly to total - ideal. Negative category values are possible
+where a mechanism beats the ideal bound (guaranteed forwarding
+vs L1 latency). Categories are where drain manifests under the
+binding constraint, not relaxation value: price a structure by
+profile-delta sensitivity, not by its stall share alone.

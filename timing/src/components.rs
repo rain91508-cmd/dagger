@@ -39,6 +39,22 @@ pub struct AccessResult {
     pub return_time: Cycle,
     pub level: Level,
     pub useful_prefetch: bool,
+    /// Stall-counter breakdown (binding-constraint attribution):
+    /// wait for an MSHR slot before the miss could start, excess
+    /// latency of the satisfying level over L1, and bandwidth
+    /// queueing beyond the level latency. Segments sum with the
+    /// L1 latency to return_time - access_time.
+    pub mshr_wait: Cycle,
+    pub mshr_category: &'static str,
+    pub level_excess: Cycle,
+    pub bandwidth_excess: Cycle,
+}
+
+impl AccessResult {
+    fn simple(return_time: Cycle, level: Level, useful_prefetch: bool) -> Self {
+        AccessResult { return_time, level, useful_prefetch, mshr_wait: 0,
+            mshr_category: "mshr_capacity", level_excess: 0, bandwidth_excess: 0 }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,43 +76,72 @@ fn stat(name: &str, v: i64) -> (String, i64) {
 /// Reservation order is program order (RIO priority).
 #[derive(Clone, Debug)]
 pub struct WidthResource {
-    slots: Vec<Cycle>,
+    slots: Vec<(Cycle, &'static str)>,
 }
 
 impl WidthResource {
     pub fn new(width: usize) -> Self {
         WidthResource {
-            slots: vec![Cycle::MIN / 4; width.max(1)],
+            slots: vec![(Cycle::MIN / 4, "structural"); width.max(1)],
         }
     }
     pub fn reserve(&mut self, earliest: Cycle) -> Cycle {
-        let (i, &free) = self
+        self.reserve_categorized(earliest, "structural").0
+    }
+    /// Reserve, tagging the slot with the owner's stall category.
+    /// Returns (time, binding category): if a previous owner's
+    /// occupancy bound the reservation, that owner's category is
+    /// the binding constraint (stall-counter attribution).
+    pub fn reserve_categorized(
+        &mut self,
+        earliest: Cycle,
+        owner_category: &'static str,
+    ) -> (Cycle, &'static str) {
+        let (i, &(free, owner)) = self
             .slots
             .iter()
             .enumerate()
-            .min_by_key(|(_, &t)| t)
+            .min_by_key(|(_, &(t, _))| t)
             .unwrap();
         let t = earliest.max(free);
-        self.slots[i] = t + 1;
-        t
+        let binding = if free > earliest { owner } else { owner_category };
+        self.slots[i] = (t + 1, owner_category);
+        (t, binding)
     }
     /// Hold a slot (MSHR / LSQ entry) until `release`. Returns
     /// (start time, slot id). The slot is unavailable to later
     /// reservations until released with its completion time, so
     /// occupancy is exact given completion times.
     pub fn reserve_hold(&mut self, earliest: Cycle) -> (Cycle, usize) {
-        let (i, &free) = self
+        let (t, slot, _) = self.reserve_hold_categorized(earliest, "structural");
+        (t, slot)
+    }
+    /// Hold variant with owner category; also returns the binding
+    /// category if a previous holder's occupancy delayed the start.
+    pub fn reserve_hold_categorized(
+        &mut self,
+        earliest: Cycle,
+        owner_category: &'static str,
+    ) -> (Cycle, usize, &'static str) {
+        let (i, &(free, owner)) = self
             .slots
             .iter()
             .enumerate()
-            .min_by_key(|(_, &t)| t)
+            .min_by_key(|(_, &(t, _))| t)
             .unwrap();
         let t = earliest.max(free);
-        self.slots[i] = Cycle::MAX / 4;
-        (t, i)
+        let binding = if free > earliest { owner } else { owner_category };
+        self.slots[i] = (Cycle::MAX / 4, owner_category);
+        (t, i, binding)
     }
     pub fn release(&mut self, slot: usize, until: Cycle) {
-        self.slots[slot] = until;
+        self.slots[slot].0 = until;
+    }
+    /// Release with the holder's root-cause stall category: a
+    /// later reservation delayed by this slot charges that root
+    /// cause, not the queue where the wait manifested.
+    pub fn release_categorized(&mut self, slot: usize, until: Cycle, cat: &'static str) {
+        self.slots[slot] = (until, cat);
     }
 }
 
@@ -108,6 +153,7 @@ pub struct TokenBucket {
     bytes_per_cycle: i64,
     next_free: Cycle,
     credit: i64, // leftover bytes of the current cycle slot
+    last_owner: &'static str,
 }
 
 impl TokenBucket {
@@ -116,9 +162,24 @@ impl TokenBucket {
             bytes_per_cycle: bytes_per_cycle.max(1),
             next_free: 0,
             credit: 0,
+            last_owner: "cache_bandwidth",
         }
     }
     pub fn transfer(&mut self, earliest: Cycle, bytes: i64) -> Cycle {
+        self.transfer_categorized(earliest, bytes, "cache_bandwidth").0
+    }
+    pub fn transfer_categorized(
+        &mut self,
+        earliest: Cycle,
+        bytes: i64,
+        owner_category: &'static str,
+    ) -> (Cycle, &'static str) {
+        let binding = if self.next_free > earliest {
+            self.last_owner
+        } else {
+            owner_category
+        };
+        self.last_owner = owner_category;
         let start = earliest.max(self.next_free);
         if start > self.next_free {
             self.credit = 0;
@@ -135,7 +196,7 @@ impl TokenBucket {
         }
         let _ = remaining;
         self.next_free = t;
-        t
+        (t, binding)
     }
 }
 
@@ -155,6 +216,25 @@ pub trait Fetch {
     /// Fetch redirect after a misprediction resolved at `at`.
     fn redirect(&mut self, at: Cycle, penalty: Cycle);
     fn stats(&self) -> Stats;
+    /// Stall category this component charges when it binds.
+    fn stall_category(&self) -> &'static str {
+        "fetch_width"
+    }
+    /// fetch_ready plus the binding stall category.
+    fn fetch_ready_detailed(
+        &mut self,
+        rec: &Record,
+        cache: &mut dyn CacheHierarchy,
+        earliest: Cycle,
+    ) -> (Cycle, Option<Level>, &'static str) {
+        let (t, level) = self.fetch_ready(rec, cache, earliest);
+        let cat = match level {
+            Some(Level::L2) => "l1_miss_l2",
+            Some(Level::Dram) => "l2_miss_dram",
+            _ => self.stall_category(),
+        };
+        (t, level, cat)
+    }
 }
 
 pub trait Predictor {
@@ -163,6 +243,9 @@ pub trait Predictor {
     /// architectural outcome from the trace.
     fn predict(&mut self, pc: u64, taken: bool, target: u64) -> bool;
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "branch_mispredict"
+    }
 }
 
 pub trait CacheHierarchy {
@@ -172,6 +255,9 @@ pub trait CacheHierarchy {
     fn prefetch(&mut self, addr: u64, time: Cycle) -> Cycle;
     fn l1_latency(&self) -> Cycle;
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "l1_miss_l2"
+    }
 }
 
 pub trait Prefetcher {
@@ -184,6 +270,9 @@ pub trait Prefetcher {
         cache: &mut dyn CacheHierarchy,
     );
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "prefetch_contention"
+    }
 }
 
 /// Load contract gate input (LSQ hands, timing-model.md §2.7).
@@ -206,6 +295,23 @@ pub struct GateResult {
     /// access needed; result ready = gate_time + forward latency
     /// (already included in gate_time by the component).
     pub fully_covered: bool,
+    /// Forwarding latency included in gate_time when fully
+    /// covered (fixed-latency segment, not contract wait).
+    pub forward_included: Cycle,
+    /// Stall category for the gate wait portion.
+    pub wait_category: &'static str,
+}
+
+impl GateResult {
+    pub fn simple(gate_time: Cycle, walk_steps: i64, fully_covered: bool) -> Self {
+        GateResult {
+            gate_time,
+            walk_steps,
+            fully_covered,
+            forward_included: 0,
+            wait_category: "lsq_contract_wait",
+        }
+    }
 }
 
 pub trait LsqGate {
@@ -222,6 +328,21 @@ pub trait LsqGate {
     fn note_null_store(&mut self, pos: i64, ready: Cycle);
     fn load_gate(&mut self, q: &LoadGateQuery) -> GateResult;
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "lsq_contract_wait"
+    }
+    /// alloc plus binding stall category (capacity pool).
+    fn alloc_detailed(&mut self, is_store: bool, earliest: Cycle) -> (Cycle, &'static str) {
+        (self.alloc(is_store, earliest), "lsq_capacity")
+    }
+    fn note_entry_complete_categorized(
+        &mut self,
+        is_store: bool,
+        complete: Cycle,
+        _cat: &'static str,
+    ) {
+        self.note_entry_complete(is_store, complete)
+    }
 }
 
 pub trait IssueComplex {
@@ -234,12 +355,74 @@ pub trait IssueComplex {
     /// Result latency for an instruction class (cycles issue->ready).
     fn latency(&self, class: u16) -> Cycle;
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "fiber_head_width"
+    }
+    fn reserve_head_detailed(&mut self, lane: u8, earliest: Cycle) -> (Cycle, &'static str) {
+        (self.reserve_head(lane, earliest), "fiber_head_width")
+    }
+    fn reserve_fu_detailed(
+        &mut self,
+        lane: u8,
+        fu: FuClass,
+        earliest: Cycle,
+    ) -> (Cycle, &'static str) {
+        (self.reserve_fu(lane, fu, earliest), "fu_contention")
+    }
+    /// Owner-category variants: the slot records the reserving
+    /// instruction's root-cause stall category, so a later
+    /// reservation delayed by this slot charges that root cause
+    /// (queueing manifestation vs root cause). Sustained width
+    /// bounds propagate their own category through owners whose
+    /// binding stall was the width itself.
+    fn reserve_head_owner(
+        &mut self,
+        lane: u8,
+        earliest: Cycle,
+        _owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        self.reserve_head_detailed(lane, earliest)
+    }
+    fn reserve_fu_owner(
+        &mut self,
+        lane: u8,
+        fu: FuClass,
+        earliest: Cycle,
+        _owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        self.reserve_fu_detailed(lane, fu, earliest)
+    }
+}
+
+/// Remote-read breakdown: port slot time, then fixed latency.
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteDetail {
+    pub ready: Cycle,
+    pub port_time: Cycle,
+    pub latency: Cycle,
+    pub port_category: &'static str,
 }
 
 pub trait Interlane {
     /// Remote hand-0 read: producer ready -> operand ready here.
     fn remote_ready(&mut self, producer_ready: Cycle, earliest: Cycle) -> Cycle;
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "remote_latency"
+    }
+    fn remote_ready_detailed(
+        &mut self,
+        producer_ready: Cycle,
+        earliest: Cycle,
+    ) -> RemoteDetail {
+        let ready = self.remote_ready(producer_ready, earliest);
+        RemoteDetail {
+            ready,
+            port_time: ready,
+            latency: 0,
+            port_category: "remote_ports",
+        }
+    }
 }
 
 pub trait RobCommit {
@@ -249,6 +432,40 @@ pub trait RobCommit {
     fn commit(&mut self, complete: Cycle) -> Cycle;
     fn rob_entries(&self) -> usize;
     fn stats(&self) -> Stats;
+    fn stall_category(&self) -> &'static str {
+        "rob_window"
+    }
+    fn dispatch_detailed(
+        &mut self,
+        earliest: Cycle,
+        rob_free: Option<Cycle>,
+    ) -> (Cycle, &'static str) {
+        let t = self.dispatch(earliest, rob_free);
+        let cat = if rob_free.map_or(false, |f| f >= t && f > earliest) {
+            "rob_window"
+        } else {
+            "dispatch_width"
+        };
+        (t, cat)
+    }
+    fn commit_detailed(&mut self, complete: Cycle) -> (Cycle, &'static str) {
+        (self.commit(complete), "commit_width")
+    }
+    fn dispatch_owner(
+        &mut self,
+        earliest: Cycle,
+        rob_free: Option<Cycle>,
+        _owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        self.dispatch_detailed(earliest, rob_free)
+    }
+    fn commit_owner(
+        &mut self,
+        complete: Cycle,
+        _owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        self.commit_detailed(complete)
+    }
 }
 
 /// The assembled machine: one boxed component per structure.
@@ -481,6 +698,7 @@ struct WidthFetch {
     line_bytes: u64,
     last_line: Option<u64>,
     redirect_floor: Cycle,
+    last_start: Cycle,
     fetched: i64,
     icache_accesses: i64,
     redirects: i64,
@@ -497,6 +715,7 @@ impl WidthFetch {
             line_bytes: p.int("fetch", "line_bytes", 64) as u64,
             last_line: None,
             redirect_floor: 0,
+            last_start: Cycle::MIN / 4,
             fetched: 0,
             icache_accesses: 0,
             redirects: 0,
@@ -514,6 +733,7 @@ impl Fetch for WidthFetch {
         self.fetched += 1;
         let start0 = earliest.max(self.redirect_floor);
         let start = self.insn_res.reserve(start0);
+        self.last_start = start;
         // Byte bandwidth: instruction bytes occupy fetch bandwidth.
         let _ = self.bytes_per_cycle;
         let byte_done = self.byte_bucket.transfer(start, rec.len.max(2) as i64);
@@ -543,6 +763,28 @@ impl Fetch for WidthFetch {
             stat("fetch.icache_accesses", self.icache_accesses),
             stat("fetch.redirects", self.redirects),
         ]
+    }
+    fn fetch_ready_detailed(
+        &mut self,
+        rec: &Record,
+        cache: &mut dyn CacheHierarchy,
+        earliest: Cycle,
+    ) -> (Cycle, Option<Level>, &'static str) {
+        // Redirect binds only the first fetch whose start it
+        // actually pushes out; later fetches are width-bound.
+        let redirect_bound =
+            self.redirect_floor > earliest && self.redirect_floor > self.last_start;
+        let (t, level) = self.fetch_ready(rec, cache, earliest);
+        let cat = if redirect_bound {
+            "branch_mispredict"
+        } else {
+            match level {
+                Some(Level::L2) => "l1_miss_l2",
+                Some(Level::Dram) => "l2_miss_dram",
+                _ => "fetch_width",
+            }
+        };
+        (t, level, cat)
     }
 }
 
@@ -677,11 +919,7 @@ impl FixedLatencyCache {
 impl CacheHierarchy for FixedLatencyCache {
     fn access(&mut self, _kind: AccessKind, _addr: u64, time: Cycle) -> AccessResult {
         self.accesses += 1;
-        AccessResult {
-            return_time: time + self.latency,
-            level: Level::L1,
-            useful_prefetch: false,
-        }
+        AccessResult::simple(time + self.latency, Level::L1, false)
     }
     fn prefetch(&mut self, _addr: u64, time: Cycle) -> Cycle {
         self.prefetches += 1;
@@ -843,23 +1081,51 @@ impl ExactTags {
         // L1 miss: hold an MSHR (demand pool, or the smaller
         // lower-priority prefetch pool) until fill return, then L2,
         // then DRAM. Occupancy is exact given return times.
-        let (t, mshr_slot) = if prefetch {
-            self.prefetch_mshr.reserve_hold(start)
+        // Prefetch-held MSHRs charge demand waits to
+        // prefetch_contention, demand-held to mshr_capacity.
+        let (t, mshr_slot, mshr_cat) = if prefetch {
+            self.prefetch_mshr
+                .reserve_hold_categorized(start, "prefetch_contention")
         } else {
-            self.l1_mshr.reserve_hold(start)
+            self.l1_mshr.reserve_hold_categorized(start, "mshr_capacity")
         };
-        let (return_time, level) = if self.l2.lookup(addr).is_some() {
-            self.l2_hits += 1;
-            let bw_done = self.l2_bw.transfer(t, self.line_bytes as i64);
-            ((t + self.l2_latency).max(bw_done), Level::L2)
-        } else {
-            self.l2_misses += 1;
-            let (t2, l2_slot) = self.l2_mshr.reserve_hold(t);
-            let bw_done = self.dram_bw.transfer(t2, self.line_bytes as i64);
-            let ret = (t2 + self.dram_latency).max(bw_done);
-            self.l2_mshr.release(l2_slot, ret);
-            (ret, Level::Dram)
-        };
+        let mut mshr_wait = t - start;
+        let mut mshr_category = mshr_cat;
+        let (return_time, level, level_excess, bandwidth_excess) =
+            if self.l2.lookup(addr).is_some() {
+                self.l2_hits += 1;
+                let (bw_done, _) =
+                    self.l2_bw.transfer_categorized(t, self.line_bytes as i64, "cache_bandwidth");
+                let latency_return = t + self.l2_latency;
+                (
+                    latency_return.max(bw_done),
+                    Level::L2,
+                    self.l2_latency - self.l1_latency,
+                    (bw_done - latency_return).max(0),
+                )
+            } else {
+                self.l2_misses += 1;
+                let (t2, l2_slot, l2_cat) =
+                    self.l2_mshr.reserve_hold_categorized(t, "mshr_capacity");
+                if t2 > t {
+                    mshr_wait += t2 - t;
+                    if t == start {
+                        mshr_category = l2_cat;
+                    }
+                }
+                let (bw_done, _) = self
+                    .dram_bw
+                    .transfer_categorized(t2, self.line_bytes as i64, "cache_bandwidth");
+                let latency_return = t2 + self.dram_latency;
+                let ret = latency_return.max(bw_done);
+                self.l2_mshr.release(l2_slot, ret);
+                (
+                    ret,
+                    Level::Dram,
+                    self.dram_latency - self.l1_latency,
+                    (bw_done - latency_return).max(0),
+                )
+            };
         if prefetch {
             self.prefetch_mshr.release(mshr_slot, return_time);
         } else {
@@ -870,6 +1136,10 @@ impl ExactTags {
             return_time,
             level,
             useful_prefetch: false,
+            mshr_wait,
+            mshr_category,
+            level_excess,
+            bandwidth_excess,
         }
     }
 }
@@ -886,11 +1156,7 @@ impl CacheHierarchy for ExactTags {
             if was_prefetched {
                 self.prefetch_useful += 1;
             }
-            return AccessResult {
-                return_time: time + self.l1_latency,
-                level: Level::L1,
-                useful_prefetch: was_prefetched,
-            };
+            return AccessResult::simple(time + self.l1_latency, Level::L1, was_prefetched);
         }
         self.l1_misses += 1;
         let r = self.miss_path(addr, time, false);
@@ -900,8 +1166,7 @@ impl CacheHierarchy for ExactTags {
         }
         AccessResult {
             return_time: r.return_time.max(time + self.l1_latency),
-            level: r.level,
-            useful_prefetch: false,
+            ..r
         }
     }
     fn prefetch(&mut self, addr: u64, time: Cycle) -> Cycle {
@@ -1060,11 +1325,7 @@ impl LsqGate for IdealLsq {
     fn note_null_store(&mut self, _pos: i64, _ready: Cycle) {}
     fn load_gate(&mut self, q: &LoadGateQuery) -> GateResult {
         self.gates += 1;
-        GateResult {
-            gate_time: q.addr_ready,
-            walk_steps: 0,
-            fully_covered: false,
-        }
+        GateResult::simple(q.addr_ready, 0, false)
     }
     fn stats(&self) -> Stats {
         vec![stat("lsq.gates", self.gates)]
@@ -1185,25 +1446,39 @@ impl ContractLsq {
 
 impl LsqGate for ContractLsq {
     fn alloc(&mut self, is_store: bool, earliest: Cycle) -> Cycle {
+        self.alloc_detailed(is_store, earliest).0
+    }
+    fn alloc_detailed(&mut self, is_store: bool, earliest: Cycle) -> (Cycle, &'static str) {
         // Occupancy: hold an entry until completion frees it
-        // (note_entry_complete, FIFO order approximation).
+        // (note_entry_complete, FIFO order approximation). Binding
+        // category is the previous holder's root-cause stall.
         if is_store {
-            let (t, slot) = self.sta.reserve_hold(earliest);
+            let (t, slot, cat) =
+                self.sta.reserve_hold_categorized(earliest, "lsq_capacity");
             self.sta_pending.push_back(slot);
-            t
+            (t, cat)
         } else {
-            let (t, slot) = self.lda.reserve_hold(earliest);
+            let (t, slot, cat) =
+                self.lda.reserve_hold_categorized(earliest, "lsq_capacity");
             self.lda_pending.push_back(slot);
-            t
+            (t, cat)
         }
     }
     fn note_entry_complete(&mut self, is_store: bool, complete: Cycle) {
+        self.note_entry_complete_categorized(is_store, complete, "lsq_capacity")
+    }
+    fn note_entry_complete_categorized(
+        &mut self,
+        is_store: bool,
+        complete: Cycle,
+        cat: &'static str,
+    ) {
         if is_store {
             if let Some(slot) = self.sta_pending.pop_front() {
-                self.sta.release(slot, complete);
+                self.sta.release_categorized(slot, complete, cat);
             }
         } else if let Some(slot) = self.lda_pending.pop_front() {
-            self.lda.release(slot, complete);
+            self.lda.release_categorized(slot, complete, cat);
         }
     }
     fn note_store_phase(&mut self, pos: i64, hand: u32, ea: u64, size: i64, ready: Cycle) {
@@ -1243,11 +1518,7 @@ impl LsqGate for ContractLsq {
         let mode = q.mode.clamp(0, 3);
         self.gates[mode as usize] += 1;
         match mode {
-            0 => GateResult {
-                gate_time: q.addr_ready,
-                walk_steps: 0,
-                fully_covered: false,
-            },
+            0 => GateResult::simple(q.addr_ready, 0, false),
             1 => {
                 // Unknown: wait until STA drain reaches the anchor —
                 // every store at position <= anchor committed.
@@ -1256,11 +1527,7 @@ impl LsqGate for ContractLsq {
                 // no commit recorded; their STA-ready time is in
                 // the same structure via note_store_phase below.
                 let gate = q.addr_ready.max(self.drain.query(q.anchor));
-                GateResult {
-                    gate_time: gate,
-                    walk_steps: 0,
-                    fully_covered: false,
-                }
+                GateResult::simple(gate, 0, false)
             }
             2 => {
                 // Guaranteed: compare exactly the named store
@@ -1277,24 +1544,18 @@ impl LsqGate for ContractLsq {
                         }
                         if full {
                             self.forwarded += 1;
-                            GateResult {
-                                gate_time: gate + self.forward_latency,
-                                walk_steps: 0,
-                                fully_covered: true,
-                            }
+                            let mut g = GateResult::simple(
+                                gate + self.forward_latency,
+                                0,
+                                true,
+                            );
+                            g.forward_included = self.forward_latency;
+                            g
                         } else {
-                            GateResult {
-                                gate_time: gate,
-                                walk_steps: 0,
-                                fully_covered: false,
-                            }
+                            GateResult::simple(gate, 0, false)
                         }
                     }
-                    _ => GateResult {
-                        gate_time: q.addr_ready,
-                        walk_steps: 0,
-                        fully_covered: false,
-                    },
+                    _ => GateResult::simple(q.addr_ready, 0, false),
                 }
             }
             _ => {
@@ -1345,11 +1606,11 @@ impl LsqGate for ContractLsq {
                     self.forwarded += 1;
                     gate += self.forward_latency;
                 }
-                GateResult {
-                    gate_time: gate,
-                    walk_steps: steps,
-                    fully_covered: covered,
+                let mut g = GateResult::simple(gate, steps, covered);
+                if covered {
+                    g.forward_included = self.forward_latency;
                 }
+                g
             }
         }
     }
@@ -1456,7 +1717,43 @@ impl IssueComplex for FiberHeads {
     }
     fn charge_replay(&mut self, lane: u8, at: Cycle) {
         self.replay_wasted += 1;
-        let _ = self.heads[(lane as usize).min(7)].reserve(at);
+        // Wasted slot owned by replay: if it binds a later head
+        // reservation, that delay charges to replay_waste.
+        let _ = self.heads[(lane as usize).min(7)]
+            .reserve_categorized(at, "replay_waste");
+    }
+    fn reserve_head_detailed(&mut self, lane: u8, earliest: Cycle) -> (Cycle, &'static str) {
+        self.head_issues += 1;
+        self.heads[(lane as usize).min(7)]
+            .reserve_categorized(earliest, "fiber_head_width")
+    }
+    fn reserve_fu_detailed(
+        &mut self,
+        lane: u8,
+        fu: FuClass,
+        earliest: Cycle,
+    ) -> (Cycle, &'static str) {
+        self.fus[(lane as usize).min(7)][fu_index(fu)]
+            .reserve_categorized(earliest, "fu_contention")
+    }
+    fn reserve_head_owner(
+        &mut self,
+        lane: u8,
+        earliest: Cycle,
+        owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        self.head_issues += 1;
+        self.heads[(lane as usize).min(7)].reserve_categorized(earliest, owner_cat)
+    }
+    fn reserve_fu_owner(
+        &mut self,
+        lane: u8,
+        fu: FuClass,
+        earliest: Cycle,
+        owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        self.fus[(lane as usize).min(7)][fu_index(fu)]
+            .reserve_categorized(earliest, owner_cat)
     }
     fn latency(&self, class: u16) -> Cycle {
         self.lat.of(class)
@@ -1532,9 +1829,24 @@ impl LatencyPorts {
 }
 impl Interlane for LatencyPorts {
     fn remote_ready(&mut self, producer_ready: Cycle, earliest: Cycle) -> Cycle {
+        self.remote_ready_detailed(producer_ready, earliest).ready
+    }
+    fn remote_ready_detailed(
+        &mut self,
+        producer_ready: Cycle,
+        earliest: Cycle,
+    ) -> RemoteDetail {
         self.remote_reads += 1;
-        let slot = self.ports.reserve(earliest.max(producer_ready));
-        slot.max(producer_ready) + self.latency
+        let (slot, port_category) = self
+            .ports
+            .reserve_categorized(earliest.max(producer_ready), "remote_ports");
+        let port_time = slot.max(producer_ready);
+        RemoteDetail {
+            ready: port_time + self.latency,
+            port_time,
+            latency: self.latency,
+            port_category,
+        }
     }
     fn stats(&self) -> Stats {
         vec![stat("interlane.remote_reads", self.remote_reads)]
@@ -1582,15 +1894,56 @@ impl WindowRob {
 }
 impl RobCommit for WindowRob {
     fn dispatch(&mut self, earliest: Cycle, rob_free: Option<Cycle>) -> Cycle {
+        self.dispatch_detailed(earliest, rob_free).0
+    }
+    fn dispatch_detailed(
+        &mut self,
+        earliest: Cycle,
+        rob_free: Option<Cycle>,
+    ) -> (Cycle, &'static str) {
         let e = match rob_free {
             Some(f) => earliest.max(f),
             None => earliest,
         };
-        self.dispatch_res.reserve(e)
+        let (t, cat) = self
+            .dispatch_res
+            .reserve_categorized(e, "dispatch_width");
+        if t == e && rob_free.map_or(false, |f| f > earliest && f == t) {
+            (t, "rob_window")
+        } else {
+            (t, cat)
+        }
     }
     fn commit(&mut self, complete: Cycle) -> Cycle {
+        self.commit_detailed(complete).0
+    }
+    fn commit_detailed(&mut self, complete: Cycle) -> (Cycle, &'static str) {
+        self.commit_owner(complete, "commit_width")
+    }
+    fn dispatch_owner(
+        &mut self,
+        earliest: Cycle,
+        rob_free: Option<Cycle>,
+        owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
+        let e = match rob_free {
+            Some(f) => earliest.max(f),
+            None => earliest,
+        };
+        let (t, cat) = self.dispatch_res.reserve_categorized(e, owner_cat);
+        if t == e && rob_free.map_or(false, |f| f > earliest && f == t) {
+            (t, "rob_window")
+        } else {
+            (t, cat)
+        }
+    }
+    fn commit_owner(
+        &mut self,
+        complete: Cycle,
+        owner_cat: &'static str,
+    ) -> (Cycle, &'static str) {
         self.commits += 1;
-        self.commit_res.reserve(complete)
+        self.commit_res.reserve_categorized(complete, owner_cat)
     }
     fn rob_entries(&self) -> usize {
         self.entries
