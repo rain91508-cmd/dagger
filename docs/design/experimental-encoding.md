@@ -1,7 +1,8 @@
 # Experimental Encoding — 128-bit Upper-Boundary Format
 
 Status: experimental design + Sail/compiler support +
-endpoint measurement (section 12), December 2026.
+endpoint measurement (section 12) and attribution
+sweep (section 13), December 2026.
 Companion to `isa-encoding.md` (the current ISA, spec of
 record) and `timing-model.md` (measurement). This note pins a
 wide fixed 128-bit encoding whose only job is to find the
@@ -548,7 +549,7 @@ Knob status in the compiler (honesty rule, §7.5):
 | stream | real: region stream cap, effectively min(stream, 29) (LDESC bound, §4) |
 | result | real: load-result distance bound |
 | dep, link, offset | real: descriptor field bounds in planning/checking |
-| dest | emission-only: encoder/Sail validation; allocator does not exploit spec or fiber+spec destinations (frame SP adjust falls back to hand+SETSP at dest=0) |
+| dest | emission-only: encoder/Sail validation; allocator does not exploit spec or fiber+spec destinations beyond SP (frame SP adjust is spec-SP form at every dest value, §13.1) |
 | remotewrite | emission-only: assemblable/validated, never emitted; OFF at the endpoint |
 | loadwin, storewin, descwin | emission-only: descriptor capacities; allocator live-entry counts stay inside current capacities, endpoint only raises them |
 | mailbox | not yet exploited: parsed/validated, but the ABI still uses 8 slots in call/frame lowering and crt0 priming |
@@ -691,6 +692,9 @@ overstates the restriction price and control−current is not
 a clean wide-format residue. The headline delta remains
 endpoint−current; the control point is usable for ablation
 only after its codegen gap is understood (§12.4).
+[Superseded by §13.1: the gap was the dest=0 spec-SP
+artifact, fixed; post-fix control is 87,800/14,000 and
+control−current is a favourable wide-format residue.]
 
 ### 12.3 Knob utilisation and honesty (§7.5)
 
@@ -761,3 +765,199 @@ Attribution sweep, in order:
 6. Fetch byte-cap frontier per program (32 B/cycle point
    above) to turn the winning restriction set into an
    encoding-width budget.
+
+## 13. Attribution sweep
+
+One-knob re-imposition from the endpoint (§7 step 3),
+December 2026, plus the named interaction pairs (§7
+step 4). Method as §12: same corpus, same profiles,
+contract checking on, stdout/exit identical in every
+variant; two larger private-scratch programs (CM, DH
+below) run the same points. Percentages are total-cycle
+change against the 2-lane endpoint unless stated; ideal
+and dynamic-count deltas are noted where they carry the
+mechanism. Endpoint reference: corpus 87,268 cycles /
+13,811 ideal, CM 1,068,692 / 507,953, DH 417,612 /
+93,199.
+
+### 13.1 Control point: the dest artifact, fixed
+
+The §12.2 control anomaly (fib ideal 23,435 against
+12,620 current) was one mechanism, not general codegen
+quality. `dest=0` forbade every spec destination, but
+the current ISA has the `addsp` spec-SP form; frame
+lowering therefore fell back to addi-to-scratch-hand +
+SETSP, whose `sys_latency` 8 serialises every call
+chain (fib ideal 23,435 against 10,008). The control
+point was pricing a lowering artifact the current ISA
+does not have.
+
+Fix: `dest=0` now admits `dst_mode=4`, spec=SP only —
+in Sail validation (`valid_xdst`), in the encoder
+destination check, and frame lowering always emits the
+spec-SP stack adjust. Spec destinations beyond SP
+(LR/fiber/TLS, fiber+spec) still require `dest=1`.
+Re-measured post-fix, the control point is exactly the
+pre-fix `ctrl_dest1` point on every program:
+
+| program | control (post-fix) | current 2-lane | endpoint 2-lane |
+|---|---|---|---|
+| corpus total | 87,800 / 14,000 | 88,647 / 16,955 | 87,268 / 13,811 |
+| fib | 66,245 / 10,008 | 66,871 / 12,620 | 66,249 / 10,008 |
+| CM | 1,169,989 / 471,912 | 1,171,151 / 664,064 | 1,068,692 / 507,953 |
+| DH | 422,416 / 93,199 | 422,700 / 103,782 | 417,612 / 93,199 |
+
+Control−current is now a clean wide-format residue and
+it is favourable: corpus −847 cycles / −2,955 ideal,
+CM −1,162 / −192,152 ideal, DH −284 / −10,583 ideal.
+The wide format alone (placement freedom, three full
+sources, wide immediates) buys almost no total cycles
+at this machine width but a large ideal-bound gain,
+absorbed by width/head limits as in §12.2. One
+inversion is worth recording: CM control ideal
+(471,912) is better than endpoint ideal (507,953) —
+endpoint allocator choices lengthen load chains — while
+width-bound total cycles still favour the endpoint by
+9.5%. Ideal and total rank these points oppositely;
+neither alone is the restriction price.
+
+The corrected `dest` price follows: post-fix `dest=0`
+from the endpoint is exactly the endpoint on corpus,
+CM, and DH (0 cycles, 0 ideal, identical dynamic
+counts). The pre-fix readings (CM +0.98%, DH +1.83%,
+corpus +16.37% fib-driven) were the artifact above.
+What `dest=0` now prices is spec destinations beyond
+SP, and the allocator emits none (§11), so that price
+is unmeasured, not zero in principle — but the SP form
+the current ISA already has is not a restriction at
+all and must not be charged as one.
+
+### 13.2 Ranked per-knob prices
+
+Re-imposing one knob from the endpoint toward its
+current value, ranked by CM total-cycle price:
+
+| re-imposition | CM | DH | corpus | notes |
+|---|---|---|---|---|
+| remote 2→1 (any-hand → hand-0 only) | +5.45% | +0.97% | +0.92% | CM ideal −8.5% (export copies break chains) but dynamic +2.39%, width-charged; remote=1 CM total is worse than the 1-lane endpoint |
+| hands 32→16 | +4.22% | +0.01% | +1.13% | CM dynamic +7.10%, ideal +1.61% |
+| lanes 2→1 (endpoint) | +4.65% | +3.21% | — | ideal −7.03% CM / +30.97% DH; remote=0 equals exp1 exactly on every program |
+| hands 32→24 | +0.17% | 0 (identical) | abi only | saturation ≈24 hands |
+| dest 1→0 (post-fix) | 0 | 0 | 0 | §13.1; spec-beyond-SP unemitted |
+| reach 128→32 | 0 | 0 | 0 | exactly 0 everywhere (§13.3) |
+| fibers 64→32, alias 64→16, stream 31→7, result/loadwin →96, mailbox 32→8, dep/link 255→63, offset →256 | 0 | 0 | 0 | exactly 0; ELF diffs are SP-immediate-only, utilisation below current limits |
+
+Two knobs carry essentially the whole measured
+restriction price: any-hand remote read and the hand
+pool. Everything else the current encoding restricts
+is, at measured scale, either already sufficient
+(fibers/alias/stream/result/loadwin/mailbox/dep/link/
+offset utilisation sits below current limits — the
+§12.3 "unmeasured" verdict resolves to "not binding",
+not merely unexploited) or priced at zero for a
+structural reason (§13.3, reach).
+
+Remote is the subtle one: hand-0-only export copies
+*improve* the CM ideal bound by 8.5% (copies break
+dependency chains) while adding 2.39% dynamic
+instructions, and at base-v1 width the instruction
+count is what total cycles charge. Any-hand remote is
+therefore a width-relief mechanism first and a latency
+mechanism second; on a wider machine its price would
+fall toward the ideal-bound reading, and could invert.
+Hands are the opposite shape: 32→16 costs CM 7.10%
+more dynamic instructions (value retention lost,
+recompute/spill traffic) for only 1.61% ideal, and
+32→24 is nearly free everywhere — the pool saturates
+at about 24 hands, so the priced step is 16→24, not
+24→32. DH barely prices hands at all (+0.01% at 16):
+its live-value count fits the current pool.
+
+Lanes price as expected and validate the harness:
+remote=0 reproduces the 1-lane endpoint exactly on
+every program, and the 2→1 total price (+4.65% CM,
++3.21% DH) sits well below the DH ideal price
+(+30.97%) — the second lane's dataflow gain is mostly
+absorbed by width, CM's ideal even improving at one
+lane. Lanes >2 remain unmeasured (§12.2: the allocator
+accepts no wider partition on this corpus).
+
+### 13.3 Reach: free, because hands buy agreement
+
+Reach 128→32 is exactly zero on every program (one
+cluster variant showed CM −172 dynamic instructions of
+allocator noise, no cycle movement). Endpoint trace
+utilisation explains why: maximum source distance is
+7 — the mailbox slot — free-hand maximum distance is
+2, mean distance 0.078, and 93.5% of sources are
+distance 0. The allocator spreads values across hands
+to reach own-hand distance-0 establishment agreement;
+reach is only an expiry bound on values it never
+intends to read late, and there is no packing objective
+that would trade hand occupancy for distance. Hands
+buy agreement, not distance, so the hands×reach
+frontier is hands-only: hands=16 × reach=32 equals
+hands=16 exactly, and hands=24 × reach=64 sits within
++0.12% cycles of the endpoint on every program.
+
+This bounds a compiler change, recorded as future work
+and not implemented: a packing allocator that reuses
+hands at distance >0 instead of spreading for
+distance-0 agreement could recover at most the
+hands=16 price — ceiling CM −4.1% cycles — and only
+then would reach above 32 acquire a price. Until that
+allocator exists, reach 32 is free to keep and larger
+reach buys nothing; pricing reach today prices the
+allocator's agreement strategy, exactly the §7.5
+honesty trap.
+
+### 13.4 Interactions and remote write
+
+- hands=16 × remote=1: CM +9.48% against a singles
+  sum of ≈+9.67% — subadditive, as §7.4 predicts
+  (the restrictions partly substitute), but the pair
+  still erases essentially the whole endpoint gain,
+  landing at ≈current-2-lane CM total. DH +1.15%.
+  The two priced knobs together are the encoding tax;
+  neither alone is.
+- hands=16 × reach=32: exactly hands=16 (§13.3).
+- Remote write ON (`remotewrite=1`): the knob exists
+  in Sail and MC and is never emitted by the
+  allocator; measured exactly the endpoint. The
+  residual-value bound is the `remote_latency` stall
+  share it could at most remove — CM 0.19%, DH 3.0%
+  of total cycles — with expected value ≈0 under the
+  §5.3 placement-symmetry argument. The prior is
+  confirmed at measured scale: remote write stays OFF
+  and unpriced, its broadcast/FU-specialisation/
+  memory-affinity residue below measurement.
+
+### 13.5 Encoding-width budget and recommendation
+
+Fetch density (§12.3): the knee is ≈8 B/instruction at
+4-wide fetch (32 B/cycle nearly free on fib; cliff
+between 32 and 16 B/cycle). Against that budget, the
+sweep says where encoding bits earn: the priced knobs
+are hand identity (pool to ≈24), the remote hand
+field (any-hand read), and the spec-SP destination
+form the current ISA already spells. Spend bits on
+hand id and the remote hand field before reach,
+fibers, or window depths: reach 32 is already free to
+keep and larger reach buys nothing without the packing
+allocator (§13.3); fibers/alias/stream/result/loadwin/
+mailbox/dep/link/offset current limits are sufficient
+at measured scale and widening their fields buys
+nothing measurable.
+
+Recommendation only — no ISA change is made or implied
+by this section. Candidates for a current-encoding
+revision discussion, in price order: (1) hands 16→24
+(saturation point; 32 buys +0.17% CM at most beyond
+it); (2) remote any-hand read, or a subset form if the
+hand field is too wide at the density knee — noting
+its price is width-dependent and falls on wider
+machines (§13.2); (3) keep reach 32. Everything else:
+current limits stand. The open compiler items are the
+packing allocator (§13.3, bounded CM −4.1% at
+hands=16) and lanes >2 measurement on a program whose
+allocator accepts wider partitions.

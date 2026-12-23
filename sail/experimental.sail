@@ -125,7 +125,11 @@ function valid_xdst(dst_mode : int, dst_hand : int,
             & (dst_lane == place_lane | lim_remotewrite == 1)
             & (lim_dest == 1 | not_bool(dst_lane_valid)))
   else if dst_mode == 4 | dst_mode == 5 then
-    lim_dest == 1 & not_bool(dst_lane_valid)
+    /* lim_dest = 0 still admits dst_mode 4 spec SP: the current
+       ISA has the addsp spec-SP form, so forbidding it would
+       price a lowering artifact, not a destination limit. */
+    (lim_dest == 1 | (dst_mode == 4 & dst_hand == 1))
+    & not_bool(dst_lane_valid)
     & (dst_hand == 0 | dst_hand == 1 | dst_hand == 2
        | dst_hand == 4)
   else false
