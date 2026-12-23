@@ -110,3 +110,12 @@ where a mechanism beats the ideal bound (guaranteed forwarding
 vs L1 latency). Categories are where drain manifests under the
 binding constraint, not relaxation value: price a structure by
 profile-delta sensitivity, not by its stall share alone.
+
+Promote latency is a pipeline stage, not a steady-state stall:
+steady-state dispatch+promote binding inherits the dispatch
+root cause (fetch/dispatch width or occupancy); `promote_latency`
+is charged only on refill episodes (first non-descriptor
+dispatch after mispredict redirect or trap/serialization, or
+into an empty window), as a reserved split of that
+instruction's excess. See timing-model.md stall-counter section
+for the precise episode definition.

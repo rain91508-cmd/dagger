@@ -68,6 +68,26 @@ impl Tag {
 /// under ideal latency produces no excess advance. Categories
 /// therefore sum exactly to total - ideal, with
 /// `interaction_overlap` retained at zero for schema stability.
+///
+/// Promote latency is a pipeline stage, not a steady-state stall
+/// (user correction 2026-12-22): dispatch -> head-eligible latency
+/// is overlapped whenever the window is fed, and when it binds in
+/// steady state the root cause is front-end supply, so the excess
+/// inherits the dispatch root-cause category (fetch/dispatch width
+/// or occupancy inheritance). `promote_latency` is charged only
+/// for a refill episode: the first non-descriptor instruction
+/// dispatched after a mispredict redirect or trap/serialization,
+/// or dispatched into an empty window (no prior uncommitted
+/// instruction and last commit at or before dispatch; cold start
+/// included, and window-empty subsumes fiber-empty). A fiber
+/// empty while the window is non-empty is steady-state head
+/// activation overlapped by other fibers and inherits. The
+/// episode is consumed by that first dispatch whether promote
+/// binds or is hidden under operands; when it binds, up to
+/// `promote_latency` cycles of that instruction's excess are
+/// reserved to `promote_latency` and the remainder keeps the
+/// primary binding category (e.g. branch redirect penalty), so
+/// the stage is neither swallowed nor double-counted.
 #[derive(Clone, Debug, Default)]
 pub struct StallReport {
     pub ideal_cycles: i64,
@@ -276,6 +296,9 @@ struct State {
     commit_node: usize,
     stall_cat: &'static str,
     stall_mag: Cycle,
+    /// Refill-episode promote cycles reserved out of this
+    /// instruction's excess at commit (see StallReport docs).
+    promote_reserve: Cycle,
 }
 
 impl Default for State {
@@ -299,6 +322,7 @@ impl Default for State {
             commit_node: 0,
             stall_cat: "structural_other",
             stall_mag: 0,
+            promote_reserve: 0,
         }
     }
 }
@@ -399,6 +423,10 @@ pub fn run_with_options(
         *stats.entry(k.to_string()).or_insert(0) += d;
     };
     let mut pending_branch_tag = false;
+    // Refill episode pending: cold start is an empty window.
+    // Set by mispredict redirect / trap; consumed by the first
+    // non-descriptor dispatch after the event.
+    let mut refill_pending = true;
     let mut prev_dispatch: Cycle = 0;
     let mut graph = PathGraph::new(false); // net attribution: no node graph needed
     let mut prev_fetch_node: Option<usize> = None;
@@ -508,7 +536,26 @@ pub fn run_with_options(
                         } else {
                             st[seq].stall_cat
                         };
-                        *stall_totals.entry(cat.to_string()).or_insert(0) += excess;
+                        // Refill promote reserve: split up to
+                        // promote_latency cycles of this
+                        // instruction's own excess (only when it
+                        // bound commit) to promote_latency; the
+                        // remainder keeps the primary category.
+                        let mut remainder = excess;
+                        if excess > 0 && complete > last_commit {
+                            let reserved =
+                                st[seq].promote_reserve.min(excess);
+                            if reserved > 0 {
+                                *stall_totals
+                                    .entry("promote_latency".to_string())
+                                    .or_insert(0) += reserved;
+                                remainder -= reserved;
+                            }
+                        }
+                        if remainder != 0 {
+                            *stall_totals.entry(cat.to_string()).or_insert(0) +=
+                                remainder;
+                        }
                         if complete > last_commit {
                             prev_commit_stall_cat = st[seq].stall_cat;
                         }
@@ -560,6 +607,7 @@ pub fn run_with_options(
                 }
                 cls::EVENT_TRAP => {
                     bump(&mut stats, "core.trap_events", 1);
+                    refill_pending = true;
                 }
                 _ => {}
             }
@@ -692,6 +740,30 @@ pub fn run_with_options(
         }
         st[seq].dispatch = dispatch;
         prev_dispatch = dispatch;
+        // Dispatch root cause for promote inheritance: occupancy
+        // category when dispatch was occupancy-bound, fetch stall
+        // category when fetch-bound, else dispatch width; a
+        // dispatch-queue wait inherits the slot owner's category.
+        let dispatch_root_cat = if dispatch > dispatch_earliest {
+            dispatch_cat
+        } else {
+            dispatch_owner
+        };
+        // Refill candidate: pending redirect/trap episode, or
+        // window empty at dispatch (all prior instructions
+        // committed, last commit not after this dispatch).
+        // Descriptors do not consume the episode.
+        let window_empty = ordinal == commit_ptr
+            && (ordinal == 0 || last_commit <= dispatch);
+        let promote_refill = (refill_pending || window_empty) && !is_desc;
+        if promote_refill {
+            refill_pending = false;
+            if stall_counters {
+                bump(&mut stats, "core.promote_refill_candidates", 1);
+            }
+        } else if window_empty && is_desc {
+            refill_pending = true;
+        }
         let dispatch_node = if dispatch > dispatch_earliest {
             let earliest_node =
                 graph.add(dispatch_earliest, Some(dispatch_cand.node), dispatch_cand.cat);
@@ -733,15 +805,27 @@ pub fn run_with_options(
                 let penalty = comp.core.mispredict_penalty + drain.max(0);
                 comp.fetch.redirect(dispatch, penalty);
                 pending_branch_tag = true;
+                refill_pending = true;
                 bump(&mut stats, "core.mispredict_penalty_cycles", penalty);
             }
+        }
+
+        if rec.flags & F_TRAP != 0 {
+            // Trap/serialization: next dispatch refills.
+            refill_pending = true;
         }
 
         // ---- producer constraints ----
         let fiber_pred = fiber_last.get(&(rec.lane, rec.fiber)).copied();
         let mut is_follower = false;
         let mut earliest = dispatch + comp.core.promote_latency;
-        let mut earliest_cand = Cand::stall(earliest, dispatch_node, "promote_latency");
+        // Promote-bound earliest carries the dispatch root cause:
+        // steady-state excess inherits front-end supply, and
+        // head/FU slot-owner inheritance never spreads a promote
+        // category to queued instructions. Refill promote is
+        // charged via promote_reserve at commit instead.
+        let mut earliest_cand =
+            Cand::stall(earliest, dispatch_node, dispatch_root_cat);
         let mut spec_load: Option<usize> = None;
         let mut spec_depth = 0i64;
         for s in 0..(rec.nsrc as usize).min(4) {
@@ -917,14 +1001,43 @@ pub fn run_with_options(
         if stall_counters {
             if issue > earliest {
                 consider_stall(&mut st[seq], issue_cat, issue - earliest);
-            } else if earliest_cand.cat == "promote_latency"
+            } else if earliest_cand.cat == dispatch_root_cat
                 && comp.core.promote_latency > 0
             {
-                consider_stall(
-                    &mut st[seq],
-                    "promote_latency",
-                    comp.core.promote_latency,
-                );
+                // Dispatch + promote bound issue (operand/chain
+                // candidates carry isa.* categories and win ties,
+                // so root-cause category here means promote was
+                // the binding constraint). Descriptors issue at
+                // dispatch: no promote stage, but their excess
+                // still inherits the dispatch root cause rather
+                // than the default category.
+                if is_desc {
+                    consider_stall(
+                        &mut st[seq],
+                        dispatch_root_cat,
+                        comp.core.promote_latency,
+                    );
+                } else {
+                    bump(&mut stats, "core.promote_binding", 1);
+                    if promote_refill {
+                        st[seq].promote_reserve =
+                            comp.core.promote_latency;
+                        bump(
+                            &mut stats,
+                            "core.promote_refill_charged",
+                            1,
+                        );
+                    } else {
+                        bump(&mut stats, "core.promote_inherited", 1);
+                    }
+                    // Name the primary category for any excess
+                    // beyond the reserved promote cycles.
+                    consider_stall(
+                        &mut st[seq],
+                        dispatch_root_cat,
+                        comp.core.promote_latency,
+                    );
+                }
             }
         }
         st[seq].tag = tag;

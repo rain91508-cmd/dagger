@@ -661,9 +661,10 @@ acceptance-gate fix (§6.4).
 ## Stall counters vs ideal machine (2026-12-22, user rulings)
 
 Implemented in `timing/` (`--stall-counters`, text + JSON;
-`timing/tests/stall_counters.rs`, 9 analytic gates exact: pure
+`timing/tests/stall_counters.rs`, 11 analytic gates exact: pure
 chain all-ideal, head-width, L1 hit, DRAM miss + replay, L2 hit,
-mispredict, MSHR capacity, remote latency, contract unknown).
+mispredict, MSHR capacity, remote latency, contract unknown,
+steady-state promote inheritance, post-mispredict refill promote).
 Existing microbench suite unchanged; benchmark cycle totals
 identical to stage 2 (attribution only, no timing change).
 
@@ -696,7 +697,26 @@ queueing waits root-cause to the blocking predecessor's
 category (slot-owner inheritance in width/MSHR/LSQ resources,
 backlog-drain inheritance at commit). Overlap nets out by
 construction: categories sum exactly to total - ideal
-(interaction_overlap reported at zero). Negative values occur
+(interaction_overlap reported at zero). Promote latency is a
+pipeline stage, not a steady-state stall (user correction
+2026-12-22): when dispatch+promote binds in steady state the
+excess inherits the dispatch root cause (fetch/dispatch width or
+occupancy inheritance), because the root cause is front-end
+supply. `promote_latency` is charged only for a refill episode —
+the first non-descriptor instruction dispatched after a
+mispredict redirect or trap/serialization, or dispatched into
+an empty window (no prior uncommitted instruction, last commit
+at or before dispatch; cold start included, window-empty
+subsumes fiber-empty; a fiber empty while the window is
+non-empty is steady-state head activation and inherits). The
+episode is consumed by that first dispatch whether promote
+binds or is hidden under operands; when it binds, up to
+promote_latency cycles of its excess are reserved to
+`promote_latency`, remainder keeping the primary category
+(e.g. branch redirect penalty), so the stage is neither
+swallowed nor double-counted. Head/FU slot owners carry the
+dispatch root cause, never promote, so queueing inheritance
+cannot spread promote through steady state. Negative values occur
 where a mechanism beats the ideal bound (guaranteed forwarding
 vs L1 latency). Replay waste charges cycles only when wasted
 slots bind other instructions; re-execution latency itself
@@ -710,10 +730,10 @@ Private benchmarks, dagger-base-v1, whole-program traces
 
 | trace | total | ideal (ISA-bound share) | top drain categories |
 |---|---:|---:|---|
-| CoreMark 1L | 1,159,726 | 681,864 (58.8%) | dispatch 147,079; fetch 105,507; promote 77,892; head 73,595; branch 40,185 |
-| CoreMark 2L | 1,172,455 | 664,064 (56.6%) | dispatch 143,293; fetch 115,281; promote 88,160; head 79,466; branch 41,205 |
-| Dhrystone 1L | 432,543 | 132,878 (30.7%) | dispatch 89,290; head 79,786; fetch 57,256; promote 45,284 |
-| Dhrystone 2L | 423,082 | 103,782 (24.5%) | dispatch 89,474; head 76,235; fetch 66,637; promote 45,221 |
+| CoreMark 1L | 1,159,726 | 681,864 (58.8%) | dispatch 198,479; fetch 121,387; head 80,789; branch 38,398; promote 4,911 |
+| CoreMark 2L | 1,172,455 | 664,064 (56.6%) | dispatch 200,806; fetch 134,598; head 87,460; branch 39,392; promote 4,863 |
+| Dhrystone 1L | 432,543 | 132,878 (30.7%) | dispatch 119,440; head 81,789; fetch 65,452; branch 9,191; promote 579 |
+| Dhrystone 2L | 423,082 | 103,782 (24.5%) | dispatch 120,563; head 78,585; fetch 74,144; remote 11,812; branch 11,181; promote 565 |
 
 Ideal breakdown: CoreMark int chain ~423k (36%), load-L1 chain
 188-203k (16-17%), descriptor phase ~47-51k (4%); Dhrystone int
@@ -722,6 +742,15 @@ improvement surface is integer dependency chains first, then
 load-latency chains, then descriptor/phase serialization.
 Contract wait ~0, DRAM miss 1.3-2.4%, branch 1.7-3.5%, remote
 latency 0.4% (CoreMark 2L) / 2.8% (Dhrystone 2L), replay ~0.
+
+Promote correction effect (attribution only, totals/ideal
+unchanged): promote 77,892 -> 4,911 (CoreMark 1L), 88,160 ->
+4,863 (2L), 45,284 -> 579 (Dhrystone 1L), 45,221 -> 565 (2L);
+the cycles moved mainly to dispatch width, then fetch width
+and fiber-head width — the front-end supply root cause.
+Remaining promote is refill-episode stage latency (mispredict
+redirects 6,894/6,618 CoreMark, 1,340/1,329 Dhrystone; reserve
+split capped by each refill instruction's excess).
 
 Reading with sensitivity: drain manifests mostly in
 front-end/issue structural categories, but relaxing them

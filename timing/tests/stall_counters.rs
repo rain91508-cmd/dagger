@@ -391,3 +391,64 @@ fn contract_unknown_wait_stall() {
     assert_eq!(r.stall.as_ref().unwrap().ideal_cycles, 7);
     assert_eq!(stall(&r, "lsq_contract_wait"), 4);
 }
+
+#[test]
+fn steady_state_promote_inherits_dispatch_width() {
+    // Promote is a pipeline stage (user correction 2026-12-22):
+    // steady-state dispatch+promote binding inherits the dispatch
+    // root cause; only the cold-start refill episode charges
+    // promote_latency. 8 independent heads, dispatch width 1,
+    // promote 1: dispatch 0..7, issue dispatch+1, complete
+    // dispatch+2, total 10, ideal 2. Excess 8 = promote 1 (first
+    // dispatch into empty window) + dispatch_width 7 (steady
+    // state: window non-empty, last commit after dispatch).
+    let mut recs = Vec::new();
+    for i in 0..8u64 {
+        let mut r = rec(i, cls::RR32, 0, i as u8);
+        dst_fiber(&mut r);
+        recs.push(r);
+    }
+    let r = run_stall(
+        recs,
+        "[core]\npromote_latency = 1\n[rob]\nimpl = \"window\"\ndispatch_width = 1\ncommit_width = 8\nrob_entries = 192\n",
+    );
+    assert_eq!(r.cycles, 10, "{r:?}");
+    assert_eq!(r.stall.as_ref().unwrap().ideal_cycles, 2);
+    assert_eq!(stall(&r, "promote_latency"), 1);
+    assert_eq!(stall(&r, "dispatch_width"), 7);
+    assert_eq!(r.stats["core.promote_binding"], 8);
+    assert_eq!(r.stats["core.promote_refill_charged"], 1);
+    assert_eq!(r.stats["core.promote_inherited"], 7);
+}
+
+#[test]
+fn post_mispredict_refill_charges_promote() {
+    // Taken branch + 4 independent, static-not-taken, penalty 12,
+    // promote 1: branch dispatch 0 issue 1 complete 2 (cold-start
+    // refill promote binds); redirect floor 12, next dispatch 12
+    // issue 13 complete 14, total 15, ideal 2. Excess 13 splits:
+    // promote 2 (cold fill + post-redirect refill stage) +
+    // branch_mispredict 11 (redirect penalty remainder; the
+    // promote stage is neither swallowed by the branch segment
+    // nor double-counted). Remaining refill instructions are
+    // pipelined behind the first and charge no promote.
+    let mut recs = Vec::new();
+    let mut br = rec(0, cls::BRS, 0, 0);
+    br.flags |= dagger_timing::trace::F_TAKEN;
+    br.next_pc = 0x2000;
+    recs.push(br);
+    for i in 1..5u64 {
+        let mut r = rec(i, cls::RR32, 0, i as u8);
+        dst_fiber(&mut r);
+        recs.push(r);
+    }
+    let r = run_stall(
+        recs,
+        "[fetch]\nimpl = \"width\"\ninsn_per_cycle = 4\nbytes_per_cycle = 64\nfetch_latency = 0\n[core]\nmispredict_penalty = 12\npromote_latency = 1\n[predictor]\nimpl = \"static-not-taken\"\n",
+    );
+    assert_eq!(r.cycles, 15, "{r:?}");
+    assert_eq!(r.stall.as_ref().unwrap().ideal_cycles, 2);
+    assert_eq!(stall(&r, "promote_latency"), 2);
+    assert_eq!(stall(&r, "branch_mispredict"), 11);
+    assert_eq!(r.stats["core.promote_refill_charged"], 2);
+}
