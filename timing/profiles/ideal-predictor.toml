@@ -1,0 +1,4 @@
+# Delta over dagger-base-v1: ideal-predictor bound (ruling 4).
+# Usage: --profile profiles/dagger-base-v1.toml --delta profiles/ideal-predictor.toml
+[predictor]
+impl = "ideal"

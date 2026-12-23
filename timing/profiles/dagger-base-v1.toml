@@ -1,0 +1,83 @@
+# dagger-base-v1: shipped default machine profile (ruling 7).
+# Every reported number cites profile + trace + compiler variant.
+# Parameters are assumed microarchitecture, not ISA facts: there is
+# no calibration oracle yet (timing-model.md §5), so values are
+# plausible mid-range OoO choices, documented per parameter, and
+# rankings must be reported with the range over which they hold.
+# Sweeps are delta files merged over this profile (--delta).
+
+[core]
+mispredict_penalty = 12      # redirect + refill, cycles
+mispredict_drain_cap = 8     # extra window-drain term cap
+promote_latency = 1          # dispatch -> head eligible
+chain_cadence = 1            # fiber follower bypass cadence
+speculative_issue = true     # ideal speculation + replay (ruling 6)
+trap_penalty = 20
+checkpoint_cap = 32          # in-flight branch checkpoints
+fiber_fifo_depth = 16        # per-fiber dispatch queue depth
+
+[fetch]
+impl = "width"
+bytes_per_cycle = 16         # variable-length fetch bandwidth
+insn_per_cycle = 4
+fetch_latency = 2            # fetch -> dispatch available (L1I hit)
+line_bytes = 64
+
+[predictor]
+impl = "gshare"              # simulated from MVP (ruling 4);
+history_bits = 12            # ideal bound via delta impl="ideal"
+btb_entries = 1024
+
+[cache]
+impl = "exact-tags"          # ruling 8; fixed-latency is the
+line_bytes = 64              # alternate plugin impl
+l1i_kb = 32
+l1i_ways = 4
+l1d_kb = 32
+l1d_ways = 8
+l2_kb = 512
+l2_ways = 8
+l1_latency = 4
+l2_latency = 12
+dram_latency = 80
+l1_mshr = 8
+l2_mshr = 16
+prefetch_mshr = 4            # stream fills lower priority
+dram_bytes_per_cycle = 16
+l2_bytes_per_cycle = 32
+
+[prefetcher]
+impl = "streams"
+degree = 4
+
+[lsq]
+impl = "contract"
+lda_entries = 96             # load-result window encodable max
+sta_entries = 64             # STA depth encodable max
+walk_step_latency = 1        # per chained-walk store compared
+forward_latency = 1          # store-to-load forwarding
+
+[issue]
+impl = "fiber-heads"
+head_width_lane = 2          # heads selected / cycle / lane
+fu_int = 2
+fu_fp = 1
+fu_branch = 1
+fu_mem = 2
+fu_sys = 1
+alu_latency = 1
+fp_latency = 4
+branch_latency = 1
+sys_latency = 8
+li_latency = 1
+
+[interlane]
+impl = "latency-ports"
+remote_latency = 2           # sweep 1-4 (timing-model.md §2.6)
+remote_ports = 2
+
+[rob]
+impl = "window"
+rob_entries = 192
+dispatch_width = 4
+commit_width = 4

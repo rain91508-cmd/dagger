@@ -1,0 +1,14 @@
+[package]
+name = "dagger-timing"
+version = "0.2.0"
+edition = "2021"
+description = "DAGGER cycle-approximate timing model: RIO earliest-issue replay over Sail traces"
+license = "MIT OR Apache-2.0"
+
+# No external dependencies: the model must build offline on whss5 and
+# stay auditable. Profile parsing is a documented TOML subset
+# (src/profile.rs).
+
+[profile.release]
+opt-level = 3
+debug = false

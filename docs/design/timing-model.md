@@ -587,3 +587,73 @@ instructions, 20 reps, startup-dominated): 1.33 s off vs
 1.44 s on. Sail generation speed, not trace emission, remains
 the bottleneck; traces are generated once per compiled variant
 and replayed (stage 2).
+
+## Stage 2 status (2026-12-22): RIO replay core implemented
+
+Rust crate in `timing/` (no external crates, toolchain pinned
+1.100.1): trace reader/validator (file or pipe fd, identical
+bytes), RIO earliest-issue core, CPI-stack attribution summing to
+total cycles, text/JSON reports citing profile + trace +
+compiler variant. Extensible component framework (user direction
+2026-12-22): each major structure is a trait in
+`timing/src/components.rs` (fetch, predictor, cache, prefetcher,
+LSQ contract gate, issue/FU, interlane, ROB/commit); the core
+talks only to traits; profiles select implementation by name plus
+parameters, omitted components take shipped defaults, sweeps are
+delta files. Registered alternates prove the plugin path
+(predictor gshare/ideal/static-not-taken, cache
+exact-tags/fixed-latency, fetch width/ideal, prefetcher
+streams/off, lsq contract/ideal, issue fiber-heads/unbounded,
+interlane latency-ports/ideal, rob window/unbounded). Unknown
+impl names and unknown profile keys are errors. Shipped profile
+`timing/profiles/dagger-base-v1.toml` (parameters documented
+inline; assumed microarchitecture, no oracle yet, §5) plus
+`ideal-predictor.toml` delta for the ruling-4 bracket.
+
+Gates:
+1. Analytic microbenchmarks (`timing/tests/microbench.rs`, 11
+   tests): dependent chain, width bound, load chain L1 hit,
+   L1-miss replay cone (ruling 6: wasted slots charged),
+   mispredict penalty, contract guaranteed/unknown/none trio,
+   chained walk steps exact, remote-read latency, unbounded
+   limiting case, plugin deltas, unknown-impl rejection. All
+   predicted cycles match hand-derived values; CPI stack sums
+   to total in every case.
+2. MVP gate (ruling 5, a'): 1-vs-2-lane private benchmarks under
+   dagger-base-v1, whole-program traces (startup/printing
+   included; instruction counts therefore exceed timed-region
+   ticks). Private scratch traces only, numbers published, no
+   benchmark source in repo. CoreMark 1 iteration validated both
+   variants; Dhrystone 100 runs.
+   - CoreMark: lanes1 1,642,875 insns, 1,159,726 cycles, CPI
+     0.706; lanes2 1,680,347 insns (+2.3%), 1,172,455 cycles
+     (+1.1%), CPI 0.698. Ideal-predictor bracket: 1,119,765 /
+     1,130,469. Remote-latency sensitivity: lanes2 at latency 1
+     = 1,153,677 cycles (beats lanes1), at latency 4 =
+     1,209,993. Ranking flips inside the plausible range:
+     undecided at this profile (§5 discipline), not averaged.
+   - Dhrystone: lanes1 655,255 insns, 432,543 cycles, CPI
+     0.660; lanes2 664,929 insns (+1.5%), 423,082 cycles
+     (-2.2%), CPI 0.636. Ideal bracket 423,857 / 413,777.
+     Remote latency 1-4: lanes2 420,706-426,524, ranking holds.
+   - CPI stacks dominated by L1 load-latency chains (48-67%)
+     and structural (20-36%); branch 1.3-3.3%; contract wait
+     ~0 (unknown-mode drain rarely binds at ROB 192 on these
+     traces); replay waste ~300 instructions. Guaranteed/
+     chained gates: 0 on both benchmarks (compiler emits
+     none/unknown here), so contract value is not priced by
+     this gate.
+3. Replay speed 1.6-2.1 MIPS measured on whss5 under load
+   (1.68M-instruction trace in ~0.9 s replay, ~1.1 s wall
+   including 228 MB trace parse).
+
+Limitations: fetch runs ahead unbounded (no fetch-buffer
+occupancy); hand-ring wrap-pinning not modelled (fiber FIFO +
+ROB bound dispatch); chain-source over-approximation in trace
+can over-constrain SEL-class instructions; stream prefetcher is
+basic degree-ahead (stage 3 depth: watermark/timeliness, TLB,
+DRAM depth); FU latency by class only (no mul/div distinction in
+trace class); speculative waiters whose address phase lags the
+consumer adjust completion but not already-finalized commit.
+Next: stage 3 memory depth, then stage 4 sweeps + 4-lane after
+acceptance-gate fix (§6.4).

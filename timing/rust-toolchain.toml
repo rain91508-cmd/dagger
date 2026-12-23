@@ -1,0 +1,5 @@
+# Pinned exact toolchain (same convention as ratchet): bump
+# deliberately, re-running the full suite in the same change.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
