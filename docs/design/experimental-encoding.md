@@ -1574,3 +1574,178 @@ Pricing 4/8 lanes honestly needs the section 6.4 gate fix
 (rescale imbalance with K, exclude pinned lane-0 from the
 cap) plus a wider-DAG workload; until then 2 lanes remains
 the default and the candidate point is a 2-lane point.
+
+## 18. Why 2 lanes execute more instructions than 1
+
+User-ordered (2026-12-28): analyse the 2-lane dynamic
+instruction increase and whether ISA or compiler can
+reduce it. Method: section 17 traces (candidate
+`fibers=16,reach=16,hands=24,remotehands=12,mailbox=8`,
+1L vs 2L; current encoding 2L) plus new Sail traces for
+current-encoding 1L and candidate-with-any-hand-remote
+(`remotehands=28`, "any2") on the private benchmarks
+(numbers only, CRCs/final values validated, contract
+checking on), allocator stats per TU, and dynamic counts
+by mnemonic/function from trace PC + disassembly. Copies
+are `addi` with immediate 0, split by whether the source
+operand is remote (trace source kind). One harness
+artifact is corrected for: the new CoreMark builds carry
+a 4-character shorter compiler-flags string, worth 549
+printf instructions; corrected totals are quoted where it
+matters (it does not touch any kernel function).
+
+### 18.1 The increase, decomposed
+
+Candidate point, 2L minus 1L dynamic instructions:
+
+| program | total | copy, remote src | copy, local src | setf | pad/descriptor/other |
+|---|---:|---:|---:|---:|---:|
+| CoreMark | +2,097 (+0.14%) | +1,852 | +319 | -74 | 0 |
+| Dhrystone | +144 (+0.02%) | +471 | -283 | -44 | 0 |
+| corpus | +124 (+0.10%) | (in addi +11) | | +113 | 0 |
+
+Everything else is exactly unchanged: descriptors,
+PAD equalisation, mailbox publish/capture, branch,
+memory-home traffic and all arithmetic execute identical
+counts at 1 and 2 lanes. The whole increase is copies,
+partly offset by fewer SETF cursor moves (partitioned
+segments need fewer absolute cursor re-bases). Static
+instruction count actually *falls* at 2 lanes (CoreMark
+-19, Dhrystone -9 in the full ELF): the added copies sit
+in hot loops, the saved SETFs in cold code. Per function
+(CoreMark): `matrix_test` +1,620 all local-source copies;
+`core_init_state` +623 (445 local, 178 remote);
+`core_bench_list` +194; `calc_func` -492 (remote copies
++508 replace 948 local copies and 52 SETFs — partition
+can also *remove* copies). Dhrystone: `printf` +253,
+`main` -109. Corpus is the exception shape: +113 SETF
+(one static SETF in a hot loop) and only +11 copies.
+
+Allocator stats (static, benchmark TUs) name the
+mechanism. A planned cross-lane export is free: the
+producer writes fiber+hand in one instruction (DUAL
+destination), and the consumer remote-reads the hand —
+that is the 326 static remote reads (CoreMark) costing
+zero extra instructions. Extra instructions appear only
+as *relays*: a copy inserted when the value was not
+exported to a hand the consumer can read. Candidate 2L
+vs 1L: relays 0 -> 20 static (fork-exports 16, imports
+5), exports +14, republishes -3, SETFs -37. The 20
+static relays execute 2,171 times: 1,852 read a remote
+source (import copy into the consuming lane), 319 net
+local-source (fork-export copy into producer-lane hand 0
+or a remote-readable hand, minus local copies partition
+eliminated elsewhere). Why relays exist at
+`remotehands=12`: a value whose agreed/export hand is
+above h12, or a capture value that cannot export into
+the mailbox without shifting pending capture slots,
+must be copied to a remote-readable hand at first
+cross-lane use. `matrix_test` is the pure case: 3 static
+relays, 1,620 dynamic local copies, agreements 149 ->
+147.
+
+Current encoding, 2L minus 1L, is the same mechanism
+without the candidate's reliefs: CoreMark +37,578
+corrected (+2.29%; raw +38,127), of which local-source
+copies +37,297, remote-source copies +744, PAD +324,
+SETF -99. `matrix_test` alone is +31,788 (local copies
++31,464, PAD +324); static relays 0 -> 92, fork-exports
+91, hand-0 exports 186, republishes +33. Dhrystone
+current: +6,575 (+1.00%), local copies +6,218, remote
+copies +436, SETF -77. Hand-0-only remote forces every
+cross-lane value through a hand-0 export or fork relay,
+and hand-0 ring pressure then forces republishes/PADs;
+that is the +2.3% the candidate encoding already removed
+(section 13.2 priced hand-0-only at +2.39% dynamic).
+
+### 18.2 Inherent, compiler artifact, or ISA restriction
+
+- **Inherent to partition: almost nothing.** A cross-lane
+  value must materialise in a hand the consumer can read,
+  but with DUAL destination that write rides the producer
+  instruction, and the consumer remote-reads it directly.
+  40,373 dynamic remote-source operands on CoreMark 2L
+  cost zero extra instructions. The inherent floor is
+  therefore ~0 added instructions; everything measured
+  above is restriction or compiler.
+- **ISA restriction (`remotehands=12`): the bulk.**
+  any2 (`remotehands=28`, otherwise candidate) removes
+  all 16 fork-exports (relays 20 -> 6 static) and
+  executes 2,476 fewer dynamic instructions than cand2
+  corrected (local copies -2,569 raw, `matrix_test`
+  -1,620 and `core_init_state` -623 exactly their
+  candidate increases), landing 379 *below* cand1.
+  Dhrystone any2 removes 124 of the 144 added
+  instructions (86%). So full any-hand remote does not
+  merely recover the 2-lane increase, it overshoots:
+  partition plus any-hand is instruction-negative vs
+  1 lane. Timing replay: CoreMark any2 1,036,865 cycles
+  raw (-0.64% vs cand2; ~-0.59% after the printf
+  correction), Dhrystone 403,372 vs 403,309 (+0.02%,
+  flat — 124 instructions is below its width noise).
+  This is the section 14 remote-hands curve read at the
+  instruction level: through-h12 left +0.44% cycles,
+  and the residue is precisely these relays.
+- **Compiler artifact: the remainder, and the choice to
+  pay.** 6 static relays survive any-hand (imports of
+  capture/agreed values whose residence was fixed before
+  partition); corpus +113 SETF is cursor placement in
+  accepted segments. The partition objective also does
+  not charge relays at dynamic weight: `matrix_test`
+  accepted segments whose 3 relays execute 1,620 times
+  for a makespan gain the gate estimated statically.
+  A partition that priced dynamic relay copies against
+  parallelism gain would decline or re-place those
+  segments; the cycle cost of the copies is small
+  (2,097 instructions at 4-wide dispatch is ~0.05% of
+  CoreMark cycles if perfectly packed, more where they
+  serialise on hand-0) but it is not zero, and at
+  current encoding it was the whole 2-lane loss.
+
+### 18.3 Ranked reductions
+
+1. **ISA: remote any-hand (or remotehands beyond 12).**
+   Measured, not estimated: -2,476 dynamic instructions
+   CoreMark (-0.16%), -124 Dhrystone, ~-0.6% CoreMark
+   cycles, and it deletes the fork-export mechanism
+   entirely. Cost is encoding bits for the remote hand
+   field (section 14: through h19 already buys all but
+   0.10% of cycles; the instruction residue concentrates
+   in hands h13-h19 exports). This is the same
+   recommendation as section 13.5, now with the
+   mechanism named.
+2. **Compiler: charge relays dynamically in the partition
+   gate/objective.** Estimate: declining or re-placing
+   the `matrix_test`/`core_init_state` segments recovers
+   up to ~2,243 of 2,097 net added instructions (the
+   rest is offset by copy savings elsewhere), at some
+   makespan cost the current gate cannot see. Needs
+   activity weights per segment (the cut is already
+   activity-weighted; relay count is not).
+3. **Compiler: export capture/agreed values to
+   remote-readable hands at assignment time** instead of
+   fork-relaying at first cross-lane use, where mailbox
+   slot ordering permits (the capture exception exists
+   because hand-0 writes shift pending captures; a
+   non-hand-0 remote-readable hand does not). Bounded by
+   the 6 surviving any-hand relays plus, at
+   remotehands=12, the fork-exports whose value could
+   have been assigned a low hand initially — overlaps
+   option 1, worth less if any-hand lands.
+4. **ISA: remote write.** Still priced ~0 (section 13.4:
+   placement equivalence; bound is remote-latency stall
+   0.19% CoreMark). It would not remove relays — the
+   copy exists because of *which hand*, not which lane
+   writes it. Not recommended for this problem.
+5. **Wider mailbox / dest-free:** measured 0 in
+   section 13.2 and unchanged here (publish/capture
+   counts identical 1L vs 2L). No effect on the increase.
+
+Net: at the candidate point the 2-lane instruction
+increase is already only +0.14%/+0.02% and is not
+inherent — it is the remotehands=12 restriction
+(measured recoverable in full, with overshoot, by
+any-hand) plus a partition objective that does not
+charge dynamic relay copies. Under current encoding
+the same mechanism is +2.29% and is what made 2 lanes
+lose in the original MVP measurement.
