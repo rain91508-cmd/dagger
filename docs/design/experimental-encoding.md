@@ -1749,3 +1749,261 @@ any-hand) plus a partition objective that does not
 charge dynamic relay copies. Under current encoding
 the same mechanism is +2.29% and is what made 2 lanes
 lose in the original MVP measurement.
+
+## 19. Compiler recovery first, then the ISA re-check
+
+User-ordered (2026-12-28): implement the section 18.3 compiler
+items 2-3 first, measure each separately and combined at the
+candidate point and under the current encoding, then re-sweep
+remote-readable hands with the optimized compiler and re-price
+candidate vs endpoint vs current. Same method as sections
+16-18: corpus (6 C programs) + private CoreMark/Dhrystone
+scratch, numbers only, Sail with contract checking, normalised
+stdout identical (CoreMark CRCs validated; Dhrystone differs
+only in the printed pointer), trace replay on the endpoint
+profile for candidate/endpoint and the base profile for the
+current encoding. One harness correction against section 17:
+the CoreMark compiler-flags string is fixed at `-O2` for every
+variant, so the baseline candidate CoreMark is 1,541,392
+dynamic instructions / 1,043,005 cycles / 444,991 ideal
+(section 17: 1,542,436 / 1,043,521 / 445,051, the difference
+being printf of the longer flags string); corpus and
+Dhrystone baselines reproduce sections 16-17 exactly. Each
+optimization is a bisection flag in the contract/streams
+pattern (`-dagger-alloc-relay-charge`,
+`-dagger-alloc-remote-agreed`, `-dagger-alloc-fork-remote-hand`),
+so baseline/opt1/opt2/both are one binary.
+
+### 19.1 Relay charge in the partition objective/gate (item 2)
+
+The partitioner now predicts relay copies under a candidate
+assignment and charges them in both the FM objective and the
+acceptance gate (`Max + Cut + Relay <= 0.85 * Total`). A fork
+copy is predicted when a value whose lane-0 residence is not
+remote-readable (agreed/entry hand above the remote set, or a
+capture value when no remote-readable free hand exists, since
+capture cannot export into the mailbox) is consumed cross-lane
+from a lane-0 producer; an import copy when every consumer
+sits on one other lane, at least two of them, with no lane-0
+join remaining (the scheduler import-once shape).
+Rematerialisable values are not charged. The charge is
+dynamically weighted: weight 1.0 per fork copy, 0.5 per
+import copy (it replaces at least two remote reads), scaled
+by `1 + min(loop depth, 2)` because a hot relay copy executes
+per iteration and consumes the global fetch/dispatch width
+the makespan proxy does not price (section 17: dispatch/fetch
+are the top drains at 2 lanes). Prediction is exact for
+forks at the baseline points (candidate CoreMark predicted
+16 = actual fork-exports 16; current 91 = 91) and partial
+for imports (predicted 1 of 5 candidate CoreMark; expiry
+imports are not predicted). In practice the declines happen
+through objective re-placement, not the gate term:
+`decline_relay` (would pass without the charge) is 0 at every
+measured point, and objective-only charging is identical.
+
+Measured alone (delta vs baseline; uptake = accepted/eligible):
+
+| point | program | dyn | cycles | ideal | uptake |
+|---|---|---:|---:|---:|---|
+| candidate | corpus | 0 | 0 | 0 | 20/70 -> 20/70 |
+| candidate | CoreMark | -356 | +404 (+0.04%) | -280 | 124/286 -> 123/285 |
+| candidate | Dhrystone | -186 | -235 (-0.06%) | -12 | 27/93 -> 26/93 |
+| current | corpus | -71 | -421 (-0.48%) | +4 | 19/70 -> 17/70 |
+| current | CoreMark | -29,116 | -3,228 (-0.29%) | -13,523 | 111/278 -> 85/275 |
+| current | Dhrystone | -6,649 | **+12,035 (+2.95%)** | +3,590 | 25/91 -> 22/90 |
+
+Fork-exports fall candidate CoreMark 16 -> 11, current
+91 -> 35. The search is two-seeded: greedy+FM under the
+full objective can stick at the all-lane-0 local optimum
+(the first chain move pays the fork charge in isolation;
+the wide-DAG directed test split J 26 vs all-lane-0 J 42
+was missed), so a second seed optimises cut+imbalance
+only and FM-refines under the full objective, better
+objective wins. That seed is what the directed alloc
+gate now passes on. The Dhrystone current-encoding regression is the
+recorded cost: its declined segments' parallelism gain is
+real and the proxy undervalues it. Weight tuning (measured on the single-seed search) does
+not separate the programs: weight 0.5/0.25 keeps the Dhrystone
+regression (+11,952/+11,784 cycles) and turns CoreMark
+current positive (+9,510/+11,789); a first-fork-free density
+threshold preserves Dhrystone (-231 cycles) but gives back
+most of the CoreMark gain (current +11,169 cycles alone).
+Weight 1.0, no free forks is kept on aggregate cycles; the
+threshold/weight flags remain for re-census.
+
+### 19.2 Remote-readable agreed residence (item 3)
+
+First form, blind: penalise every non-remote-readable agreed
+hand. It removes all fork-exports (candidate CoreMark
+16 -> 0) and loses: agreed writes concentrate on the nine
+remote-readable free hands, establishment republishes rise
+1,062 -> 1,358 static (pads 0 -> 78), corpus cycles +0.68%.
+Rejected as measured.
+
+Shipped form, demand-targeted: a cross-block value consumed
+in a hot segment large enough to partition (loop depth >= 1,
+live nodes >= 8, the gate eligibility floor) is demand;
+demand values assign first in agreed assignment and take a
+penalty for a non-remote-readable hand, the rest spread over
+all free hands as before. The penalty is capacity-scaled
+with the remote-readable free pool (64 at the candidate pool
+of nine, proportionally less below; at remotehands=4 the
+unscaled penalty concentrated agreed writes on three hands
+and republishes rose to 1,364 static). Capture values
+already export to a remote-readable free hand at assignment
+(DUAL destination on the capture copy); a fork-export that
+still fires now targets the quietest remote-readable
+non-hand-0 hand instead of hand 0, so it does not shift
+pending mailbox capture slots or age the hand-0 ring (the
+copy is still paid; measured effect small). Demand ordering
+alone (penalty 0) already removes part of the forks
+(candidate CoreMark 16 -> 10) and is the whole effect under
+the current encoding, where no free hand is remote-readable:
+hot values simply take agreed slots first.
+
+Measured alone:
+
+| point | program | dyn | cycles | ideal | uptake |
+|---|---|---:|---:|---:|---|
+| candidate | corpus | +25 | +133 (+0.15%) | -23 | 20/70 -> 20/70 |
+| candidate | CoreMark | -962 | -6,372 (-0.61%) | -3,705 | 124/286 -> 123/285 |
+| candidate | Dhrystone | +10 | +55 (+0.01%) | -2 | 27/93 -> 27/93 |
+| current | corpus | +82 | -139 (-0.16%) | -11 | 19/70 -> 19/70 |
+| current | CoreMark | -63,607 | -24,005 (-2.12%) | -7,232 | 111/278 -> 111/278 |
+| current | Dhrystone | +121 | +806 (+0.20%) | 0 | 25/91 -> 25/91 |
+
+Candidate CoreMark fork-exports 16 -> 1, relays 20 -> 7
+(imports 5 -> 7: fork copies become import copies once the
+value is remote-readable), republishes 1,062 -> 1,107.
+Corpus fork-exports 4 -> 0 with republishes 199 -> 174, yet
+cycles +0.15%: the remaining corpus cost is placement, not
+copies. One checker failure appears in CoreMark `main`
+under demand ordering (also at the endpoint), recovered by
+lane/block fallback with Sail output identical; recorded
+below as a defect, not hidden in the numbers (its cost is
+inside them).
+
+### 19.3 Combined, keep/revert
+
+| point | program | dyn | cycles | ideal | uptake |
+|---|---|---:|---:|---:|---|
+| candidate | corpus | +25 | +133 (+0.15%) | -23 | 20/70 |
+| candidate | CoreMark | -962 | -6,372 (-0.61%) | -3,705 | 123/285 |
+| candidate | Dhrystone | +10 | +55 (+0.01%) | -2 | 27/93 |
+| current | corpus | +22 | -240 (-0.27%) | -38 | 17/70 |
+| current | CoreMark | -92,413 | -28,637 (-2.53%) | -20,641 | 85/275 |
+| current | Dhrystone | -6,528 | **+12,710 (+3.12%)** | +3,680 | 22/90 |
+
+At the candidate point combined equals item 3 alone: once
+agreed residence is remote-readable there is one fork copy
+left and the relay charge has nothing to decline. The two
+optimizations substitute, as section 7.4 warned. Both are
+kept: aggregate cycles improve at both encodings
+(candidate -6,184 over the three programs, current
+-16,167), dynamic instructions fall everywhere except
+corpus/Dhrystone candidate (+25/+10), and the one
+regression, Dhrystone under the current encoding
+(+3.12% cycles for -6,528 dynamic instructions), is the
+relay charge declining segments whose gain the proxy
+undervalues; the measured alternatives that preserve it
+(weight 0.25-0.5, first-fork-free) cost more CoreMark
+cycles than they save. That is a keep-with-recorded-cost
+decision, revisitable if the gate proxy improves.
+
+### 19.4 Remote-readable hands re-sweep, optimized compiler
+
+Candidate limits otherwise (`fibers=16,reach=16,hands=24,
+mailbox=8`, 2 lanes), both optimizations on. N is the
+`remotehands` knob (first N of `0,1,2,4,5,6,7,8,9,10,11,12,
+16..31`); hands=24 caps the readable set at h23, so N=24
+and N=28 (all) are identical in every number.
+
+| N | readable through | corpus cycles | CoreMark cycles | CoreMark dyn | CoreMark ideal | Dhrystone cycles | CM fork/uptake |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 1 | h0 | 87,448 | 1,086,778 | 1,547,848 | 422,143 | 418,814 | 35, 85/273 |
+| 4 | h4 | 87,586 | 1,083,027 | 1,556,141 | 461,374 | 402,983 | 22, 111/282 |
+| 8 | h7 | 87,497 | 1,045,047 | 1,561,815 | 441,186 | 403,473 | 7, 119/284 |
+| 12 | h12 | 87,296 | 1,036,633 | 1,540,430 | 441,286 | 403,364 | 1, 123/285 |
+| 16 | h19 | 86,947 | 1,034,531 | 1,538,954 | 440,696 | 403,318 | 0, 123/285 |
+| 19 | h22 | 87,026 | 1,033,555 | 1,539,803 | 440,696 | 403,318 | 0, 123/285 |
+| 24 | h27 (all <=h23) | 87,013 | 1,037,908 | 1,539,942 | 440,729 | 403,318 | 0, 124/286 |
+| 28 | h31 (all) | 87,013 | 1,037,908 | 1,539,942 | 440,729 | 403,318 | 0, 124/286 |
+
+The residual price curve is flat from h12: through-h12
+leaves +0.30% CoreMark cycles against the best point
+(N=19, through h22), +0.31% corpus, Dhrystone flat; through
+h19 leaves +0.09%. Any-hand (N=24/28) is *worse* than
+through-h19 by 0.42% CoreMark cycles: with every hand
+readable the demand penalty is inert and agreed assignment
+spreads again, while the fork copies it was buying are
+already zero at N=16. The steep part is unchanged in shape
+from section 14.2 (h0/h4 leave ~+4.7% CoreMark, h7 +1.11%
+against N=19) but the compiler has moved the knee: section
+14.2 left +0.44% at through-h12 against any-hand at the
+endpoint; now through-h12 is within noise of any-hand and
+ahead of it. Remote restriction is no longer the bottleneck
+at the candidate point; the remaining fork copy count is 1
+static and relays are 7 (6 import/expiry class).
+
+### 19.5 Candidate vs endpoint vs current, optimized compiler
+
+2 lanes, both optimizations on; endpoint profile for
+candidate/endpoint, base profile for current.
+
+| point | corpus cycles | CoreMark cycles | CoreMark dyn | CoreMark ideal | Dhrystone cycles |
+|---|---:|---:|---:|---:|---:|
+| candidate (rh12) | 87,296 | 1,036,633 | 1,540,430 | 441,286 | 403,364 |
+| endpoint | 87,057 | 1,028,838 | 1,532,790 | 440,336 | 403,203 |
+| current | 88,361 | 1,101,248 | 1,587,418 | 511,929 | 420,693 |
+
+Candidate is +0.76% CoreMark cycles against the endpoint
+(section 16.3: +1.11% before the compiler work; endpoint
+itself moved 1,031,488 -> 1,028,838 under demand ordering)
+and -5.87% against the current encoding (section 16.3:
+-7.69%, because the current encoding gained more from the
+compiler: -2.53% CoreMark cycles combined). Dhrystone
+candidate is +0.04% against endpoint and -4.12% against
+current; corpus +0.27% / -1.21%.
+
+Verdict on any-hand encoding bits: not worth it. The
+section 18.3 item 1 measurement (-2,476 dynamic
+instructions, ~-0.6% CoreMark cycles for any-hand at the
+candidate) is now recovered by the compiler at through-h12
+(-962 dynamic, -0.61% cycles, fork-exports 16 -> 1), and
+the residual curve shows any-hand buying nothing further
+(-0.42% against through-h19, i.e. a small loss). A remote
+hand field covering through h12 (the section 14.4 subset
+form) captures the measured value; through h19 is the
+priced ceiling if the field is wider anyway. The remaining
+candidate-to-endpoint gap (+0.76% CoreMark) is hands/fibers/
+reach residue and placement, not remote readability.
+
+### 19.6 Gates and remaining defects
+
+All suites green on the shipped defaults: MC parity
+(`run_parity.sh`), IR codegen allocated and baseline
+(`run_codegen.sh` on/off, identical exit/output), C corpus
+allocated and baseline (`run_c_tests.sh` on/off, identical
+stdout), allocator directed tests (`run_alloc_tests.sh`,
+ALL ALLOC TESTS PASS, including the distance/ordinal/
+contract/lane/capture/stream corruption tests still
+catching and the section 16 singleton-export regression),
+experimental tests (`run_exp_tests.sh`: MC round-trip,
+limit negatives, corpus endpoint/control differential),
+and Sail (`make -C sail test` including checked-contract
+pass/bad cases, `make -C sail test-exp`). The first alloc
+run failed the wide-DAG signature under the single-seed
+relay charge; the two-seed search in 19.1 is the fix and
+the rerun passes.
+
+Remaining defects: (1) Dhrystone current-encoding +3.12%
+cycles from the relay charge (19.3, kept with cost
+recorded); (2) one internal checker failure in CoreMark
+`main` under demand ordering, at candidate and endpoint,
+recovered by lane/block fallback, Sail output identical --
+the assignment order exposes a checker/establishment
+interaction not yet diagnosed; (3) import-copy prediction
+is partial (expiry imports uncharged); (4) corpus candidate
++0.15% cycles under item 3 despite fork-exports 4 -> 0;
+(5) reach<8 emission fatal and the ptrtoint-of-globals
+allocator miscompile from section 16.4 are unchanged.
