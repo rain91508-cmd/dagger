@@ -1423,3 +1423,154 @@ this sweep's scope); fix 2 measured -0.24% CM
 retained pending a scarcer-budget ablation; fibers=4 CM
 cliff is block fallback under real colour pressure
 (demand >4), not diagnosed further here.
+
+## 17. Lanes sweep at the candidate point
+
+User-ordered (2026-12-28): sweep lanes 1/2/4/8 at the
+section 16.3 candidate sweet point, FU per lane as-is, no
+acceptance-gate fix (diagnose only). Candidate limits
+`fibers=16,reach=16,hands=24,remotehands=12,mailbox=8`,
+endpoint otherwise (lanes limit 8; `-dagger-alloc-lanes`
+swept). Per-lane resources are fixed at every lane count:
+hands 24/lane, fibers 16/lane, reach 16, head width 2/lane,
+FU int2/fp1/br1/mem2/sys1 per lane. Global resources do not
+scale: fetch 4 insn/cycle (endpoint profile byte cap),
+dispatch 4/cycle, commit 4/cycle, ROB 192, LSQ/cache/MSHR
+at endpoint profile values. Total FU/head capacity therefore
+scales linearly with lanes while the front end stays 4-wide;
+lane deltas below include that FU scaling. Same method as
+sections 13-16: corpus (6 C programs) + private
+CoreMark/Dhrystone scratch, numbers only, Sail validated
+(contract checking on, normalised stdout identical across
+lane counts, CoreMark CRCs validated), trace replay on the
+endpoint profile; current encoding at 2 lanes on the base
+profile for the vs-current delta. Reproduction: corpus
+candidate 87,163 and Dhrystone candidate 403,309 / current
+407,983 match section 16 exactly; CoreMark candidate
+1,043,521 / current 1,130,394 are 0.03% below section 16
+(harness runtime-flag difference, internal to this sweep).
+
+### 17.1 Cycles / ideal / dynamic instructions
+
+Delta vs 2-lane candidate; vs-current is cycles vs current
+encoding 2-lane.
+
+| program | lanes | cycles | vs 2L | vs current | ideal | vs 2L | dyn insns | vs 2L |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| corpus | 1 | 87,429 | +0.31% | -1.32% | 7,079 | +3.42% | 121,565 | -0.10% |
+| corpus | 2 | 87,163 | 0 | -1.62% | 6,845 | 0 | 121,689 | 0 |
+| corpus | 4 | 87,429 | +0.31% | -1.32% | 7,079 | +3.42% | 121,565 | -0.10% |
+| corpus | 8 | 87,429 | +0.31% | -1.32% | 7,079 | +3.42% | 121,565 | -0.10% |
+| CoreMark | 1 | 1,088,751 | +4.33% | -3.68% | 446,981 | +0.43% | 1,540,339 | -0.14% |
+| CoreMark | 2 | 1,043,521 | 0 | -7.69% | 445,051 | 0 | 1,542,436 | 0 |
+| CoreMark | 4 | 1,088,198 | +4.28% | -3.73% | 446,827 | +0.40% | 1,541,022 | -0.09% |
+| CoreMark | 8 | 1,088,751 | +4.33% | -3.68% | 446,981 | +0.43% | 1,540,339 | -0.14% |
+| Dhrystone | 1 | 419,412 | +3.99% | +2.80% | 82,564 | +5.67% | 658,142 | -0.02% |
+| Dhrystone | 2 | 403,309 | 0 | -1.15% | 78,134 | 0 | 658,286 | 0 |
+| Dhrystone | 4 | 419,798 | +4.09% | +2.90% | 82,564 | +5.67% | 658,141 | -0.02% |
+| Dhrystone | 8 | 419,412 | +3.99% | +2.80% | 82,564 | +5.67% | 658,142 | -0.02% |
+
+2 lanes is the measured optimum at the candidate point.
+4/8 lanes collapse to the 1-lane result (corpus and
+Dhrystone exactly or within 0.1%, CoreMark 4L -0.05% vs
+1L): the sweep measures the acceptance gate at K>=4, not
+lane benefit. The 1->2 lane gain is structural width, not
+dataflow: ideal moves only +0.43% (CoreMark) / +5.67%
+(Dhrystone) at 1 lane while cycles move +4.33% / +3.99%;
+dynamic instructions rise slightly at 2 lanes (+0.14% /
++0.02%, export/remote traffic). Stall movement 1L->2L
+CoreMark: dispatch_width 304,420 -> 276,102, fu_contention
+34,960 -> 15,851, branch_mispredict 43,811 -> 35,329,
+fiber_head_width worsens 78,221 -> 92,568 (heads spread
+over lanes but total head issues rise); Dhrystone:
+fetch_width 85,517 -> 74,960, fu_contention 32,089 ->
+14,589, remote_latency 0 -> 15,610 appears. Dispatch/fetch
+remain the top drains at every lane count: they are global
+4-wide and lanes do not relieve them.
+
+### 17.2 Acceptance, balance, cut, remote
+
+Eligible = segments reaching the partition gate
+(chains>=2, live nodes>=8); uptake = accepted/eligible.
+Stats over corpus+runtime TUs (corpus) and benchmark TUs
+(private, numbers only). Cut/segment and imbalance are
+activity-weighted means over accepted segments; load shares
+are slack-weighted accepted-segment load (lane0/lane1/
+lanes>=2); dyn shares are dynamic instructions by lane.
+
+| program | lanes | elig | accepted | uptake | declined | cut/seg | imbalance | load shares | dyn shares | remote/dyn |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|
+| corpus | 2 | 70 | 20 | 28.6% | 50 | 4.29 | 1.04 | 51/49/0 | 99.1/0.9 | 0.0037 |
+| corpus | 4 | 70 | 0 | 0% | 70 | - | - | - | 100/0 | 0 |
+| corpus | 8 | 70 | 0 | 0% | 70 | - | - | - | 100/0 | 0 |
+| CoreMark | 2 | 286 | 124 | 43.4% | 162 | 6.46 | 1.10 | 51/49/0 | 85.4/14.6 | 0.0262 |
+| CoreMark | 4 | 286 | 7 | 2.4% | 279 | 12.94 | 1.20 | 29/30/42 | 99.5/0.2/0.3/0.0 | 0.0012 |
+| CoreMark | 8 | 287 | 0 | 0% | 287 | - | - | - | 100/0 | 0 |
+| Dhrystone | 2 | 93 | 27 | 29.0% | 66 | 4.77 | 1.06 | 50/50/0 | 96.2/3.8 | 0.0125 |
+| Dhrystone | 4 | 94 | 2 | 2.1% | 92 | 10.50 | 1.25 | 29/31/40 | 100/0/0/0 | 0.0000 |
+| Dhrystone | 8 | 94 | 0 | 0% | 94 | - | - | - | 100/0 | 0 |
+
+At 1 lane the gate is not entered (eligible 0 by
+construction). Accepted 2-lane segments balance well
+(load 51/49, imbalance 1.04-1.10) but dynamic lane-1 share
+is far smaller (CoreMark 14.6%, Dhrystone 3.8%, corpus
+0.9%): accepted segments are a minority of dynamic work
+and lane 0 carries all pinned/declined code. The few
+4-lane accepted segments balance across lanes (29/30/42)
+at double the cut per segment, but cover ~0.5% of dynamic
+instructions.
+
+### 17.3 Gate collapse vs true lane benefit
+
+Decline-reason split (new stats-only counters
+`decline_noofflane/infeasible/makespan/imbalance`, primary
+reason in gate order; no acceptance change, multi/declined
+identical to the sweep): the imbalance term
+`Max/Mean(K) <= 1.4` is the collapse mechanism. It caps
+the heaviest lane at 70% of segment load at K=2, 35% at
+K=4, 17.5% at K=8, pinned lane-0 load included.
+
+| program | lanes | declined | no-offlane | infeasible | makespan | imbalance-only |
+|---|---:|---:|---:|---:|---:|---:|
+| corpus | 2 | 50 | 45 | 0 | 0 | 5 |
+| corpus | 4 | 70 | 45 | 0 | 0 | 25 |
+| corpus | 8 | 70 | 44 | 0 | 0 | 26 |
+| CoreMark | 2 | 162 | 132 | 0 | 14 | 16 |
+| CoreMark | 4 | 279 | 132 | 0 | 14 | 133 |
+| CoreMark | 8 | 287 | 132 | 0 | 10 | 145 |
+| Dhrystone | 2 | 66 | 49 | 0 | 11 | 6 |
+| Dhrystone | 4 | 92 | 49 | 0 | 12 | 31 |
+| Dhrystone | 8 | 94 | 51 | 0 | 10 | 33 |
+
+Imbalance-only declines pass feasibility and the makespan
+proxy (`Max+Cut <= 0.85*Total`); they fail only the
+unrescaled imbalance cap. Removing/rescaling that term
+alone would raise uptake to at most (accepted +
+imbalance-only)/eligible: CoreMark 49.0% at 4L and 50.5%
+at 8L (vs 43.4% at 2L), Dhrystone 35.1% at both, corpus
+35.7%/37.1% (vs 28.6%). The second limiter is
+no-offlane (partitioner objective places nothing off lane
+0; constant across K, e.g. 132 CoreMark segments): gate
+fix alone does not make those segments multi-lane.
+
+True 4/8-lane benefit is therefore unmeasured by this
+sweep. Estimate only, labelled as such: scale the measured
+1->2 lane cycle saving by (1-1/K) (saving fraction 0.5 at
+K=2, 0.75 at K=4, 0.875 at K=8), i.e. 4L saving = 1.5x and
+8L saving = 1.75x the 2L saving against 1L. That gives
+CoreMark ~1,020,906 at 4L (-2.17% vs 2L) and ~1,009,598
+at 8L (-3.25%), Dhrystone ~395,258 (-2.00%) and ~391,232
+(-2.99%), corpus ~87,030 (-0.15%) and ~86,964 (-0.23%).
+This is an upper-bound-shaped extrapolation, not a
+measurement: it assumes gate-fixed uptake at the
+imbalance-only ceiling, partition quality holding at
+double cut per segment, and it ignores the fixed 4-wide
+fetch/dispatch/commit front end, which is already the top
+stall drain at 2 lanes and caps how much per-lane FU/head
+scaling can return. DAG width also bounds it: corpus width
+median 2 / p90 5 (section 6.1 measurement), so most
+segments cannot fill 4 lanes regardless of the gate.
+Pricing 4/8 lanes honestly needs the section 6.4 gate fix
+(rescale imbalance with K, exclude pinned lane-0 from the
+cap) plus a wider-DAG workload; until then 2 lanes remains
+the default and the candidate point is a 2-lane point.
