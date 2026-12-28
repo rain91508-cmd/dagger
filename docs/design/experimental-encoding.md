@@ -1100,7 +1100,9 @@ it sits on the steep part of the CM curve, which is why
 ### 14.4 Revised encoding implication
 
 - Fibers: keep 32/lane (5 bits). 16 is a cliff for
-  CM-class colour pressure, not a saving.
+  CM-class colour pressure, not a saving. (Diagnosed
+  in §15.2: the cliff is one allocator checker
+  failure, not colour demand; verdict revised there.)
 - Remote: subset form viable — readable through h12
   (N=12) leaves +0.44% CM; through h7 leaves +1.21%;
   any-hand beyond h19 buys ≤0.10%.
@@ -1112,3 +1114,188 @@ it sits on the steep part of the CM curve, which is why
 - Allocator defect recorded: fibers ≤2 miscompiles
   (trap/nontermination); fix or floor the fiber budget
   before any small-fiber configuration is used.
+
+## 15. Distance sweep and the fiber cliff, diagnosed
+
+User-ordered follow-up (2026-12-27): sweep reach below 32
+(§13 stopped at 128→32), and investigate the §14.1 fiber
+cliff (CM fibers 32→16, +22.81% cycles). Same method and
+profiles as §13–14. Endpoint reference re-measured:
+corpus 87,268 cycles / 13,811 ideal, CM 1,068,724 /
+507,963, DH 417,612 / 93,199 (CM +32 cycles against §13
+from the private build's flags string; every delta below
+is against the re-measured point). Stdout identical in
+every variant except tick counts and one printed pointer
+address; CRCs and final values unchanged.
+
+### 15.1 Reach: 128 → 1
+
+Knob semantics first, because they bound the sweep.
+`reach=N` admits source distances `< N` (max distance
+N−1), enforced in Sail and in the MC encoder. Two
+allocator floors sit inside that: the mailbox capture
+distance `mailbox−1` must be `< reach`, so the endpoint
+mailbox=32 forbids reach ≤ 31 outright (compile-time
+fatal, "mailbox exceeds reach"); and the agreed-distance
+assignment for cross-block hand-resident values searches
+distances 0..15 without capping at reach, so below
+reach=8 it emits distances the encoder then rejects
+("source distance >= reach limit", fatal, no fallback).
+The sweep therefore fixes mailbox=8 for reach ≥ 8
+(mailbox 32→8 priced exactly 0 in §13, re-verified here:
+mb8/mb4/mb2/mb1 controls are all exactly the endpoint on
+every program), and mailbox=reach below that.
+
+Δ total cycles vs endpoint (ideal/dynamic in text):
+
+| reach | CM | DH | corpus |
+|---|---:|---:|---:|
+| 128 (endpoint) | 0 | 0 | 0 |
+| 64 | 0 | 0 | 0 |
+| 32 | 0 | 0 | 0 |
+| 24 | 0 | 0 | 0 |
+| 16 | **+3.38%** | **+3.66%** | **+2.47%** |
+| 8 | +3.38% | +3.66% | +2.47% |
+| 4 | compile-fail | compile-fail | abi compile-fail; rest = reach8 point |
+| 2, 1 | compile-fail | compile-fail | compile-fail (all) |
+
+The step is between 24 and 16, and 16→8 is free. It is
+not a distance price. Endpoint distance utilisation:
+hand sources max distance 7 (the mailbox slot; free-hand
+max 2, mean 0.068, 93.2% at distance 0 on CM; DH free
+max 1, mean 0.027), remote max 1, result-window max 4
+(CM) / 6 (DH). At reach=16 the emitted distances are
+unchanged (max 7, free max 2), dynamic instructions move
+by +117 CM / −50 DH, and partition statistics are
+identical (segments multi/declined, cut, lane loads).
+What changes is schedule order. The scheduler orders
+candidates by expiry slack `reachMax − age`, but only
+treats slack ≤ 16 as urgent (above that, level/height
+order). At reach ≥ 24 urgency almost never fires; at
+reach=16, reachMax=15, every hand-resident value is
+permanently "urgent" and the ordering degenerates to
+expiry-first. The cost lands in width, not dataflow:
+CM ideal +0.22% while fiber-head +21,738, FU contention
++11,376 and remote latency +9,302 stall cycles appear;
+DH ideal actually *improves* 30.3% (load-L1 chain
+−22,400, descriptor phase −5,600 — expiry-first happens
+to shorten its chains) while fetch-width +32,800 and
+fiber-head +21,697 make total cycles worse. Corpus
+shows the same shape (ideal −3.67%, total +2.47%,
+dynamic −1.62%). This is the §7.5 honesty trap in pure
+form: the measured "reach price" below 24 prices a
+scheduler threshold constant, not the encoding. A
+reach-aware urgency threshold (scale the 16 with
+reachMax, or order by age directly) would be expected
+to return reach=16/8 to ≈endpoint, since no emitted
+distance exceeds 7 anywhere.
+
+Hands × reach at low reach (substitution check): the
+reach step stacks additively on the hands price rather
+than substituting. CM hands=16 is +4.24% (reproducing
+§13), hands=16 × reach=32 is exactly hands=16,
+hands=16 × reach=16/8 is +7.99%/+7.98% (≈ hands price +
+reach step, dynamic +7.11% unchanged from hands alone);
+DH +3.72%, corpus +3.16%. Below reach=8 the same
+compile floor applies at hands=16. So at measured
+scale there is no hands↔reach substitution to price:
+hands buy agreement (§13.3), reach below 24 buys a
+scheduler artifact, and neither trades against the
+other.
+
+Encoding implication: reach=32 (5 distance bits) is
+already past the knee — 24 is exactly free, and the
+16/8 step is compiler-fixable, not architectural.
+Nothing here argues for reach above 32, and a future
+reach=16 encoding (4 bits) is not ruled out by this
+data; it is ruled out only by the current scheduler
+threshold and the agreed-distance cap bug, both
+allocator-side. Fixing those two is the prerequisite
+for pricing reach below 8 at all.
+
+### 15.2 Fiber cliff: one segment, one checker failure
+
+Reproduced: fibers=32 is exactly the endpoint on every
+program; fibers=16 is CM +22.81% cycles / +29.85%
+ideal / +17.95% dynamic, DH and corpus ≈0. The added
+dynamic instructions are entirely in one function:
+`core_state_transition` grows 299,896 → 575,288 dynamic
+instructions (+275,392, the whole delta), as RI48
++198,272, LDOPX +53,728, STOPX +30,560, SETF −7,252.
+That is memory-home expansion traffic (slot load/store
+address arithmetic + descriptors), not false-chain
+serialisation, relays (+0), PADs (+0) or republishes
+(−20). Static instruction count barely moves; the
+segment that falls back is hot.
+
+Mechanism, in order:
+
+1. **Colour demand is not DAG width.** Chain formation
+   is greedy critical-path path cover; colouring is
+   interval colouring in chain-dependency topological
+   order, where a chain whose tail value is live-out or
+   exit-used holds its colour to segment end. Raw
+   interval overlap (head..tail) maxes at 6 on CM and
+   9 on DH — no segment needs more than 6 colours for
+   its chains as intervals. With the live-out hold,
+   demand exceeds 16 in exactly four CM segments:
+   `number` seg0 (31), `core_list_init` seg0 (22),
+   `core_state_transition` seg0 (20), `ee_printf`
+   seg105 (19, split across lanes, no false chains).
+   The CST entry segment is 17 singleton constant
+   chains (rematerialisable, live-out cross-block
+   values) plus a short tail chain: its DAG width is
+   ~1, but each singleton export holds a colour to
+   segment end, so demand is 20.
+2. **False chaining absorbs most of it.** When the
+   budget is exhausted the allocator reuses the
+   earliest-ending colour and serialises the new chain
+   behind the previous one (`chainColourFree`). At
+   fibers=16 that fires 21 times (number 15,
+   core_list_init 6) with no measurable cost — those
+   functions are cold, and DH/corpus show the same
+   absorption (DH exact endpoint at 16 and at 8).
+3. **CST breaks the checker instead.** At fibers=16
+   (and 17) CST records checker_failed=2: the emitted
+   segment fails the distance/agreement re-walk,
+   escalation homes cross-block values (value_fallback
+   +1), retries, fails again, and falls back the whole
+   block to memory-home expansion (block_fallback +1,
+   agreements 438→36, descriptors 59→134 in that
+   function, contract mode_none 17→0). The threshold
+   is exact: fibers=18 compiles CST with 2 false
+   chains, no checker failure, and CM total is
+   1,063,944 cycles — 0.45% *better* than endpoint;
+   fibers=17 is the full cliff (1,312,533, ≈fibers=16).
+   Three or more false-chain reuses in that segment is
+   where the checker/scheduler path breaks. Fibers=8
+   adds one more checker-failed block
+   (`core_init_matrix`, cold) and 50 false chains, for
+   only +0.74pt over fibers=16 — the cliff is the one
+   hot fallback, everything below it is nearly free.
+
+Ideal vs width split at fibers=16: ideal +151,618
+(load-L1 chain +80,448, int chain +51,058, descriptor
+phase +20,112 — the memory-home round trips are on the
+critical path), total +243,820, the remainder width
+(fiber-head +60,490, fetch +17,955, dispatch +17,175).
+Both terms trace to the same fallback block.
+
+Verdict: **compiler, not architecture.** A 16-fiber
+encoding does not need 32 colours for CM-class code:
+true interval demand is ≤6, the 20-colour demand is
+singleton exports holding colours past their export
+write, and the false-chain mechanism already absorbs
+reuse everywhere except one checker path. Any of (a)
+releasing a colour once its tail export is written,
+(b) not colour-holding singleton rematerialisable
+exports, or (c) fixing the false-chain checker failure
+at ≥3 reuses in a segment, would be expected to move
+fibers=16 to ≈fibers=18's number (≈endpoint). Until
+one lands, §14.4's "keep 32 fibers" stands as a
+statement about this allocator, not about the
+encoding: 5 fiber bits are load-bearing today, 4 bits
+are unpriced, not disproven. Recorded as allocator
+defects alongside the fibers ≤2 miscompile (§14.1):
+false-chain checker failure, agreed-distance reach
+cap (§15.1), scheduler urgency threshold (§15.1).
