@@ -1299,3 +1299,127 @@ are unpriced, not disproven. Recorded as allocator
 defects alongside the fibers ≤2 miscompile (§14.1):
 false-chain checker failure, agreed-distance reach
 cap (§15.1), scheduler urgency threshold (§15.1).
+
+## 16. Allocator fixes and re-sweep
+
+User-ordered follow-up (2026-12-28): implement the section 15
+allocator fixes, measure each, re-sweep fibers and reach, and
+price a combined candidate point. Same method and profiles as
+section 13-15 (endpoint profile, private benchmarks numbers
+only, stdout normalised for ticks/pointer). Endpoint reference
+moved with the fixes (below), so deltas are against the new
+endpoint unless stated.
+
+### 16.1 Per-fix effect (fibers=16, CoreMark/Dhrystone)
+
+Fix 1, release colour after tail export: colouring held a
+chain's colour to segment end whenever its tail was live-out
+or exit-used. It now holds only when the tail stays
+fiber-resident; a tail exporting to a hand (cross-fiber
+consumer, agreed hand residence, non-zero-lane join -- the
+assignHands NeedsExport predicate) releases at the tail node.
+First form regressed the endpoint itself (CM 1,084,285,
++1.46% against section 15): first-fit colour choice reused
+released colours and serialised chains behind PrevOnColour
+edges under an ample budget. Preferring never-used colours
+over released ones restored parallelism. With that, fix 1
+alone: endpoint CM 1,029,792 / ideal 439,163 (section 15
+endpoint 1,068,724 / 507,963: -3.64% cycles, -13.5% ideal --
+the hold was taxing every configuration, not only fibers=16),
+DH 402,720 / 73,536 (section 15: 417,612 / 93,199).
+fibers=16 CM 1,030,818 (+0.10% against the fix-1 endpoint,
+was +22.81%), DH +0.05%, corpus identical to endpoint. The
+cliff is gone with fix 1 alone; checker_failed=0,
+false_chains=0, agreements identical to endpoint.
+
+Fix 2, singleton rematerialisable exports colour last:
+colouring order defers singleton remat live-out chains behind
+real chains in the topological ready set. Measured slightly
+negative at the points priced: endpoint CM 1,032,304
+(+0.24% against fix 1), fibers=16 CM 1,035,211 (+0.28%
+against the fix-2 endpoint), DH +0.09%/+0.07%. Retained as
+pressure insurance for scarcer budgets; the measured cost is
+recorded here and reverting it is a priced option (+0.24% CM
+at endpoint/fibers=16), not yet taken.
+
+Fix 3, false-chain checker + graceful fallback: a chain tail
+read at exit establishment whose colour a later chain reuses
+is force-exported to a hand in assignHands, so reuse cannot
+clobber the fiber register before establishment reads it (the
+section 15.2 checker failure at >=3 reuses); chainColourFree
+gains the matching safety gate. Escalation homes cross-block
+values in stages (produced-in/exiting segment first, then
+remaining touching values) before whole-block fallback.
+Measured inert at endpoint/fibers=16 (identical cycles to
+fix 2, as expected: no false chains there), and no checker
+failure at fibers=8 (4 false chains CM) or fibers=4 (25).
+
+Reach fixes (section 15.1): agreed-distance assignment caps
+its search at min(15, reachMax) instead of 0..15 uncapped
+(no slot homes the value); scheduler urgency threshold
+scales as min(16, max(1, reachMax/2)) in experimental mode
+(current encoding keeps 16 exactly). Reach 16 and 8 now
+measure exactly the endpoint (below), confirming the
+section 15 step was the threshold constant.
+
+### 16.2 Re-sweep: fibers 32/16/8/4/2, reach 32/16/8/4
+
+Delta total cycles against the new endpoint (CM 1,032,304 /
+ideal 442,225; DH 403,073 / 74,732; corpus 86,693 / 6,850):
+
+| point | CM | DH | corpus |
+|---|---:|---:|---:|
+| fibers=32 | 0 | 0 | 0 |
+| fibers=16 | +0.28% | +0.07% | -0.04% |
+| fibers=8 | +0.44% | +0.25% | -0.13% |
+| fibers=4 | +11.87% | +0.11% | +0.12% |
+| fibers=2 | +35.98% | +24.22% | +2.36% |
+| reach=32 | 0 | 0 | 0 |
+| reach=16 | 0 | 0 | 0 |
+| reach=8 | -0.01% | 0 | 0 |
+| reach=4 | compile-fail | compile-fail | abi compile-fail |
+
+Fibers: 16 is now free (4 fiber bits priced, not disproven),
+8 nearly free, 4 is the new cliff on CM (block_fallback=5,
+dynamic +6.4%), 2 degrades steeply but terminates and
+validates -- the section 14.1 fibers<=2 miscompile no longer
+reproduces at 2 on these programs. Reach: 16 (4 distance
+bits) and 8 are exactly free. Reach=4 still compile-fails,
+now diagnosed as an ABI floor, not the agreed-distance bug:
+mailbox capture distance is the ABI slot index (0..7), so
+reach must exceed 7 with the current mailbox ABI; emission
+fatals with "source distance >= reach limit" instead of a
+clean diagnostic or fallback (recorded defect).
+
+### 16.3 Combined candidate point
+
+fibers=16, reach=16, hands=24, remotehands=12 (remote
+readable through h12), mailbox=8, endpoint otherwise:
+CM 1,043,794 (+1.11% against endpoint), DH 403,309
+(+0.06%), corpus 87,163 (+0.54%). Against the current
+encoding at 2 lanes on the base profile (CM 1,130,718,
+DH 407,983, corpus 88,601): candidate is -7.69% CM,
+-1.15% DH, -1.62% corpus. The candidate keeps nearly all of
+the endpoint gain at 4 fiber bits, 4 distance bits, 24
+hands, and remote-through-h12; the residual +1.11% CM is
+mostly the hands/remote terms priced in section 13-14.
+
+### 16.4 Regression and gates
+
+Clean-room regression in llvm/tests/run_alloc_tests.sh:
+24 singleton argument-offset exports live-out to a use block;
+at experimental fibers=16 it asserts checker_failed=0 and
+block_fallback=0 (the section 15.2 cliff shape), plus
+current-encoding allocated/baseline runs. Gates: see commit
+message; all suites green including corruption tests.
+
+Remaining defects: reach<8 emission fatal (ABI capture
+floor, no graceful diagnostic); a pre-existing allocator
+miscompile found by the first regression shape (ptrtoint of
+globals live-out across blocks, allocated exit 1 at n>=4,
+baseline correct, reproduces without the section 16 fixes;
+checker passes, so it is an emission/agreement bug outside
+this sweep's scope); fix 2 measured -0.24% CM
+retained pending a scarcer-budget ablation; fibers=4 CM
+cliff is block fallback under real colour pressure
+(demand >4), not diagnosed further here.

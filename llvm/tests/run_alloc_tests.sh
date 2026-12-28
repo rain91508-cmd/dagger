@@ -1386,4 +1386,55 @@ grep -Eq 'stream_fallback=[1-9]' $TMP/corrupt6.stats || {
   echo "FAIL: stream fallback not taken"; exit 1; }
 run_elf $TMP/corrupt6.o corrupt-stream
 
+# ---- Section 16 fiber-cliff regression ----
+# Clean-room shape of the section 15.2 cliff: a segment with many
+# singleton rematerialisable constant exports live-out to the next
+# block. At fibers=16 the old colour hold (live-out tail holds its
+# colour to segment end) inflated demand past the budget, the
+# checker failed on false-chain reuse, and the whole block fell
+# back to memory-home. Assert: no checker failure, no block
+# fallback at fibers=16 (experimental limits), and correct exit
+# under the current encoding.
+python3 - "$TMP/singleton-exports.ll" <<'PYGEN'
+import sys
+# Singleton exports that survive folding: argument-offset
+# adds (plain constants fold in GISel; ptrtoint of globals
+# hits a pre-existing allocator miscompile, section 16.4).
+n = 24
+lines = ['target triple = "dagger64-unknown-elf"',
+         'define i64 @f(i64 %x) {', 'entry:']
+for i in range(n):
+    lines.append(f'  %c{i} = add i64 %x, {1000 + i * 37}')
+lines.append('  br label %use')
+lines.append('use:')
+lines.append('  %s0 = add i64 %c0, %c1')
+for i in range(2, n):
+    lines.append(f'  %s{i-1} = add i64 %s{i-2}, %c{i}')
+lines.append(f'  ret i64 %s{n-2}')
+lines.append('}')
+expected = sum(1000 + i * 37 for i in range(n))
+lines.append('define i64 @main() {')
+lines.append('  %r = call i64 @f(i64 0)')
+lines.append(f'  %ok = icmp eq i64 %r, {expected}')
+lines.append('  br i1 %ok, label %pass, label %fail')
+lines.append('pass:')
+lines.append('  ret i64 0')
+lines.append('fail:')
+lines.append('  ret i64 1')
+lines.append('}')
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PYGEN
+echo "== section16 singleton exports at fibers=16 =="
+$BIN/llc -mtriple=$TRIPLE -verify-machineinstrs -dagger-alloc-stats \
+  -dagger-exp -dagger-exp-limits=fibers=16 \
+  -filetype=obj $TMP/singleton-exports.ll \
+  -o $TMP/singleton-exp.o 2> $TMP/singleton.stats
+cat $TMP/singleton.stats
+grep -Eq 'checker_failed=0' $TMP/singleton.stats || {
+  echo "FAIL: checker failure in singleton-exports test"; exit 1; }
+grep -Eq 'block_fallback=0' $TMP/singleton.stats || {
+  echo "FAIL: whole-block fallback at fibers=16 (section 15.2 cliff)"
+  exit 1; }
+run_both $TMP/singleton-exports.ll singleton-exports 'segments=[1-9]'
+
 echo "ALL ALLOC TESTS PASS"
