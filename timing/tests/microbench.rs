@@ -397,3 +397,89 @@ fn unknown_impl_rejected() {
     let err = run(&trace(vec![rec(0, cls::RR32, 0, 0)]), &p).unwrap_err();
     assert!(err.contains("registered"), "{err}");
 }
+
+#[test]
+fn packet_layout_chunk_fetch_truncation() {
+    // Loop body 6 insns (5 independent + taken branch back),
+    // 4 iterations. Packet fetch 4/cycle truncates after the
+    // taken branch: 2 packets/iteration, starts 0..7, last
+    // complete 8, cycles 9. Layout (contiguous hot path) packs
+    // across iterations: 6 packets, cycles 7. Trace chunk of 6:
+    // first iteration builds (packet-paced cycles 0-1), then one
+    // entry/cycle hits at 2,3,4, cycles 6.
+    let mut recs = Vec::new();
+    for i in 0..24u64 {
+        let pos = i % 6;
+        let class = if pos == 5 { cls::BR32 } else { cls::RR32 };
+        let mut r = rec(i, class, 0, pos as u8);
+        r.pc = 0x1000 + pos * 4;
+        r.next_pc = if pos == 5 { 0x1000 } else { 0x1000 + (pos + 1) * 4 };
+        if pos == 5 {
+            r.flags |= dagger_timing::trace::F_TAKEN;
+        } else {
+            dst_fiber(&mut r);
+        }
+        recs.push(r);
+    }
+    let fetch = "[fetch]\ninsn_per_cycle = 4\nbytes_per_cycle = 16\nfetch_latency = 0\n";
+    let packet = run(
+        &trace(recs.clone()),
+        &profile(&format!("{fetch}impl = \"packet\"\n")),
+    )
+    .unwrap();
+    assert_eq!(packet.cycles, 9, "{packet:?}");
+    let layout = run(
+        &trace(recs.clone()),
+        &profile(&format!("{fetch}impl = \"layout\"\n")),
+    )
+    .unwrap();
+    assert_eq!(layout.cycles, 7, "{layout:?}");
+    let chunk = run(
+        &trace(recs),
+        &profile(&format!(
+            "{fetch}impl = \"trace-chunk\"\nchunk_insns = 6\nchunk_delivery_insns = 16\n"
+        )),
+    )
+    .unwrap();
+    assert_eq!(chunk.cycles, 6, "{chunk:?}");
+    let hits = chunk
+        .stats
+        .iter()
+        .find(|(k, _)| k.as_str() == "chunk.hits")
+        .map(|(_, v)| *v);
+    assert_eq!(hits, Some(3));
+    check_stack(&packet);
+    check_stack(&layout);
+    check_stack(&chunk);
+}
+
+#[test]
+fn trace_chunk_mismatch_exit() {
+    // Chunk template built on first path A B C D; second entry
+    // A B X diverges at position 2: one mismatch exit, hits=1.
+    let pcs = [0x1000u64, 0x1004, 0x1008, 0x100c, 0x1000, 0x1004, 0x2000, 0x2004];
+    let mut recs = Vec::new();
+    for (i, pc) in pcs.iter().enumerate() {
+        let mut r = rec(i as u64, cls::RR32, 0, (i % 4) as u8);
+        r.pc = *pc;
+        r.next_pc = pc + 4;
+        dst_fiber(&mut r);
+        recs.push(r);
+    }
+    let r = run(
+        &trace(recs),
+        &profile(
+            "[fetch]\nimpl = \"trace-chunk\"\ninsn_per_cycle = 4\nbytes_per_cycle = 16\nfetch_latency = 0\nchunk_insns = 4\n",
+        ),
+    )
+    .unwrap();
+    let get = |k: &str| {
+        r.stats
+            .iter()
+            .find(|(name, _)| name.as_str() == k)
+            .map(|(_, v)| *v)
+    };
+    assert_eq!(get("chunk.hits"), Some(1));
+    assert_eq!(get("chunk.mismatch_exits"), Some(1));
+    check_stack(&r);
+}

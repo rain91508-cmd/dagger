@@ -297,3 +297,137 @@ header, metadata, and chunk-cache effects without encoding commitment;
 variant B/C ISA forms only if A clears decision rule. Expectation
 flagged: at current machine point gain ~0; case rests on scaled
 dispatch/head and dispatch metadata.
+
+## 7. Variant A prototype results (2026-12-30)
+
+Timing-model fetch plugins implemented (`timing/src/components.rs`,
+sweep `timing/sweep_trace_chunks.py`): `packet` (realistic no-chunk
+baseline: <=insn/cycle and <=bytes/cycle per packet, packet ends
+after a taken branch), `layout` (software-trace-cache baseline:
+direct taken branches do not truncate), `trace-chunk` (variant A
+simulated from the dynamic stream: first execution of an entry PC
+builds the template packet-paced, re-entry delivers the entry at
+16 insns/cycle across embedded direct branches, PC-sequence
+verification, mismatch exit penalty 1 cycle, call/indirect/return
+are exit points, header charged 1 instruction-equivalent,
+branches/chunk <=4, 1024 entries). Metadata form = chunk16 +
+`promote_latency=0` assumption only (header carries fiber/lane
+metadata, dispatch does not rediscover; SETF instructions still
+dispatch, so this is a lower bound on metadata value, stated).
+
+Formation is oracle-optimistic: templates form from the actual
+dynamic stream, not a stale profile. Mismatch exits measured 0
+everywhere (mechanism unit-tested; boundary alignment plus oracle
+formation), so real compiler-formed chunks would do worse, never
+better, than these numbers.
+
+Traces: candidate (fibers16/reach16/hands24/remote-through-h12,
+endpoint profile) and current encoding (base profile), 2 lanes,
+corpus per-file summed + private benchmarks numbers only. Width
+fetch reproduces section 19.5 exactly (candidate
+87,296/1,036,633/403,364; current 88,361/1,101,248/420,693
+corpus/CoreMark/Dhrystone), validating traces. Scaled point:
+fetch 8 insn/cycle (bytes x2), dispatch/commit 8, head width
+4/lane, FU x2, ROB 384, checkpoints 64. Ideal cycles are
+fetch-mode invariant (dataflow bound): candidate
+6,822/441,286/78,132, current 8,656/511,929/88,989.
+
+### 7.1 Cycles: chunk vs layout-only / packet (%)
+
+| encoding | program | point | layout vs packet | chunk8 | chunk16 | chunk32 | chunk16+meta |
+|---|---|---|---:|---:|---:|---:|---:|
+
+| candidate | corpus | current | +0.00 | -0.01/-0.01 | -0.01/-0.01 | -0.01/-0.01 | -0.05/-0.05 |
+| candidate | corpus | scaled | +0.00 | -0.12/-0.12 | -0.12/-0.12 | -0.12/-0.12 | -0.18/-0.18 |
+| candidate | coremark | current | -0.02 | -0.03/-0.05 | -0.03/-0.05 | -0.03/-0.05 | -0.23/-0.25 |
+| candidate | coremark | scaled | -0.02 | -0.01/-0.03 | -0.01/-0.03 | -0.01/-0.03 | -0.34/-0.36 |
+| candidate | dhrystone | current | -0.00 | +0.00/-0.00 | +0.00/-0.00 | +0.00/-0.00 | -0.05/-0.05 |
+| candidate | dhrystone | scaled | +0.00 | -0.00/-0.00 | -0.00/-0.00 | -0.00/-0.00 | -0.12/-0.12 |
+| current | corpus | current | +0.00 | -0.04/-0.04 | -0.04/-0.04 | -0.04/-0.04 | -0.10/-0.10 |
+| current | corpus | scaled | +0.00 | +0.07/+0.07 | +0.07/+0.07 | +0.07/+0.07 | -0.01/-0.01 |
+| current | coremark | current | -0.00 | -0.07/-0.07 | -0.07/-0.07 | -0.07/-0.07 | -0.23/-0.23 |
+| current | coremark | scaled | -0.02 | -0.02/-0.03 | -0.03/-0.05 | -0.03/-0.05 | -0.35/-0.36 |
+| current | dhrystone | current | -0.00 | -0.01/-0.01 | -0.01/-0.01 | -0.01/-0.01 | -0.07/-0.07 |
+| current | dhrystone | scaled | -0.00 | -0.04/-0.04 | -0.04/-0.04 | -0.04/-0.04 | -0.16/-0.16 |
+
+Absolute cycles, current point (width/packet/layout/chunk16/meta):
+
+- candidate corpus: 87,296/90,599/90,599/90,592/90,552
+- candidate coremark: 1,036,633/1,045,988/1,045,779/1,045,505/1,043,393
+- candidate dhrystone: 403,364/406,097/406,096/406,096/405,882
+- current corpus: 88,361/90,922/90,922/90,883/90,831
+- current coremark: 1,101,248/1,110,959/1,110,941/1,110,203/1,108,350
+- current dhrystone: 420,693/423,248/423,247/423,205/422,967
+
+Scaled point (width/packet/layout/chunk16/meta):
+
+- candidate corpus: 64,546/68,589/68,589/68,510/68,465
+- candidate coremark: 858,628/871,114/870,943/870,842/868,006
+- candidate dhrystone: 302,108/305,917/305,917/305,916/305,559
+- current corpus: 65,191/69,124/69,124/69,171/69,115
+- current coremark: 897,708/911,234/911,093/910,781/907,921
+- current dhrystone: 317,004/320,563/320,562/320,439/320,063
+
+Packet truncation itself costs +0.6% to +3.8% cycles vs the
+shipped width fetch (no truncation, byte-credit carryover), and
+layout recovers essentially none of it (layout vs packet
+-0.02%..0.00%): at both machine points dispatch/head width, not
+taken-branch truncation, binds. Chunk delivery cuts fetch-stall
+attribution sharply (e.g. candidate CoreMark current point
+151,174 layout -> 103,499 chunk16 fetch-stall cycles) but cycles
+move -0.03%: attribution rotates into dispatch/head, confirming
+section 2.2 relaxation reading. Chunk size 8/16/32 is
+indistinguishable in cycles at nearly every point.
+
+### 7.2 Chunk statistics (current point)
+
+| encoding | program | chunk | hit % | avg len | utilisation % | delivered % | templates | duplication |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+
+| candidate | corpus | 8 | 74.3 | 7.2 | 90 | 93.6 | 417 | 1.05 |
+| candidate | corpus | 16 | 65.3 | 11.4 | 71 | 93.5 | 266 | 1.06 |
+| candidate | corpus | 32 | 55.5 | 17.4 | 54 | 93.5 | 195 | 1.07 |
+| candidate | coremark | 8 | 76.0 | 6.9 | 86 | 95.0 | 1024 | 0.79 |
+| candidate | coremark | 16 | 65.0 | 11.8 | 74 | 95.0 | 944 | 1.25 |
+| candidate | coremark | 32 | 55.8 | 17.5 | 55 | 95.0 | 618 | 1.25 |
+| candidate | dhrystone | 8 | 76.2 | 6.8 | 85 | 95.2 | 501 | 1.10 |
+| candidate | dhrystone | 16 | 66.7 | 11.0 | 69 | 95.2 | 307 | 1.11 |
+| candidate | dhrystone | 32 | 58.0 | 16.0 | 50 | 95.2 | 220 | 1.11 |
+| current | corpus | 8 | 74.3 | 7.2 | 90 | 93.4 | 437 | 1.05 |
+| current | corpus | 16 | 65.3 | 11.4 | 71 | 93.4 | 276 | 1.07 |
+| current | corpus | 32 | 55.5 | 17.4 | 55 | 93.4 | 199 | 1.07 |
+| current | coremark | 8 | 76.3 | 7.0 | 87 | 95.2 | 1024 | 0.80 |
+| current | coremark | 16 | 65.3 | 12.0 | 75 | 95.2 | 929 | 1.27 |
+| current | coremark | 32 | 56.0 | 17.9 | 56 | 95.2 | 604 | 1.27 |
+| current | dhrystone | 8 | 76.2 | 6.8 | 85 | 95.2 | 501 | 1.09 |
+| current | dhrystone | 16 | 66.8 | 11.0 | 69 | 95.2 | 310 | 1.11 |
+| current | dhrystone | 32 | 58.0 | 16.0 | 50 | 95.2 | 221 | 1.11 |
+
+Hit rate falls with chunk size (76% at 8, 65-67% at 16, 56-58%
+at 32) while delivered share stays 93-95%: cold/build and
+exit-point instructions are the residue. Utilisation 85-90% at
+8, 69-75% at 16, 50-56% at 32 (exit points truncate chunks
+before they fill). Duplication 1.05-1.27x template instructions
+per distinct PC (chunk8 CoreMark <1 is 1024-entry eviction, not
+negative duplication). Mismatch exits 0, redirect aborts 0
+(fetch runahead means redirect rarely lands mid-chunk in this
+model; both are model limits, flagged).
+
+### 7.3 Verdict against pre-registered rule
+
+Rule (section 5): ISA variant B only if variant A gains >=2%
+cycles over layout-only at scaled point, or metadata form >=2%
+at current point.
+
+**Rule not met, by an order of magnitude.** Best scaled chunk vs
+layout: -0.12% (candidate corpus); all other scaled points
+-0.04%..+0.07%. Best metadata at current point: -0.23%
+(CoreMark, both encodings); corpus/Dhrystone -0.05%..-0.10%.
+Measured negative: keep layout-only, do not prototype ISA
+variant B on fetch-delivery or promote-metadata grounds.
+Reopen only if a future machine point is fetch-bound in
+relaxation terms (not stall share), or metadata carries more
+than promote removal (e.g. dispatch-slot elimination for
+SETF/agreement instructions, unpriced here), or code footprint
+makes I-miss/bandwidth bind at larger scale than measured.
+

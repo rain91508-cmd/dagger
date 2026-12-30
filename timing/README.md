@@ -50,7 +50,7 @@ Registered implementations:
 
 | component | default | alternates |
 |---|---|---|
-| fetch | `width` | `ideal` |
+| fetch | `width` | `ideal`, `packet`, `layout`, `trace-chunk` |
 | predictor | `gshare` | `ideal`, `static-not-taken` |
 | cache | `exact-tags` | `fixed-latency` |
 | prefetcher | `streams` | `off` |

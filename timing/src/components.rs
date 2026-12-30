@@ -526,7 +526,19 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "fetch",
-        &["bytes_per_cycle", "insn_per_cycle", "fetch_latency", "line_bytes"],
+        &[
+            "bytes_per_cycle",
+            "insn_per_cycle",
+            "fetch_latency",
+            "line_bytes",
+            "chunk_insns",
+            "chunk_delivery_insns",
+            "chunk_header_slots",
+            "chunk_exit_penalty",
+            "chunk_cache_entries",
+            "chunk_metadata",
+            "branches_per_chunk",
+        ],
     ),
     ("predictor", &["history_bits", "btb_entries", "pc_shift"]),
     (
@@ -588,7 +600,22 @@ pub fn build(profile: &Profile) -> Result<Components, String> {
     let fetch: Box<dyn Fetch> = match profile.impl_name("fetch", "width") {
         "width" => Box::new(WidthFetch::new(profile)),
         "ideal" => Box::new(IdealFetch::default()),
-        other => return Err(unknown("fetch", other, &["width", "ideal"])),
+        "packet" => Box::new(PacketFetch {
+            st: PacketState::new(profile),
+            layout: false,
+        }),
+        "layout" => Box::new(PacketFetch {
+            st: PacketState::new(profile),
+            layout: true,
+        }),
+        "trace-chunk" => Box::new(TraceChunkFetch::new(profile)),
+        other => {
+            return Err(unknown(
+                "fetch",
+                other,
+                &["width", "ideal", "packet", "layout", "trace-chunk"],
+            ))
+        }
     };
     let predictor: Box<dyn Predictor> = match profile.impl_name("predictor", "gshare") {
         "gshare" => Box::new(Gshare::new(profile)),
@@ -786,6 +813,462 @@ impl Fetch for WidthFetch {
             }
         };
         (t, level, cat)
+    }
+}
+
+
+// ------------------------------------------------------------------
+// Packet / layout / trace-chunk fetch (trace-chunks.md variant A
+// prototype). The shipped WidthFetch has no fetch packets: width
+// resource + byte token bucket, taken branches do not truncate.
+// Pricing trace chunks needs the truncation they remove, so:
+//   packet      realistic no-chunk baseline: <=insn_per_cycle and
+//               <=bytes_per_cycle per packet, packet ends after a
+//               taken branch, next packet next cycle.
+//   layout      software trace cache baseline: hot path laid
+//               contiguous, direct taken branches do not truncate
+//               the packet; call/indirect/return still do.
+//   trace-chunk variant A: compiler-laid chunk simulated from the
+//               dynamic stream. First execution of an entry PC
+//               builds the chunk template (cold, packet-paced);
+//               re-entry delivers the whole entry at
+//               chunk_delivery_insns/cycle across embedded direct
+//               branches, branch outcomes verified by PC sequence
+//               match; mismatch exits with chunk_exit_penalty and
+//               falls back to packet fetch. Call/indirect/return
+//               (JMP48 taken) are chunk exit points: chunk ends
+//               before them. Header charged chunk_header_slots
+//               instruction-equivalents of entry delivery.
+//               chunk_metadata is recorded only: its priced form
+//               (promote_latency removal) is a core delta paired
+//               by the sweep, stated in trace-chunks.md.
+
+fn is_exit_class(rec: &Record) -> bool {
+    // Call / indirect-or-return jump / trap: chunk exit points.
+    matches!(
+        rec.class,
+        crate::trace::cls::CALL32 | crate::trace::cls::CALLX | crate::trace::cls::JMP48
+    ) && rec.taken()
+        || rec.flags & crate::trace::F_TRAP != 0
+}
+
+fn is_conditional(rec: &Record) -> bool {
+    matches!(
+        rec.class,
+        crate::trace::cls::BRS | crate::trace::cls::BR32 | crate::trace::cls::BRCMP
+    )
+}
+
+struct PacketState {
+    insn_per_cycle: i64,
+    bytes_per_cycle: i64,
+    fetch_latency: Cycle,
+    line_bytes: u64,
+    packet_start: Cycle,
+    packet_insns: i64,
+    packet_bytes: i64,
+    packet_open: bool,
+    packet_ready: Cycle,
+    last_line: Option<u64>,
+    redirect_floor: Cycle,
+    fetched: i64,
+    packets: i64,
+    trunc_taken: i64,
+    icache_accesses: i64,
+    redirects: i64,
+}
+
+impl PacketState {
+    fn new(p: &Profile) -> Self {
+        PacketState {
+            insn_per_cycle: p.int("fetch", "insn_per_cycle", 4).max(1),
+            bytes_per_cycle: p.int("fetch", "bytes_per_cycle", 16).max(1),
+            fetch_latency: p.int("fetch", "fetch_latency", 2),
+            line_bytes: p.int("fetch", "line_bytes", 64).max(1) as u64,
+            packet_start: Cycle::MIN / 4,
+            packet_insns: 0,
+            packet_bytes: 0,
+            packet_open: false,
+            packet_ready: 0,
+            last_line: None,
+            redirect_floor: 0,
+            fetched: 0,
+            packets: 0,
+            trunc_taken: 0,
+            icache_accesses: 0,
+            redirects: 0,
+        }
+    }
+
+    /// Packet-paced fetch of one record. `truncate_taken`: packet
+    /// ends after any taken branch (packet baseline) vs only after
+    /// exit-class transfers (layout baseline).
+    fn fetch_one(
+        &mut self,
+        rec: &Record,
+        cache: &mut dyn CacheHierarchy,
+        truncate_taken: bool,
+    ) -> (Cycle, Option<Level>) {
+        self.fetched += 1;
+        let len = rec.len.max(2) as i64;
+        if !self.packet_open
+            || self.packet_insns >= self.insn_per_cycle
+            || (self.packet_insns > 0 && self.packet_bytes + len > self.bytes_per_cycle)
+        {
+            let prev = if self.packets > 0 {
+                self.packet_start + 1
+            } else {
+                0
+            };
+            self.packet_start = prev.max(self.redirect_floor);
+            self.packet_insns = 0;
+            self.packet_bytes = 0;
+            self.packet_open = true;
+            self.packets += 1;
+            self.packet_ready = self.packet_start + self.fetch_latency;
+        }
+        let mut level = None;
+        let line = rec.pc / self.line_bytes;
+        if self.last_line != Some(line) {
+            self.last_line = Some(line);
+            self.icache_accesses += 1;
+            let r = cache.access(AccessKind::Instr, rec.pc, self.packet_start);
+            level = Some(r.level);
+            if r.level != Level::L1 {
+                self.packet_ready = self.packet_ready.max(r.return_time);
+            }
+        }
+        self.packet_insns += 1;
+        self.packet_bytes += len;
+        let ready = self.packet_ready;
+        if (truncate_taken && rec.is_branch() && rec.taken()) || is_exit_class(rec) {
+            if rec.is_branch() && rec.taken() {
+                self.trunc_taken += 1;
+            }
+            self.packet_open = false;
+        }
+        (ready, level)
+    }
+
+    fn redirect(&mut self, at: Cycle, penalty: Cycle) {
+        self.redirects += 1;
+        self.redirect_floor = self.redirect_floor.max(at + penalty);
+        self.packet_open = false;
+        self.last_line = None;
+    }
+
+    fn stats(&self) -> Stats {
+        vec![
+            stat("fetch.fetched", self.fetched),
+            stat("fetch.packets", self.packets),
+            stat(
+                "fetch.avg_packet_fill_x100",
+                if self.packets > 0 {
+                    self.fetched * 100 / self.packets
+                } else {
+                    0
+                },
+            ),
+            stat("fetch.trunc_taken", self.trunc_taken),
+            stat("fetch.icache_accesses", self.icache_accesses),
+            stat("fetch.redirects", self.redirects),
+        ]
+    }
+}
+
+struct PacketFetch {
+    st: PacketState,
+    layout: bool,
+}
+
+impl Fetch for PacketFetch {
+    fn fetch_ready(
+        &mut self,
+        rec: &Record,
+        cache: &mut dyn CacheHierarchy,
+        _earliest: Cycle,
+    ) -> (Cycle, Option<Level>) {
+        self.st.fetch_one(rec, cache, !self.layout)
+    }
+    fn redirect(&mut self, at: Cycle, penalty: Cycle) {
+        self.st.redirect(at, penalty)
+    }
+    fn stats(&self) -> Stats {
+        self.st.stats()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChunkMode {
+    Idle,
+    Building,
+    InChunk,
+}
+
+struct TraceChunkFetch {
+    st: PacketState,
+    chunk_insns: i64,
+    delivery: i64,
+    header_slots: i64,
+    exit_penalty: Cycle,
+    cache_entries: usize,
+    metadata: bool,
+    branches_per_chunk: i64,
+    templates: std::collections::HashMap<u64, Vec<u64>>,
+    template_order: std::collections::VecDeque<u64>,
+    distinct_pcs: std::collections::HashSet<u64>,
+    mode: ChunkMode,
+    build_entry: u64,
+    build_pcs: Vec<u64>,
+    build_branches: i64,
+    cur_entry: u64,
+    cur_pos: usize,
+    cur_len: usize,
+    entry_start: Cycle,
+    entry_ready: Cycle,
+    fetch_busy_until: Cycle,
+    opportunities: i64,
+    hits: i64,
+    builds: i64,
+    mismatch_exits: i64,
+    aborted: i64,
+    chunk_insns_delivered: i64,
+    chunk_entries_done: i64,
+    delivered_len_sum: i64,
+}
+
+impl TraceChunkFetch {
+    fn new(p: &Profile) -> Self {
+        TraceChunkFetch {
+            st: PacketState::new(p),
+            chunk_insns: p.int("fetch", "chunk_insns", 16).max(1),
+            delivery: p.int("fetch", "chunk_delivery_insns", 16).max(1),
+            header_slots: p.int("fetch", "chunk_header_slots", 1).max(0),
+            exit_penalty: p.int("fetch", "chunk_exit_penalty", 1).max(0),
+            cache_entries: p.int("fetch", "chunk_cache_entries", 1024).max(0) as usize,
+            metadata: p.bool("fetch", "chunk_metadata", false),
+            branches_per_chunk: p.int("fetch", "branches_per_chunk", 4).max(0),
+            templates: std::collections::HashMap::new(),
+            template_order: std::collections::VecDeque::new(),
+            distinct_pcs: std::collections::HashSet::new(),
+            mode: ChunkMode::Idle,
+            build_entry: 0,
+            build_pcs: Vec::new(),
+            build_branches: 0,
+            cur_entry: 0,
+            cur_pos: 0,
+            cur_len: 0,
+            entry_start: 0,
+            entry_ready: 0,
+            fetch_busy_until: 0,
+            opportunities: 0,
+            hits: 0,
+            builds: 0,
+            mismatch_exits: 0,
+            aborted: 0,
+            chunk_insns_delivered: 0,
+            chunk_entries_done: 0,
+            delivered_len_sum: 0,
+        }
+    }
+
+    fn finalize_build(&mut self) {
+        if self.build_pcs.is_empty() {
+            return;
+        }
+        let entry = self.build_entry;
+        let pcs = std::mem::take(&mut self.build_pcs);
+        for pc in &pcs {
+            self.distinct_pcs.insert(*pc);
+        }
+        if self.cache_entries > 0 {
+            while self.templates.len() >= self.cache_entries {
+                match self.template_order.pop_front() {
+                    Some(old) => {
+                        self.templates.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+        if !self.templates.contains_key(&entry) {
+            self.template_order.push_back(entry);
+        }
+        self.templates.insert(entry, pcs);
+        self.builds += 1;
+    }
+}
+
+impl Fetch for TraceChunkFetch {
+    fn fetch_ready(
+        &mut self,
+        rec: &Record,
+        cache: &mut dyn CacheHierarchy,
+        _earliest: Cycle,
+    ) -> (Cycle, Option<Level>) {
+        // In-chunk delivery with PC-sequence verification.
+        if self.mode == ChunkMode::InChunk {
+            let template = self.templates.get(&self.cur_entry);
+            let matches = template
+                .map(|t| self.cur_pos < t.len() && t[self.cur_pos] == rec.pc)
+                .unwrap_or(false);
+            if matches {
+                self.st.fetched += 1;
+                let ready = self.entry_ready
+                    + (self.cur_pos as i64 + self.header_slots) / self.delivery;
+                self.cur_pos += 1;
+                self.chunk_insns_delivered += 1;
+                if self.cur_pos >= self.cur_len {
+                    self.mode = ChunkMode::Idle;
+                    self.chunk_entries_done += 1;
+                    self.delivered_len_sum += self.cur_len as i64;
+                }
+                return (ready, None);
+            }
+            // Mismatch exit: remainder falls back, exit penalty
+            // floors the next fetch.
+            self.mismatch_exits += 1;
+            self.chunk_entries_done += 1;
+            self.delivered_len_sum += self.cur_pos as i64;
+            self.mode = ChunkMode::Idle;
+            let floor = self.entry_ready + self.exit_penalty;
+            self.st.redirect_floor = self.st.redirect_floor.max(floor);
+            self.fetch_busy_until = self.fetch_busy_until.max(floor);
+        }
+        // Building: exit-class transfer ends chunk before it.
+        if self.mode == ChunkMode::Building && is_exit_class(rec) {
+            self.finalize_build();
+            self.mode = ChunkMode::Idle;
+        }
+        if self.mode == ChunkMode::Idle {
+            self.opportunities += 1;
+            if !is_exit_class(rec) {
+                if let Some(t) = self.templates.get(&rec.pc) {
+                    let len = t.len();
+                    self.hits += 1;
+                    self.cur_entry = rec.pc;
+                    self.cur_len = len;
+                    self.cur_pos = 0;
+                    self.entry_start = self
+                        .fetch_busy_until
+                        .max(self.st.redirect_floor)
+                        .max(if self.st.packets > 0 {
+                            self.st.packet_start + 1
+                        } else {
+                            0
+                        });
+                    let entry_cycles =
+                        (len as i64 + self.header_slots + self.delivery - 1) / self.delivery;
+                    self.fetch_busy_until = self.entry_start + entry_cycles.max(1);
+                    self.entry_ready = self.entry_start + self.st.fetch_latency;
+                    self.st.packet_open = false;
+                    self.st.fetched += 1;
+                    let mut level = None;
+                    let line = rec.pc / self.st.line_bytes;
+                    if self.st.last_line != Some(line) {
+                        self.st.last_line = Some(line);
+                        self.st.icache_accesses += 1;
+                        let r = cache.access(AccessKind::Instr, rec.pc, self.entry_start);
+                        level = Some(r.level);
+                        if r.level != Level::L1 {
+                            self.entry_ready = self.entry_ready.max(r.return_time);
+                        }
+                    }
+                    self.mode = ChunkMode::InChunk;
+                    let ready =
+                        self.entry_ready + self.header_slots / self.delivery;
+                    self.cur_pos = 1;
+                    self.chunk_insns_delivered += 1;
+                    if self.cur_pos >= self.cur_len {
+                        self.mode = ChunkMode::Idle;
+                        self.chunk_entries_done += 1;
+                        self.delivered_len_sum += self.cur_len as i64;
+                    }
+                    return (ready, level);
+                }
+                // Cold entry: build template, packet-paced.
+                self.mode = ChunkMode::Building;
+                self.build_entry = rec.pc;
+                self.build_pcs = Vec::new();
+                self.build_branches = 0;
+            }
+        }
+        // Packet-paced path (cold build or exit-class record).
+        let (ready, level) = self.st.fetch_one(rec, cache, true);
+        if self.mode == ChunkMode::Building {
+            self.build_pcs.push(rec.pc);
+            if is_conditional(rec) {
+                self.build_branches += 1;
+            }
+            if self.build_pcs.len() as i64 >= self.chunk_insns
+                || self.build_branches > self.branches_per_chunk
+            {
+                self.finalize_build();
+                self.mode = ChunkMode::Idle;
+            }
+        }
+        (ready, level)
+    }
+
+    fn redirect(&mut self, at: Cycle, penalty: Cycle) {
+        if self.mode == ChunkMode::InChunk {
+            self.aborted += 1;
+        }
+        if self.mode == ChunkMode::Building {
+            self.finalize_build();
+        }
+        self.mode = ChunkMode::Idle;
+        self.st.redirect(at, penalty);
+        self.fetch_busy_until = self.fetch_busy_until.max(at + penalty);
+    }
+
+    fn stats(&self) -> Stats {
+        let mut s = self.st.stats();
+        let template_insns: i64 = self.templates.values().map(|t| t.len() as i64).sum();
+        s.push(stat("chunk.opportunities", self.opportunities));
+        s.push(stat("chunk.hits", self.hits));
+        s.push(stat(
+            "chunk.hit_rate_x100",
+            if self.opportunities > 0 {
+                self.hits * 100 / self.opportunities
+            } else {
+                0
+            },
+        ));
+        s.push(stat("chunk.builds", self.builds));
+        s.push(stat("chunk.mismatch_exits", self.mismatch_exits));
+        s.push(stat("chunk.aborted_redirect", self.aborted));
+        s.push(stat("chunk.insns_delivered", self.chunk_insns_delivered));
+        s.push(stat("chunk.entries_done", self.chunk_entries_done));
+        s.push(stat(
+            "chunk.avg_delivered_len_x100",
+            if self.chunk_entries_done > 0 {
+                self.delivered_len_sum * 100 / self.chunk_entries_done
+            } else {
+                0
+            },
+        ));
+        s.push(stat(
+            "chunk.utilisation_x100",
+            if self.chunk_entries_done > 0 {
+                self.delivered_len_sum * 100 / (self.chunk_entries_done * self.chunk_insns)
+            } else {
+                0
+            },
+        ));
+        s.push(stat("chunk.templates", self.templates.len() as i64));
+        s.push(stat("chunk.template_insns", template_insns));
+        s.push(stat("chunk.distinct_pcs", self.distinct_pcs.len() as i64));
+        s.push(stat(
+            "chunk.duplication_x100",
+            if !self.distinct_pcs.is_empty() {
+                template_insns * 100 / self.distinct_pcs.len() as i64
+            } else {
+                0
+            },
+        ));
+        s.push(stat("chunk.metadata", if self.metadata { 1 } else { 0 }));
+        s
     }
 }
 
